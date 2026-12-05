@@ -24,6 +24,17 @@ namespace
 std::atomic<int>  g_n{-1};                 // -1: not read from mgpu.ini yet
 std::atomic<bool> g_fresh{false};          // the next frame must be neural
 std::atomic<int>  g_hold{-1};               // LR109 NE2: NrPaceHold, -1 = not read yet
+std::atomic<int>  g_adapt{-1};              // LR124 NA1: NrAdapt, -1 = not read yet
+std::atomic<float> g_ap_rej{5.0f}, g_ap_mot{8.0f};   // NrAdaptRej / NrAdaptMotion (read with the keys, any thread)
+std::atomic<bool> g_guard_reset{false};     // set_adapt (any thread) -> the bridge thread resets the guard
+mgpu::nr_interval::guard g_guard;           // bridge thread only
+mgpu::nr_interval::adapt_params ap_now()
+{
+    mgpu::nr_interval::adapt_params p;
+    p.rej_pct = g_ap_rej.load(std::memory_order_relaxed);
+    p.motion_px = g_ap_mot.load(std::memory_order_relaxed);
+    return p;
+}
 
 // panel snapshot (written on the bridge thread)
 std::atomic<bool>  a_active{false}, a_failed{false};
@@ -63,13 +74,15 @@ double   g_ts_freq = 0.0;
 // LR108: the fence value of the last list that used each descriptor set.
 unsigned long long g_set_fv[2] = { 0, 0 };
 unsigned long long g_set_busy = 0;   // warps refused because their set was still in use
-struct pend { bool used; unsigned long long fv; };
+struct pend { bool used; unsigned long long fv; bool probe; unsigned long long span; };
 pend     g_pend[kSlots] = {};
 unsigned g_slot = 0;
 
 // report window
 unsigned long long w_neural = 0, w_reused = 0, w_px = 0, w_off = 0, w_dep = 0;
-unsigned long long w_why[9] = {};
+unsigned long long w_why[mgpu::nr_interval::WHY_N] = {};
+unsigned long long w_probes = 0, w_trips0 = 0;   // LR124 NA1: probes this window, guard trips at its start
+double w_p_rej = 0.0, w_p_mot = 0.0; unsigned w_p_n = 0;   // LR124 NA1: probe means
 double   w_gpu = 0.0;
 unsigned w_gpu_n = 0;
 ULONGLONG w_t0 = 0;
@@ -80,7 +93,7 @@ typedef HRESULT (WINAPI *pfn_d3dcompile)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHAD
                                          ID3DInclude *, LPCSTR, LPCSTR, UINT, UINT,
                                          ID3DBlob **, ID3DBlob **);
 
-enum : unsigned { F_DEPTH = 1u, F_DINV = 2u, F_FILL = 4u, F_FLOAT = 8u };
+enum : unsigned { F_DEPTH = 1u, F_DINV = 2u, F_FILL = 4u, F_FLOAT = 8u, F_PROBE = 16u };   // LR124: F_PROBE
 
 const char kHLSL[] =
     "Texture2D<float4> gHist : register(t0);\n"
@@ -93,7 +106,7 @@ const char kHLSL[] =
     "SamplerState gLin : register(s0);\n"
     "cbuffer C : register(b0) { uint2 gSz; uint2 gMVsz; uint2 gDsz; uint2 gHDsz; float2 gScale;\n"
     "                           uint gFlags; float gDTol; };\n"
-    "groupshared uint gs[3];\n"
+    "groupshared uint gs[4];\n"
     // Catmull-Rom in 5 bilinear taps (as TC1): a bilinear fetch would soften
     // every reused frame against the neural frame next to it.
     "float4 histCR(float2 uv)\n"
@@ -118,10 +131,13 @@ const char kHLSL[] =
     "[numthreads(8,8,1)]\n"
     "void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)\n"
     "{\n"
-    "  if (gi < 3u) gs[gi] = 0u;\n"
+    "  if (gi < 4u) gs[gi] = 0u;\n"
     "  GroupMemoryBarrierWithGroupSync();\n"
-    "  if (id.x < gSz.x && id.y < gSz.y) {\n"
-    "    int2 p = int2(id.xy);\n"
+    // LR124 (NA1): a probe tests one pixel per 4x4 block and writes nothing.
+    "  const bool probe = (gFlags & 16u) != 0u;\n"
+    "  const uint2 pix = probe ? id.xy * 4u + 2u : id.xy;\n"
+    "  if (pix.x < gSz.x && pix.y < gSz.y) {\n"
+    "    int2 p = int2(pix);\n"
     "    float2 uv = (float2(p) + 0.5f) / float2(gSz);\n"
     "    bool hasd = (gFlags & 1u) != 0u;\n"
     // the foreground's vector at edges (closest depth in 3x3), as FG1 and TC1
@@ -147,17 +163,23 @@ const char kHLSL[] =
     "      float b = nearness(gHDep.Load(int3(clamp(int2(up * float2(gHDsz)), int2(0, 0), int2(gHDsz) - 1), 0)));\n"
     "      drej = abs(a - b) > gDTol * max(max(a, b), 1e-6f) + 1e-6f;\n"
     "    }\n"
-    "    float4 o;\n"
-    "    if ((off || drej) && (gFlags & 4u) != 0u) o = gCur.Load(int3(p, 0));\n"
-    "    else o = histCR(clamp(up, 0.0f, 1.0f));\n"
-    "    if ((gFlags & 8u) == 0u) o = saturate(o);\n"
-    "    oOut[p] = o;\n"
+    "    [branch] if (!probe) {\n"
+    "      float4 o;\n"
+    "      if ((off || drej) && (gFlags & 4u) != 0u) o = gCur.Load(int3(p, 0));\n"
+    "      else o = histCR(clamp(up, 0.0f, 1.0f));\n"
+    "      if ((gFlags & 8u) == 0u) o = saturate(o);\n"
+    "      oOut[p] = o;\n"
+    "    }\n"
     "    InterlockedAdd(gs[0], 1u);\n"
     "    if (off) InterlockedAdd(gs[1], 1u);\n"
     "    if (drej) InterlockedAdd(gs[2], 1u);\n"
+    // LR124 (NA1): motion in output pixels, whole pixels, capped at 255 (the
+    // sum of a 4K frame stays below 2^32).
+    "    InterlockedAdd(gs[3], min((uint)(length(v * float2(gSz)) + 0.5f), 255u));\n"
     "  }\n"
     "  GroupMemoryBarrierWithGroupSync();\n"
-    "  if (gi == 0u) { oStat.InterlockedAdd(0, gs[0]); oStat.InterlockedAdd(4, gs[1]); oStat.InterlockedAdd(8, gs[2]); }\n"
+    "  if (gi == 0u) { oStat.InterlockedAdd(0, gs[0]); oStat.InterlockedAdd(4, gs[1]); oStat.InterlockedAdd(8, gs[2]);\n"
+    "                  oStat.InterlockedAdd(12, gs[3]); }\n"
     "}\n";
 
 void rel(IUnknown *p) { if (p != nullptr) p->Release(); }
@@ -183,6 +205,7 @@ void release_all()
     g_hdep_ok = false; g_hd_w = g_hd_h = 0; g_hd_fmt = DXGI_FORMAT_UNKNOWN;
     for (auto &p : g_pend) p = pend{};
     g_set_fv[0] = g_set_fv[1] = 0;
+    g_guard.reset(); w_trips0 = 0;   // LR124 (NA1)
     a_active.store(false, std::memory_order_relaxed);
 }
 
@@ -206,6 +229,8 @@ bool ini_path(wchar_t *path, size_t n)
 void read_keys()
 {
     int n = 1, h = 1;   // LR109: NrPaceHold default ON
+    int a = 0;          // LR124: NrAdapt default OFF
+    double ar = 5.0, am = 8.0;
     wchar_t path[MAX_PATH];
     if (ini_path(path, MAX_PATH))
     {
@@ -220,6 +245,9 @@ void read_keys()
                 buf[got] = '\0';
                 if (const char *v = mgpu::config::find(buf.data(), got, "NrInterval")) n = atoi(v);
                 if (const char *v = mgpu::config::find(buf.data(), got, "NrPaceHold")) h = atoi(v) != 0 ? 1 : 0;
+                if (const char *v = mgpu::config::find(buf.data(), got, "NrAdapt")) a = atoi(v) != 0 ? 1 : 0;
+                if (const char *v = mgpu::config::find(buf.data(), got, "NrAdaptRej")) { const double x = atof(v); if (x >= 0.5 && x <= 50.0) ar = x; }
+                if (const char *v = mgpu::config::find(buf.data(), got, "NrAdaptMotion")) { const double x = atof(v); if (x >= 0.5 && x <= 200.0) am = x; }
             }
         }
     }
@@ -227,6 +255,13 @@ void read_keys()
     g_n.compare_exchange_strong(expect, mgpu::nr_interval::clamp_n(n), std::memory_order_relaxed);
     expect = -1;
     g_hold.compare_exchange_strong(expect, h, std::memory_order_relaxed);
+    if (g_adapt.load(std::memory_order_relaxed) < 0)   // LR124: limits first, then the switch
+    {
+        g_ap_rej.store((float)ar, std::memory_order_relaxed);
+        g_ap_mot.store((float)am, std::memory_order_relaxed);
+    }
+    expect = -1;
+    g_adapt.compare_exchange_strong(expect, a, std::memory_order_relaxed);
 }
 
 DXGI_FORMAT typed(DXGI_FORMAT f)
@@ -421,6 +456,16 @@ void report(bool force)
              (double)dep, w_why[(int)why::no_mv], w_why[(int)why::no_hist], w_why[(int)why::fresh], g_cuts,
              w_why[(int)why::stale], w_why[(int)why::path]);
     mgpu::diag::info(l);
+    if (g_adapt.load(std::memory_order_relaxed) == 1)   // LR124 (NA1)
+    {
+        const mgpu::nr_interval::adapt_params ap = ap_now();
+        snprintf(l, sizeof l, "[MGPU][NA1] motion guard (NrAdapt=1, limits %.1f%% unusable, %.1f px/frame): %llu frame(s) "
+                 "kept neural by it, %llu over-limit measurement(s), %llu probe(s) on neural frames (mean %.1f%% unusable, "
+                 "%.1f px/frame).", ap.rej_pct, ap.motion_px, w_why[(int)why::unsettled],
+                 g_guard.trips - w_trips0, w_probes, w_p_n ? w_p_rej / w_p_n : 0.0, w_p_n ? w_p_mot / w_p_n : 0.0);
+        mgpu::diag::info(l);
+    }
+    w_trips0 = g_guard.trips; w_probes = 0; w_p_rej = w_p_mot = 0.0; w_p_n = 0;
     w_neural = w_reused = w_px = w_off = w_dep = 0;
     for (auto &x : w_why) x = 0;
     w_gpu = 0.0; w_gpu_n = 0; w_t0 = now;
@@ -436,9 +481,18 @@ void collect(ID3D12Fence *fence)
     {
         if (!g_pend[i].used || g_pend[i].fv > done) continue;
         g_pend[i].used = false;
-        unsigned v[3];
+        unsigned v[4];
         memcpy(v, g_rb_map + i * kStride, sizeof v);
         if (v[0] == 0) continue;
+        // LR124 (NA1): every measurement feeds the motion guard; a probe's is
+        // only that (it showed nothing, so it is not in the fill rates, the
+        // cuts or the warp's GPU time).
+        g_guard.measure(ap_now(), v[0], (unsigned long long)v[1] + v[2], v[3], g_pend[i].span);
+        if (g_pend[i].probe)
+        {
+            ++w_probes; w_p_rej += g_guard.last_rej; w_p_mot += g_guard.last_motion; ++w_p_n;
+            continue;
+        }
         w_px += v[0]; w_off += v[1]; w_dep += v[2];
         // Most of the picture had to come from the game frame: the next frame
         // is neural-rendered whatever the count says (nr_interval::cut).
@@ -545,7 +599,10 @@ bool keep(const keep_in &in)
     return true;
 }
 
-bool warp(const warp_in &in)
+// LR124: one body for the reuse warp and the NA1 probe. A probe runs the same
+// reprojection test on one pixel in 16 of a NEURAL frame - before keep()
+// replaces the kept frame - and writes nothing but its counts.
+static bool record(const warp_in &in, bool probe)
 {
     if (g_off_this_arm || g_dev == nullptr || g_hist == nullptr || g_kept_frame == 0) return false;
     if (in.dev != g_dev || in.cl == nullptr || in.out == nullptr || in.mv == nullptr || in.mv_w == 0 || in.mv_h == 0)
@@ -561,12 +618,13 @@ bool warp(const warp_in &in)
         return false;
     }
     collect(in.fence);
+    if (probe && in.fence == nullptr) return false;   // nothing could ever read its counts
     if (g_ts_freq == 0.0 && in.q != nullptr)
     {
         UINT64 fq = 0;
         if (SUCCEEDED(in.q->GetTimestampFrequency(&fq)) && fq != 0) g_ts_freq = (double)fq;
     }
-    if (!g_said_on)
+    if (!g_said_on && !probe)
     {
         g_said_on = true;
         char l[300];
@@ -583,7 +641,7 @@ bool warp(const warp_in &in)
     const DXGI_FORMAT vf = typed(g_fmt);
     bool fill = false;
     DXGI_FORMAT cf = DXGI_FORMAT_UNKNOWN;
-    if (in.cur != nullptr)
+    if (in.cur != nullptr && !probe)
     {
         const D3D12_RESOURCE_DESC cd = in.cur->GetDesc();
         cf = typed(cd.Format);
@@ -596,7 +654,7 @@ bool warp(const warp_in &in)
     const unsigned slot = g_slot;
     g_slot = (g_slot + 1u) % kSlots;
     const bool slot_free = !g_pend[slot].used;
-    if (g_qh != nullptr && slot_free) cl->EndQuery(g_qh, D3D12_QUERY_TYPE_TIMESTAMP, slot * 2u);
+    if (g_qh != nullptr && slot_free && !probe) cl->EndQuery(g_qh, D3D12_QUERY_TYPE_TIMESTAMP, slot * 2u);
 
     cl->CopyBufferRegion(g_stat, 0, g_zero, 0, 16);
     barrier(cl, g_stat, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -637,6 +695,7 @@ bool warp(const warp_in &in)
     if (has_d && in.d_inverted) flags |= F_DINV;
     if (fill) flags |= F_FILL;
     if (is_float(vf)) flags |= F_FLOAT;
+    if (probe) flags |= F_PROBE;   // LR124 (NA1)
     const float dtol = 0.10f;
     UINT c[12];
     c[0] = g_w; c[1] = g_h;
@@ -647,27 +706,66 @@ bool warp(const warp_in &in)
     c[10] = flags;
     memcpy(&c[11], &dtol, 4);
     cl->SetComputeRoot32BitConstants(1, 12, c, 0);
-    cl->Dispatch((g_w + 7u) / 8u, (g_h + 7u) / 8u, 1);
+    if (probe) cl->Dispatch((g_w + 31u) / 32u, (g_h + 31u) / 32u, 1);   // LR124: one thread per 4x4 block
+    else cl->Dispatch((g_w + 7u) / 8u, (g_h + 7u) / 8u, 1);
 
-    D3D12_RESOURCE_BARRIER ub{};
-    ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-    ub.UAV.pResource = in.out;
-    cl->ResourceBarrier(1, &ub);
+    if (!probe)
+    {
+        D3D12_RESOURCE_BARRIER ub{};
+        ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        ub.UAV.pResource = in.out;
+        cl->ResourceBarrier(1, &ub);
+    }
     barrier(cl, g_stat, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
     if (slot_free)
     {
         cl->CopyBufferRegion(g_rb, (UINT64)slot * kStride, g_stat, 0, 16);
-        if (g_qh != nullptr)
+        if (g_qh != nullptr && !probe)
         {
             cl->EndQuery(g_qh, D3D12_QUERY_TYPE_TIMESTAMP, slot * 2u + 1u);
             cl->ResolveQueryData(g_qh, D3D12_QUERY_TYPE_TIMESTAMP, slot * 2u, 2, g_rb, (UINT64)slot * kStride + 32u);
         }
-        if (in.fence != nullptr) { g_pend[slot].used = true; g_pend[slot].fv = in.fence_value; }
+        if (in.fence != nullptr)
+        {
+            g_pend[slot].used = true; g_pend[slot].fv = in.fence_value;
+            g_pend[slot].probe = probe; g_pend[slot].span = in.span;   // LR124
+        }
     }
     barrier(cl, g_stat, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
     if (in.fence != nullptr) g_set_fv[par] = in.fence_value;   // LR108: this set is read until that value
     return true;
 }
+
+bool warp(const warp_in &in) { return record(in, false); }
+
+// ---- LR124 (NA1) ----
+bool probe(const warp_in &in)
+{
+    if (!adapt() || interval() <= 1) return false;
+    return record(in, true);
+}
+void poll(ID3D12Fence *fence)
+{
+    if (g_guard_reset.exchange(false, std::memory_order_relaxed)) g_guard.reset();   // asked by set_adapt
+    collect(fence);
+}
+bool adapt()
+{
+    int a = g_adapt.load(std::memory_order_relaxed);
+    if (a < 0) { read_keys(); a = g_adapt.load(std::memory_order_relaxed); }
+    return a != 0;
+}
+void set_adapt(bool on)
+{
+    const int v = on ? 1 : 0;
+    if (g_adapt.exchange(v, std::memory_order_relaxed) != v)
+    {
+        g_guard_reset.store(true, std::memory_order_relaxed);   // the guard is the bridge thread's: it resets it
+        g_fresh.store(true, std::memory_order_relaxed);
+    }
+}
+bool unsettled() { return adapt() && g_guard.unsettled(); }
+void adapt_step() { g_guard.step(); }
 
 void note(mgpu::nr_interval::why w)
 {
@@ -678,7 +776,7 @@ void note(mgpu::nr_interval::why w)
     {
         ++w_neural; ++g_neural; a_neural.store(g_neural, std::memory_order_relaxed);
         const int i = (int)w;
-        if (i >= 0 && i < 9) ++w_why[i];
+        if (i >= 0 && i < mgpu::nr_interval::WHY_N) ++w_why[i];
     }
     report(false);
 }

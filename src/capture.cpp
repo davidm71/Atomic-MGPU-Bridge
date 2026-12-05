@@ -1694,7 +1694,7 @@ struct sw_step { int round = 0; bm_stats r; bool flagged = false; char why[64] =
 // NB2: nr - 0 = the sweep-wide rule (BenchSweepNR / BenchSweepNRStart), 1 = hold
 // at nr_pct, 2 = dynamic with NR time budget `budget` ms (0 = no budget).
 // LR108: ne - NrInterval for this step (1-3), 0 = leave it as set.
-struct sw_cfg { int gen = 4, cap = 40, mult = 2; int nr = 0, nr_pct = 0, budget = 0; int ne = 0, nh = -1; char name[40] = {}; bm_series acc;
+struct sw_cfg { int gen = 4, cap = 40, mult = 2; int nr = 0, nr_pct = 0, budget = 0; int ne = 0, nh = -1; int ht = -1, na = -1, fp = -1, pw = -1, hh = -1, ss = -1; char name[48] = {}; bm_series acc;
                 std::vector<sw_step> steps; };
 std::vector<sw_cfg> g_sw_cfg;              // worker thread
 std::vector<std::string> g_sw_lines;       // worker thread: one line per step
@@ -1723,6 +1723,11 @@ int g_sw_nr0 = 0;   // the scale when the sweep began (%), for BenchSweepNRStart
 int g_sw_nrstart = 0;   // the common start in force for this sweep (%), 0 = none
 int g_sw_ne0 = 0;       // LR108: NrInterval when the sweep began (restored at the end), 0 = none
 int g_sw_nh0 = -1;      // LR109: NrPaceHold when the sweep began (restored at the end), -1 = none
+int g_sw_ht0 = -1;      // LR124: HudTileSkip likewise
+int g_sw_na0 = -1;      // LR124: NrAdapt likewise
+int g_sw_fp0 = -1;      // LR125: FGFirstOnGrid likewise
+int g_sw_pw0 = -1, g_sw_hh0 = -1;   // LR127: FGPreciseWait / FGHandoffHold likewise
+int g_sw_ss0 = -1;      // LR128: FGScreenTrim likewise
 const char *SW_DEFAULT = "amd:40x4,amd:50x3,nv:40x4,nv:50x3";
 
 // BM5: "BenchSweep=" pasted into the value (BenchSweep=BenchSweep=amd:...) is dropped.
@@ -1765,6 +1770,35 @@ bool sw_parse(const char *list, std::vector<sw_cfg> &out, char *bad, size_t bn)
             else ok = false;
         }
         if (ok) ok = cap >= 20 && cap <= 240 && mult >= 2 && mult <= (c.gen == 3 ? 4 : 6);
+        // LR124: optional +t0 / +t1 at the very end - HUD tile skip off / on for
+        // this step (HudTileSkip), so one sweep compares the two in one session.
+        // LR125: and +f0 / +f1 - the first in-between frame on the timetable
+        // (FGFirstOnGrid). Both may be given, in either order: nv:40x4+t1+f0.
+        // LR127: +p0 / +p1 precise frame waits (FGPreciseWait), +h0 / +h1 the
+        // first-frame hold (FGHandoffHold): nv:40x4+p1+h1.
+        // LR128: +s0 / +s1 / +s2 the screen trim (FGScreenTrim): nv:40x4+s2.
+        // A step without one of these runs with the value from before the sweep
+        // (LR128; through LR127 it kept whatever the step before had set).
+        if (ok)
+        {
+            char *pl = strchr(tok, '+');
+            if (pl != nullptr)
+            {
+                for (char *q = pl; ok && *q == '+'; q += 3)
+                {
+                    if ((q[1] == 't' || q[1] == 'f' || q[1] == 'p' || q[1] == 'h' || q[1] == 's') &&
+                        (q[2] == '0' || q[2] == '1' || (q[1] == 's' && q[2] == '2')) && (q[3] == 0 || q[3] == '+'))
+                    {
+                        const int v = q[2] - '0';
+                        if (q[1] == 't') c.ht = v; else if (q[1] == 'f') c.fp = v; else if (q[1] == 'p') c.pw = v;
+                        else if (q[1] == 'h') c.hh = v; else c.ss = v;
+                    }
+                    else ok = false;
+                    if (q[3] == 0) break;
+                }
+                *pl = 0;
+            }
+        }
         // LR108: optional /1, /2 or /3 - NrInterval for this step (nv:40x4/2).
         // Cut off before the @ option is read, so @dyn/2 and @60/3 both work.
         // LR109: /2n or /3n - the same without the reused-frame hold (NE2), for A/B.
@@ -1774,9 +1808,11 @@ bool sw_parse(const char *list, std::vector<sw_cfg> &out, char *bad, size_t bn)
             if (sl != nullptr)
             {
                 const bool nohold = sl[1] >= '2' && sl[1] <= '3' && sl[2] == 'n' && sl[3] == 0;
-                const int v = (sl[1] >= '1' && sl[1] <= '3' && (sl[2] == 0 || nohold)) ? sl[1] - '0' : 0;
+                // LR124: /2a or /3a - with the motion guard (NrAdapt=1); any other /N runs without it
+                const bool adapt = sl[1] >= '2' && sl[1] <= '3' && sl[2] == 'a' && sl[3] == 0;
+                const int v = (sl[1] >= '1' && sl[1] <= '3' && (sl[2] == 0 || nohold || adapt)) ? sl[1] - '0' : 0;
                 if (v == 0) ok = false;
-                else { c.ne = v; c.nh = nohold ? 0 : 1; *sl = 0; }
+                else { c.ne = v; c.nh = nohold ? 0 : 1; c.na = adapt ? 1 : 0; *sl = 0; }
             }
         }
         // NB2: optional neural resolution per configuration: @60 holds 60%,
@@ -1805,8 +1841,21 @@ bool sw_parse(const char *list, std::vector<sw_cfg> &out, char *bad, size_t bn)
         else if (c.nr == 2 && c.budget > 0) snprintf(nrs, sizeof nrs, " b%dms", c.budget);
         else if (c.nr == 2) snprintf(nrs, sizeof nrs, " dyn");
         char nes[16] = "";   // LR108
-        if (c.ne > 0) snprintf(nes, sizeof nes, " NR1/%d%s", c.ne, c.nh == 0 ? " nohold" : "");
-        snprintf(c.name, sizeof c.name, "%s %dx%d%s%s", c.gen == 3 ? "AMD" : "NVIDIA", cap, mult, nrs, nes);
+        if (c.ne > 0) snprintf(nes, sizeof nes, " NR1/%d%s", c.ne, c.nh == 0 ? " nohold" : (c.na == 1 ? " adapt" : ""));
+        snprintf(c.name, sizeof c.name, "%s %dx%d%s%s%s%s", c.gen == 3 ? "AMD" : "NVIDIA", cap, mult, nrs, nes,
+                 c.ht == 0 ? " tiles off" : (c.ht == 1 ? " tiles on" : ""),   // LR124
+                 c.fp == 0 ? " first old" : (c.fp == 1 ? " first new" : ""));   // LR125
+        if (c.pw >= 0 || c.hh >= 0)   // LR127
+        {
+            const size_t u = strlen(c.name);
+            snprintf(c.name + u, sizeof c.name - u, "%s%s", c.pw == 0 ? " p0" : (c.pw == 1 ? " p1" : ""),
+                     c.hh == 0 ? " h0" : (c.hh == 1 ? " h1" : ""));
+        }
+        if (c.ss >= 0)   // LR128
+        {
+            const size_t u = strlen(c.name);
+            snprintf(c.name + u, sizeof c.name - u, " s%d", c.ss);
+        }
         out.push_back(c);
     }
     return !out.empty();
@@ -1820,8 +1869,21 @@ void sw_label(const sw_cfg &c)
     else if (c.nr == 2 && c.budget > 0) snprintf(nrs, sizeof nrs, " B%dMS", c.budget);
     else if (c.nr == 2) snprintf(nrs, sizeof nrs, " DYN");
     char nes[16] = "";   // LR108
-    if (c.ne > 0) snprintf(nes, sizeof nes, " NR1/%d%s", c.ne, c.nh == 0 ? " NH" : "");
-    snprintf(g_sw_label, sizeof g_sw_label, "%s %dX%d%s%s", c.gen == 3 ? "AMD" : "NV", c.cap, c.mult, nrs, nes);
+    if (c.ne > 0) snprintf(nes, sizeof nes, " NR1/%d%s", c.ne, c.nh == 0 ? " NH" : (c.na == 1 ? " A" : ""));
+    snprintf(g_sw_label, sizeof g_sw_label, "%s %dX%d%s%s%s%s", c.gen == 3 ? "AMD" : "NV", c.cap, c.mult, nrs, nes,
+             c.ht == 0 ? " T0" : (c.ht == 1 ? " T1" : ""),   // LR124
+             c.fp == 0 ? " F0" : (c.fp == 1 ? " F1" : ""));   // LR125
+    if (c.pw >= 0 || c.hh >= 0)   // LR127
+    {
+        const size_t u = strlen(g_sw_label);
+        snprintf(g_sw_label + u, sizeof g_sw_label - u, "%s%s", c.pw == 0 ? " P0" : (c.pw == 1 ? " P1" : ""),
+                 c.hh == 0 ? " H0" : (c.hh == 1 ? " H1" : ""));
+    }
+    if (c.ss >= 0)   // LR128
+    {
+        const size_t u = strlen(g_sw_label);
+        snprintf(g_sw_label + u, sizeof g_sw_label - u, " S%d", c.ss);
+    }
 }
 
 void sweep_start()
@@ -1837,7 +1899,7 @@ void sweep_start()
     {
         char l[400]; snprintf(l, sizeof l, "[MGPU][BM3] BenchSweep: skipped what it could not read: %s "
                               "(write gen:CAPxMULT, e.g. amd:40x4,nv:50x3; AMD 2-4x, NVIDIA 2-6x, cap 20-240; "
-                              "optional @60 / @dyn / @b8 for neural resolution, /1 /2 /3 for NrInterval, /2n /3n without the hold)", bad);
+                              "optional @60 / @dyn / @b8 for neural resolution, /1 /2 /3 for NrInterval, /2n /3n without the hold, /2a /3a with the motion guard, +t0 / +t1 HUD tile skip off / on, +f0 / +f1 first in-between frame old / new timing, +p0 / +p1 precise waits, +h0 / +h1 first-frame hold)", bad);
         mgpu::diag::warn(l);
     }
     if (!any) { set_msg("Sweep not started: BenchSweep in mgpu.ini lists no configuration it can read.", "SWEEP NOT STARTED", 4000); return; }
@@ -1848,6 +1910,12 @@ void sweep_start()
     g_sw_lines.clear();
     g_sw_ne0 = mgpu::nrreuse::interval();   // LR108
     g_sw_nh0 = mgpu::nrreuse::hold() ? 1 : 0;   // LR109
+    g_sw_ht0 = mgpu::gpu1::ui_hud_tile_skip() ? 1 : 0;   // LR124
+    g_sw_na0 = mgpu::nrreuse::adapt() ? 1 : 0;           // LR124
+    g_sw_fp0 = mgpu::gpu1::ui_fg_first_on_grid() ? 1 : 0; // LR125
+    g_sw_pw0 = mgpu::gpu1::ui_fg_precise_wait() ? 1 : 0;   // LR127
+    g_sw_hh0 = mgpu::gpu1::ui_fg_handoff_hold() ? 1 : 0;   // LR127
+    g_sw_ss0 = mgpu::gpu1::ui_fg_screen_trim();              // LR128
     g_sw_rounds = get(S_SW_ROUNDS);
     g_sw_settle = get(S_SW_SETTLE);
     g_sw_dwell  = get(S_SW_SEC);
@@ -2023,6 +2091,12 @@ void sweep_finish(const char *why)
     mgpu::gpu1::ui_bs_end();   // also lets go of the held resolution (BM5)
     if (g_sw_ne0 > 0) { mgpu::nrreuse::set_interval(g_sw_ne0); g_sw_ne0 = 0; }   // LR108: NrInterval as before the sweep
     if (g_sw_nh0 >= 0) { mgpu::nrreuse::set_hold(g_sw_nh0 != 0); g_sw_nh0 = -1; }   // LR109: NrPaceHold likewise
+    if (g_sw_ht0 >= 0) { mgpu::gpu1::ui_set_hud_tile_skip(g_sw_ht0 != 0); g_sw_ht0 = -1; }   // LR124: HudTileSkip likewise
+    if (g_sw_na0 >= 0) { mgpu::nrreuse::set_adapt(g_sw_na0 != 0); g_sw_na0 = -1; }           // LR124: NrAdapt likewise
+    if (g_sw_fp0 >= 0) { mgpu::gpu1::ui_set_fg_first_on_grid(g_sw_fp0 != 0); g_sw_fp0 = -1; } // LR125: FGFirstOnGrid likewise
+    if (g_sw_pw0 >= 0) { mgpu::gpu1::ui_set_fg_precise_wait(g_sw_pw0 != 0); g_sw_pw0 = -1; }  // LR127
+    if (g_sw_hh0 >= 0) { mgpu::gpu1::ui_set_fg_handoff_hold(g_sw_hh0 != 0); g_sw_hh0 = -1; }  // LR127
+    if (g_sw_ss0 >= 0) { mgpu::gpu1::ui_set_fg_screen_trim(g_sw_ss0); g_sw_ss0 = -1; }          // LR128
     g_bm_dly_ovr.store(-1); g_bm_len_ovr.store(-1);
     g_sw_in_step = false;
     g_sw.store(0);
@@ -2157,8 +2231,25 @@ void sweep_tick()
     if (idx >= g_sw_steps.load()) { sweep_finish("done"); return; }
     const sw_cfg &c = g_sw_cfg[(size_t)idx % g_sw_cfg.size()];
     mgpu::gpu1::ui_bs_apply(c.gen, c.cap, c.mult);
+    // LR128: an option the step does not give takes the value from before the sweep,
+    // so "nv:40x4,nv:40x4+p1" is a real A/B. Through LR127 a step without it kept
+    // whatever the step before had set.
     if (c.ne > 0) mgpu::nrreuse::set_interval(c.ne);   // LR108: restored when the sweep ends
+    else if (g_sw_ne0 > 0) mgpu::nrreuse::set_interval(g_sw_ne0);
     if (c.nh >= 0) mgpu::nrreuse::set_hold(c.nh != 0);   // LR109: likewise
+    else if (g_sw_nh0 >= 0) mgpu::nrreuse::set_hold(g_sw_nh0 != 0);
+    if (c.ht >= 0) mgpu::gpu1::ui_set_hud_tile_skip(c.ht != 0);   // LR124: likewise
+    else if (g_sw_ht0 >= 0) mgpu::gpu1::ui_set_hud_tile_skip(g_sw_ht0 != 0);
+    if (c.na >= 0) mgpu::nrreuse::set_adapt(c.na != 0);            // LR124: likewise
+    else if (g_sw_na0 >= 0) mgpu::nrreuse::set_adapt(g_sw_na0 != 0);
+    if (c.fp >= 0) mgpu::gpu1::ui_set_fg_first_on_grid(c.fp != 0); // LR125: likewise
+    else if (g_sw_fp0 >= 0) mgpu::gpu1::ui_set_fg_first_on_grid(g_sw_fp0 != 0);
+    if (c.pw >= 0) mgpu::gpu1::ui_set_fg_precise_wait(c.pw != 0);  // LR127
+    else if (g_sw_pw0 >= 0) mgpu::gpu1::ui_set_fg_precise_wait(g_sw_pw0 != 0);
+    if (c.hh >= 0) mgpu::gpu1::ui_set_fg_handoff_hold(c.hh != 0);  // LR127
+    else if (g_sw_hh0 >= 0) mgpu::gpu1::ui_set_fg_handoff_hold(g_sw_hh0 != 0);
+    if (c.ss >= 0) mgpu::gpu1::ui_set_fg_screen_trim(c.ss);         // LR128
+    else if (g_sw_ss0 >= 0) mgpu::gpu1::ui_set_fg_screen_trim(g_sw_ss0);
     // NB2: this configuration's own neural resolution, else the sweep-wide rule.
     if (c.nr == 1)
     {

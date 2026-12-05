@@ -1942,9 +1942,10 @@ static void draw_mgpu_overlay_body(reshade::api::effect_runtime *)
     {
         const int fgm = mgpu::gpu1::ui_frame_gen();
         const char *e = (fgm == 0) ? "off" : (fgm == 2) ? "motion view" : (fgm == 3) ? "AMD FSR 3"
-                      : (fgm == 4) ? "NVIDIA DLSS FG" : "BUILT-IN";
+                      : (fgm == 4) ? "NVIDIA DLSS FG" : (fgm == 5) ? "NVIDIA VFG" : "BUILT-IN";   // LR138
         char mul[16] = "", cap[24] = "";
         if (fgm == 4) snprintf(mul, sizeof mul, ", %dx", mgpu::gpu1::ui_fg_mult());
+        if (fgm == 5) snprintf(mul, sizeof mul, ", %dx", mgpu::gpu1::ui_vfg_mult());
         if (mgpu::gpu1::ui_tf_cap_on()) snprintf(cap, sizeof cap, ", cap %d", mgpu::gpu1::ui_tf_cap());
         snprintf(sm, sizeof sm, "%s%s%s", e, mul, cap);
     }
@@ -1992,14 +1993,23 @@ static void draw_mgpu_overlay_body(reshade::api::effect_runtime *)
         }
         ImGui::BeginDisabled(!fg_on);
         // FSR1: which generator.
-        int eng = (fgm == 3) ? 1 : (fgm == 4) ? 2 : 0;
+        int eng = (fgm == 3) ? 1 : (fgm == 4) ? 2 : (fgm == 5) ? -1 : 0;   // LR145: VFG selects none of the three
         ImGui::TextUnformatted("Generator");
         ImGui::SameLine();
-        if (ui_tip(ImGui::RadioButton("BUILT-IN##fge", &eng, 0), "The mod's own generator: one in-between frame per real frame, made from\nthe game's motion vectors.") && (fgm == 3 || fgm == 4)) mgpu::gpu1::ui_set_frame_gen(1);
+        if (ui_tip(ImGui::RadioButton("BUILT-IN##fge", &eng, 0), "The mod's own generator: one in-between frame per real frame, made from\nthe game's motion vectors.") && (fgm == 3 || fgm == 4 || fgm == 5)) mgpu::gpu1::ui_set_frame_gen(1);
         ImGui::SameLine();
         if (ui_tip(ImGui::RadioButton("AMD FSR 3##fge", &eng, 1), "AMD FSR 3 frame generation. Needs\namd_fidelityfx_framegeneration_dx12.dll in the mgpu folder.") && fgm != 3) mgpu::gpu1::ui_set_frame_gen(3);
         ImGui::SameLine();
         if (ui_tip(ImGui::RadioButton("NVIDIA DLSS FG##fge", &eng, 2), "NVIDIA DLSS Frame Generation on the second GPU (RTX 40/50), 2x to 6x as\nits driver allows. Uses the driver's own model.") && fgm != 4) mgpu::gpu1::ui_set_frame_gen(4);   // DLSSG1
+        // LR138: NVIDIA VFG is chosen in mgpu.ini (FrameGen=5 / VFGFallback=1); the panel only shows it.
+        if (fgm == 5 || mgpu::gpu1::ui_vfg_standing_in())
+        {
+            const int vs = mgpu::gpu1::ui_vfg_status();
+            const char *vt = vs == 2 ? "running" : vs == 1 ? "preparing (the first time can take minutes)"
+                           : vs == 3 ? "FAILED - see ReShade.log [MGPU][VFG]" : "not started";
+            if (fgm == 5) ImGui::Text("NVIDIA VFG (FrameGen=5 in mgpu.ini), %dx: %s.", mgpu::gpu1::ui_vfg_mult(), vt);
+            else ImGui::Text("No motion vectors - NVIDIA VFG is standing in (VFGFallback=1): %s.", vt);
+        }
         if (fgm == 4)
         {
             const int ds = mgpu::gpu1::ui_dlssg_state();
@@ -2540,6 +2550,21 @@ static void draw_mgpu_overlay_body(reshade::api::effect_runtime *)
             if (ui_tip(ImGui::Checkbox("Ring window (drop stale backlog)", &rwb), "When the second GPU falls behind, older waiting frames are dropped so it\nalways works on the newest. Restart to apply.") &&
                 mgpu::gpu1::ui_ini_write("RingWindow", rwb ? 1 : 0))
                 rw = rwb ? 1 : 0;
+
+            // LR122 (PT1): predictive frame transport, live. Before arm the stream
+            // has not read the file yet: show the file.
+            {
+                bool pt = st.armed ? mgpu::gpu1::ui_predict_send() : (mgpu::gpu1::ui_ini_read("PredictSend", 0) != 0);
+                if (ui_tip(ImGui::Checkbox("Predictive transport (send only frames the second GPU will use)", &pt),
+                           "When the second GPU needs longer per frame than the game, frames that a newer one\n"
+                           "would overtake before it is free are not sent across PCIe at all. The second GPU\n"
+                           "gets the same frames; the bus carries less. Sends every frame whenever it is not\n"
+                           "sure, and while the second GPU keeps up. Logged every 10 s as [MGPU][PT1]. Live."))
+                {
+                    mgpu::gpu1::ui_set_predict_send(pt);
+                    (void)mgpu::gpu1::ui_ini_write("PredictSend", pt ? 1 : 0);
+                }
+            }
 
             // ---- OPT2: late-latch, live. Applied immediately AND written to mgpu.ini
             // so the next launch starts the same way. Before arm, the arm reads the

@@ -17,13 +17,12 @@ WHAT YOU NEED
   reported working - an RTX 4090, in Cyberpunk 2077). USE AN RTX 50- OR
   40-SERIES CARD AS THE SECOND CARD. On a card
   that cannot run it, the driver refuses it ("FeatureNotSupported",
-  0xBAD00001) and you get the picture without neural rendering. The
-  installer's Check and the log both warn when no RTX 50- or 40-series card is found.
+  0xBAD00001) and you get the picture without neural rendering. The log
+  warns when no RTX 50- or 40-series card is found.
 
 - A monitor plugged into the SECOND card. Recommended: the card that renders
   the game runs HEADLESS (no monitor at all), and your monitor hangs off the
   second card, which does the neural work, frame generation and the display.
-  The installer's check shows which card each monitor is plugged into.
 
 - For HDR: turn on HDR in Windows' display settings. The picture follows each
   game's own HDR setting; HDR=1 also turns SDR games into HDR.
@@ -42,24 +41,15 @@ WHAT YOU NEED
 
 - Do not run another neural rendering add-on at the same time.
 
-INSTALL - THE EASY WAY
-----------------------
+INSTALL
+-------
 
-1. Unpack this zip anywhere and run AtomicMGPU-Setup.exe from that folder.
-2. Pick the game (Steam games are listed; "Browse..." for any other game's
-   .exe) and click Install / Update. The game must be closed.
-3. YOUR OWN nvngx_dlssnr.dll: the installer looks for a copy already on this
-   PC (for example in another game set up for the bridge) and offers to copy
-   it into the game's mgpu folder; "Add my nvngx_dlssnr.dll..." lets you pick
-   it. It is not included and may not be redistributed.
+(An installer, AtomicMGPU-Setup.exe, which does all of this for you -
+including ReShade and finding your nvngx_dlssnr.dll - is available to Patreon
+supporters.)
 
-The installer checks the folder first and says what is missing. It adds
-ReShade (with add-on support) as dxgi.dll if the game has none, puts AMD's
-frame generation DLL (for AMD FSR 3) in the mgpu folder, keeps your
-mgpu.ini when you update, and Uninstall removes exactly what it put in.
-
-INSTALL - BY HAND
------------------
+You need ReShade with add-on support (reshade.me, the "with full add-on
+support" download), installed into the game first.
 
 Everything goes in the folder that holds the game's .exe. In Steam:
 right-click the game -> Manage -> Browse local files, then go down until you
@@ -79,6 +69,12 @@ When you are done it should look like this:
     ReShade2.ini                      <- from this download
     mgpu\
         nvngx_dlssnr.dll              <- yours, NOT beside the .exe
+        amd_fidelityfx_framegeneration_dx12.dll
+                                      <- from this download's redist\mgpu
+                                         (for AMD FSR frame generation)
+        amd_fidelityfx_framegeneration_mgpu1_dx12.dll
+                                      <- optional, from the separate
+                                         rebuilt-AMD download (AMD 3x/4x)
     reshade-shaders\Shaders\
         mgpu_depth_tap.fx             <- from this download
 
@@ -86,6 +82,15 @@ When you are done it should look like this:
    nvngx_dlssnr.dll in it. Do not leave a copy beside the .exe: some games
    load it from there onto the wrong card. The panel says INSTALL PROBLEM if
    it finds one.
+
+   For AMD FSR frame generation, also copy
+   redist\mgpu\amd_fidelityfx_framegeneration_dx12.dll from this download
+   into that mgpu folder. Without it AMD frame generation is not offered;
+   NVIDIA frame generation and the built-in one do not need it.
+
+   For AMD 3x and 4x, put the rebuilt AMD library from the separate download
+   (amd_fidelityfx_framegeneration_mgpu1_dx12.dll) in the same mgpu folder,
+   BESIDE AMD's own DLL, not instead of it. Without it AMD runs 2x.
 
 2. Put mgpu_depth_tap.fx in ReShade's Shaders folder (usually
    reshade-shaders\Shaders in the game folder). You do not need to enable it;
@@ -161,6 +166,12 @@ EffectSearchPaths, or you are still in a menu.
 
 The neural picture never appears: nvngx_dlssnr.dll is missing from the mgpu
 folder.
+
+The game freezes, stutters, or an in-game frame counter or overlay stops
+updating while the neural picture is up: set GamePresentSkip=0 in mgpu.ini.
+Since 3.157 the bridge skips the game's own Present while its picture covers
+the game window (nobody sees those frames). A game that relies on its own
+Present may not like that; 0 turns it off.
 
 To report a problem: set DetailedLog=1 in mgpu.ini (or tick "Detailed log" in
 the panel), reproduce it, and send ReShade.log from the game folder.

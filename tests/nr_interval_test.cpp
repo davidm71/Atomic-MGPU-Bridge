@@ -195,6 +195,112 @@ static void test_motion()
                 err_px(pan, 3), a2, a3, r2, r3);
 }
 
+// ---- LR124: when the warp's counts are read ----
+// A reused frame's warp finds a cut (most of the picture unusable). Its counts
+// are ready once that frame's list has finished, which is before the next
+// decision. LR123 read them inside the NEXT warp - after the next decision -
+// so at NrInterval 3 the frame right after a cut was still reused (and at 2
+// the cut changed nothing). LR124 reads them first (nrreuse::poll).
+static std::string cut_run(int n, int frames, int cut_at, bool poll_first)
+{
+    std::string p;
+    bool have = false, fresh = false, pending_cut = false;
+    unsigned reused = 0;
+    for (int f = 0; f < frames; ++f)
+    {
+        if (poll_first && pending_cut) { fresh = true; pending_cut = false; }
+        in c = ok(n);
+        c.hist_ok = have; c.reused_since_nr = reused; c.age = reused + 1u;
+        c.fresh = fresh; fresh = false;
+        if (reuse(c))
+        {
+            if (!poll_first && pending_cut) { fresh = true; pending_cut = false; }   // LR123: read inside this warp
+            p += 'R'; ++reused;
+            if (f == cut_at) pending_cut = true;
+        }
+        else { p += 'N'; have = true; reused = 0; }
+    }
+    return p;
+}
+static void test_cut_timing()
+{
+    // the warp at frame 1 sees a cut
+    CHECK(cut_run(3, 6, 1, false) == "NRRNRR");   // LR123: frame 2 reused anyway
+    CHECK(cut_run(3, 6, 1, true)  == "NRNRRN");   // LR124: frame 2 neural
+    CHECK(cut_run(2, 6, 1, true)  == "NRNRNR");   // at 2 the next frame is due anyway
+}
+
+// ---- LR124 (NA1): the motion guard ----
+static void test_guard()
+{
+    adapt_params p;   // 5 %, 8 px, calm 2
+    guard g;
+    CHECK(g.unsettled());                        // nothing measured yet: neural
+    g.measure(p, 1000, 10, 3000, 1);             // 1 %, 3 px
+    CHECK(!g.unsettled());
+    g.measure(p, 1000, 60, 3000, 1);             // 6 % unusable: over
+    CHECK(g.unsettled() && g.trips == 1);
+    g.step(); CHECK(g.unsettled());              // 1 calm frame left
+    g.step(); CHECK(!g.unsettled());             // two frames later, free
+    g.measure(p, 1000, 0, 9000, 1);              // 9 px a frame: over
+    CHECK(g.unsettled() && g.trips == 2);
+    g.reset(); g.measure(p, 1000, 0, 9000, 2);   // 9 px over TWO game frames = 4.5 a frame
+    CHECK(!g.unsettled());
+    g.measure(p, 0, 0, 0, 1);                    // an empty count is ignored
+    CHECK(!g.unsettled());
+    adapt_params p0; p0.calm = 0;                // calm 0 still holds the next frame
+    guard h; h.measure(p0, 100, 50, 0, 1); CHECK(h.unsettled()); h.step(); CHECK(!h.unsettled());
+}
+
+// A run of real frames with a scene: motion[f] px/frame, rej[f] % unusable.
+// Every frame is measured (reused: the warp; neural: the probe) and the
+// measurement is read before the NEXT decision, as gpu1_context does.
+static std::string adapt_run(int n, const std::vector<double> &motion, const std::vector<double> &rej)
+{
+    adapt_params p;
+    guard g;
+    std::string out;
+    bool have = false;
+    unsigned reused = 0;
+    for (size_t f = 0; f < motion.size(); ++f)
+    {
+        in c = ok(n);
+        c.hist_ok = have; c.reused_since_nr = reused; c.age = reused + 1u;
+        c.unsettled = g.unsettled();
+        const bool r = reuse(c);
+        g.step();
+        // measured only with a kept frame to measure against (the warp, or the
+        // probe before keep() - the first neural frame of a run has none)
+        if (have) g.measure(p, 10000, (unsigned long long)(rej[f] * 100.0), (unsigned long long)(motion[f] * 10000.0), 1);
+        if (r) { out += 'R'; ++reused; } else { out += 'N'; have = true; reused = 0; }
+    }
+    return out;
+}
+static void test_adapt_scenes()
+{
+    // still (1 px), a fast pan (20 px) for 8 frames, still again
+    std::vector<double> m, r;
+    for (int i = 0; i < 8; ++i)  { m.push_back(1.0);  r.push_back(0.5); }
+    for (int i = 0; i < 8; ++i)  { m.push_back(20.0); r.push_back(3.0); }
+    for (int i = 0; i < 10; ++i) { m.push_back(1.0);  r.push_back(0.5); }
+    const std::string a2 = adapt_run(2, m, r), a3 = adapt_run(3, m, r);
+    // frame 0 neural (nothing measured); still: the usual pattern
+    CHECK(a2.substr(0, 8) == "NNRNRNRN");
+    CHECK(a3.substr(0, 8) == "NNRRNRRN");
+    // the pan's first frame can be reused (nothing has seen it yet); every
+    // frame after it is neural for the whole pan
+    CHECK(a2.substr(9, 7) == "NNNNNNN");
+    CHECK(a3.substr(9, 7) == "NNNNNNN");
+    // the pan ends at frame 16: frames 16 and 17 measure calm, 18 may reuse
+    CHECK(a2.substr(16, 2) == "NN" && a2.find('R', 16) == 18);
+    CHECK(a3.substr(16, 2) == "NN" && a3.find('R', 16) == 18);
+    // disocclusion alone (still camera, something moving across) also holds it neural
+    std::vector<double> m2(12, 1.0), r2(12, 0.5);
+    for (int i = 4; i < 9; ++i) r2[i] = 12.0;
+    const std::string d2 = adapt_run(2, m2, r2);
+    CHECK(d2.substr(5, 6) == "NNNNNN");
+}
+
 // ---- LR109: even timing (NE2) ----
 // The display side of NrInterval 2: game frames every T ms, a neural frame is
 // ready nr ms after capture, a reused one wr ms after. Returns the largest
@@ -367,7 +473,15 @@ int main()
     CHECK(!cut(1000, 600));
     CHECK(cut(1000, 601));
 
-    for (int w = 0; w <= 8; ++w) CHECK(text((why)w)[0] != '?');
+    for (int w = 0; w < WHY_N; ++w) CHECK(text((why)w)[0] != '?');
+    // LR124: the guard's refusal, and its place in the order
+    { in c = ok(2); c.unsettled = true; CHECK(decide(c) == why::unsettled); }
+    { in c = ok(2); c.unsettled = true; c.fresh = true; CHECK(decide(c) == why::fresh); }
+    { in c = ok(3); c.unsettled = true; c.reused_since_nr = 2; CHECK(decide(c) == why::unsettled); }
+    { in c = ok(1); c.unsettled = true; CHECK(decide(c) == why::every); }   // NrInterval 1: untouched
+    test_cut_timing();
+    test_guard();
+    test_adapt_scenes();
 
     test_tracker();
     test_descriptors();

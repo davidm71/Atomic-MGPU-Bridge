@@ -80,6 +80,10 @@ add_library(mgpu_bridge SHARED
     # TC1: temporal stabilisation of the NR output, OFF unless TemporalStab=1/2.
     # Holds no gpu1_context type.
     src/tstab.cpp
+    # LR138 (VF1): NVIDIA Video Frame Generation (Maxine VFX SDK, loaded at run time;
+    # nothing of NVIDIA's is linked or shipped). FrameGen=5 / VFGFallback=1, OFF by default.
+    src/vfg.cpp
+    src/vfg_hud.cpp
     # NE1: neural rendering on 1 of every N frames (NrInterval, 1 = every frame).
     # Holds no gpu1_context type.
     src/nrreuse.cpp
@@ -226,39 +230,6 @@ target_link_libraries(mgpu_bridge PRIVATE
 # trip as a logic error and teaches less - keep the first-try bar low.
 target_compile_options(mgpu_bridge PRIVATE /W3)
 
-# IN1: Optional installer component.
-# Automatically skipped when private installer sources are absent.
-enable_language(RC)
-
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/installer/setup.cpp"
-   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/installer/setup.rc"
-   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/installer/explorer_reg.hpp")
-
-    add_executable(atomic_mgpu_setup WIN32
-        installer/setup.cpp
-        installer/setup.rc
-    )
-
-    set_target_properties(atomic_mgpu_setup PROPERTIES
-        OUTPUT_NAME "AtomicMGPU-Setup"
-        MSVC_RUNTIME_LIBRARY "MultiThreaded")
-
-    target_compile_definitions(atomic_mgpu_setup PRIVATE
-        UNICODE _UNICODE WIN32_LEAN_AND_MEAN NOMINMAX)
-
-    target_link_options(atomic_mgpu_setup PRIVATE /MANIFEST:NO)
-
-    target_link_libraries(atomic_mgpu_setup PRIVATE
-        comctl32 comdlg32 shell32 shlwapi dxgi
-        version ole32 advapi32 gdi32)
-
-    target_include_directories(atomic_mgpu_setup PRIVATE
-        "${CMAKE_CURRENT_SOURCE_DIR}/installer")
-
-    message(STATUS "Atomic MGPU installer: enabled")
-else()
-    message(STATUS "Atomic MGPU installer: skipped (sources not present)")
-endif()
 
 option(MGPU_BUILD_TESTS "Build CPU-only adapter policy tests" OFF)
 if(MGPU_BUILD_TESTS)
@@ -326,12 +297,70 @@ if(MGPU_BUILD_TESTS)
     add_executable(mgpu_version_test tests/version_test.cpp)
     target_include_directories(mgpu_version_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     add_test(NAME mgpu_version_test COMMAND mgpu_version_test)
-    # LR118: Optional installer registry test.
-if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/installer/explorer_reg.hpp"
-   AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/explorer_reg_test.cpp")
-   add_executable(mgpu_explorer_reg_test tests/explorer_reg_test.cpp)
-    add_test(NAME mgpu_explorer_reg_test COMMAND mgpu_explorer_reg_test)
-endif()
+    # LR122: predictive frame transport (PredictSend) in a producer/bus/consumer simulation
+    add_executable(mgpu_predict_send_test tests/predict_send_test.cpp)
+    add_test(NAME mgpu_predict_send_test COMMAND mgpu_predict_send_test)
+    # LR125 (FP1): the first in-between frame on the timetable
+    add_executable(mgpu_fg_first_test tests/fg_first_test.cpp)
+    target_include_directories(mgpu_fg_first_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_fg_first_test COMMAND mgpu_fg_first_test)
+    # LR128 (FP5): per-slot screen trim
+    add_executable(mgpu_fg_trim_test tests/fg_trim_test.cpp)
+    target_include_directories(mgpu_fg_trim_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_fg_trim_test COMMAND mgpu_fg_trim_test)
+    # LR131 (PD1): the pacing probe's arithmetic
+    add_executable(mgpu_pace_probe_test tests/pace_probe_test.cpp)
+    target_include_directories(mgpu_pace_probe_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_pace_probe_test COMMAND mgpu_pace_probe_test)
+    # LR136 (GL1): the last in-between frame's advance
+    add_executable(mgpu_gen_last_adv_test tests/gen_last_adv_test.cpp)
+    target_include_directories(mgpu_gen_last_adv_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_gen_last_adv_test COMMAND mgpu_gen_last_adv_test)
+    add_executable(mgpu_dr9_test tests/dr9_test.cpp)
+    target_include_directories(mgpu_dr9_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_dr9_test COMMAND mgpu_dr9_test)
+    add_executable(mgpu_vfg_fallback_test tests/vfg_fallback_test.cpp)
+    target_include_directories(mgpu_vfg_fallback_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_vfg_fallback_test COMMAND mgpu_vfg_fallback_test)
+    # LR139 (VF3): VFG's ownership and teardown rules (owned worker, coalescing, bounded
+    # release, keep, poison, shutdown during preparation).
+    find_package(Threads REQUIRED)
+    add_executable(mgpu_vfg_life_test tests/vfg_life_test.cpp)
+    target_include_directories(mgpu_vfg_life_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(mgpu_vfg_life_test PRIVATE Threads::Threads)
+    add_test(NAME mgpu_vfg_life_test COMMAND mgpu_vfg_life_test)
+    # LR149: when the HUD-keep mask's per-pixel history may be trusted
+    add_executable(mgpu_vfg_hud_hist_test tests/vfg_hud_hist_test.cpp)
+    add_test(NAME mgpu_vfg_hud_hist_test COMMAND mgpu_vfg_hud_hist_test)
+    # LR153 (CAD1): when a new frame's copy may start, and how long it may be held
+    add_executable(mgpu_copy_after_draw_test tests/copy_after_draw_test.cpp)
+    target_include_directories(mgpu_copy_after_draw_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_copy_after_draw_test COMMAND mgpu_copy_after_draw_test)
+    # LR154 (GW1): where the game's own window goes
+    add_executable(mgpu_game_window_away_test tests/game_window_away_test.cpp)
+    target_include_directories(mgpu_game_window_away_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_game_window_away_test COMMAND mgpu_game_window_away_test)
+    # LR156-psc2 (PS2): where the hand-off timing comes from (portable).
+    add_executable(mgpu_pace_source_test tests/pace_source_test.cpp)
+    target_include_directories(mgpu_pace_source_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_pace_source_test COMMAND mgpu_pace_source_test)
+    # LR158: failure injection for HC1 (partial submission) and RG1 (ring-check measurement).
+    add_executable(mgpu_hc_rg_policy_test tests/hc_rg_policy_test.cpp)
+    target_include_directories(mgpu_hc_rg_policy_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_hc_rg_policy_test COMMAND mgpu_hc_rg_policy_test)
+    # LR139 (VF3): vfg_abi.hpp against NVIDIA's own headers (not in this repository).
+    # cmake -DMGPU_VFG_ABI_CUDA_INCLUDE=<CUDA include> -DMGPU_VFG_ABI_SDK_INCLUDE=<VFX SDK nvvfx\include>
+    #       [-DMGPU_VFG_ABI_FEATURE_INCLUDE=<features\nvvfxvideoframegeneration\include>]
+    if(MGPU_VFG_ABI_CUDA_INCLUDE AND MGPU_VFG_ABI_SDK_INCLUDE)
+        add_executable(mgpu_vfg_abi_check tests/vfg_abi_check.cpp)
+        target_include_directories(mgpu_vfg_abi_check PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src"
+            "${MGPU_VFG_ABI_CUDA_INCLUDE}" "${MGPU_VFG_ABI_SDK_INCLUDE}")
+        if(MGPU_VFG_ABI_FEATURE_INCLUDE)
+            target_include_directories(mgpu_vfg_abi_check PRIVATE "${MGPU_VFG_ABI_FEATURE_INCLUDE}")
+            target_compile_definitions(mgpu_vfg_abi_check PRIVATE MGPU_VFG_FEATURE_HEADER)
+        endif()
+        add_test(NAME mgpu_vfg_abi_check COMMAND mgpu_vfg_abi_check)
+    endif()
     set_tests_properties(mgpu_thread_life_test PROPERTIES TIMEOUT 60)   # a deadlock fails, never stalls
     # SF2: the real teardown drain on a real D3D12 device (WARP). Windows only.
     if(WIN32)

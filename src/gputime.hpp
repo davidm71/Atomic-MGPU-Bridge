@@ -31,6 +31,9 @@ void end(ID3D12GraphicsCommandList *cl, int slot);
 // signals a fence of its own behind the list, or keeps the slot until the
 // device is removed - it is never freed on a timer).
 void submitted(int slot, ID3D12Fence *fence, unsigned long long value);
+// LR158 (HC2): the list was executed only in part (its end mark was in a package that was never
+// sent): retired like submitted() - after the fence passes - but without a sample.
+void discard(int slot, ID3D12Fence *fence, unsigned long long value);
 // The list was NOT executed and never will be (Close failed, or it was reset
 // or dropped). The slot is freed at once - only safe because of that promise.
 void cancel(int slot);
@@ -61,9 +64,32 @@ struct overlap
     int present_n = 0, copy_n = 0;
 };
 bool around(long long a, long long b, ID3D12CommandQueue *self, overlap *out);
+// PD1 (LR131, PacingProbe=1): mark a list (between begin() and submitted()) so
+// that its interval, on the CPU's clock, can be collected with take_tagged()
+// once it has finished. A list that is cancelled or whose queue is forgotten
+// is never reported (its cookie is simply missing).
+void tag(int slot, unsigned long long cookie);
+struct tagged { unsigned long long cookie; long long a, b; };
+// Any thread: moves up to `max` finished tagged intervals to `out` (in no
+// particular order) and returns how many. `dropped` (optional): intervals lost
+// because nobody collected them (the buffer holds 8192).
+int  take_tagged(tagged *out, int max, unsigned long long *dropped);
 // GT2: just before the bridge releases a queue: drops our references to it,
 // the samples on it, and the device context when its last queue goes.
 void forget(ID3D12CommandQueue *q);
+
+// LR151 (PD2, PacingProbe=2): also time COPY-queue lists (with a COPY_QUEUE_
+// TIMESTAMP heap, where the device supports one). Off by default: copy lists
+// are then left unmeasured as before (CQ1). Read when a list begins.
+void set_copy_timing(bool on);
+// LR151 (PD2): did the device give copy-queue timestamps? (false until a copy
+// list was timed, or when it cannot.)
+bool copy_timing_ok();
+// LR151 (PD2): the mod's 3D work (every measured non-copy queue) around time t
+// (QPC), from the last ~30 s of finished lists: *running = a list was executing
+// at t; otherwise *last_end = when the latest one that finished before t ended.
+// false = no list known before t.
+bool idle_at(long long t, bool *running, long long *last_end);
 
 // XT1 (IN85, log only): what the timing code holds a reference to.
 void holds(const void *dev, const void *q, bool *has_dev, bool *has_q, int *queues);

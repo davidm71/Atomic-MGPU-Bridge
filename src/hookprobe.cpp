@@ -115,6 +115,41 @@ void check(bool force)
 
 } // namespace
 
+bool foreign(const void *fn, char *who, unsigned n)
+{
+    if (who != nullptr && n != 0) who[0] = 0;
+    wchar_t p[MAX_PATH] = {};
+    const UINT k = GetSystemDirectoryW(p, MAX_PATH);
+    if (k == 0 || k + 12 >= MAX_PATH) return false;
+    wcscat_s(p, MAX_PATH, L"\\dxgi.dll");
+    const HMODULE sys = GetModuleHandleW(p);
+    if (sys == nullptr || fn == nullptr) return false;
+    uintptr_t a = (uintptr_t)fn;
+    for (int hop = 0; hop < 7; ++hop)
+    {
+        HMODULE m = nullptr;
+        if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                (LPCWSTR)a, &m) || m != sys)
+        {
+            // Private trampoline memory (no module) is followed one more hop, to name whose it is.
+            uintptr_t to = 0;
+            if (m == nullptr && hop < 6 && jump_at(a, to) && to != 0 && to != a)
+            {
+                HMODULE m2 = nullptr;
+                if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                       (LPCWSTR)to, &m2) && m2 != nullptr && m2 != sys)
+                    a = to;
+            }
+            if (who != nullptr && n != 0) name_of(a, who, n);
+            return true;
+        }
+        uintptr_t to = 0;
+        if (!jump_at(a, to) || to == 0 || to == a) return false;
+        a = to;
+    }
+    return false;
+}
+
 void init(IUnknown *queue)
 {
     if (g_on || queue == nullptr) return;

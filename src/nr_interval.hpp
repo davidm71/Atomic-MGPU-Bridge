@@ -47,7 +47,9 @@ enum class why : int
     fresh = 6,       // a fresh neural frame was asked for (reset, cut, change)
     due = 7,         // N-1 frames reused already: neural this time
     stale = 8,       // the kept frame is too many game frames old
+    unsettled = 9,   // LR124 (NA1, NrAdapt=1): recent motion / disocclusion too high to reuse
 };
+const int WHY_N = 10;
 
 struct in
 {
@@ -59,6 +61,7 @@ struct in
     bool fresh = false;               // reset / cut / interval change pending
     unsigned reused_since_nr = 0;     // frames reused since the last neural frame
     unsigned long long age = 0;       // game frames between the kept frame and this one
+    bool unsettled = false;           // LR124 (NA1): the motion guard asks for neural (adapt::guard)
 };
 
 inline why decide(const in &c)
@@ -70,6 +73,7 @@ inline why decide(const in &c)
     if (!c.mv_ok) return why::no_mv;
     if (!c.hist_ok) return why::no_hist;
     if (c.fresh) return why::fresh;
+    if (c.unsettled) return why::unsettled;
     if (c.reused_since_nr + 1u >= (unsigned)n) return why::due;
     if (c.age == 0ull || c.age > max_age(n)) return why::stale;
     return why::reuse;
@@ -90,6 +94,7 @@ inline const char *text(why w)
     case why::fresh:   return "a fresh neural frame was needed (reset, cut or change)";
     case why::due:     return "neural frame due";
     case why::stale:   return "kept neural frame too old";
+    case why::unsettled: return "motion or disocclusion too high to reuse (NrAdapt)";
     }
     return "?";
 }
@@ -184,10 +189,54 @@ inline void reproject(float u, float v, float mvx, float mvy, float sx, float sy
 
 // A warp that could not use most of the picture (a camera cut, a fast turn):
 // the next frame is neural-rendered whatever the count says.
+// LR124: the warp's numbers are now read BEFORE the next frame's decision
+// (nrreuse::poll) - through LR123 they were read inside the next warp, i.e.
+// after the frame that should have been neural had already been reused.
 inline bool cut(unsigned long long px, unsigned long long rejected)
 {
     return px > 0ull && rejected * 100ull > px * 60ull;
 }
+
+// ---- LR124 (NA1): the motion guard, NrAdapt=1 ----
+// NrInterval still sets the most frames in a row that may be reused; the
+// guard only ever turns a reuse into a neural frame. It reads one measurement
+// per real frame: on a reused frame the warp's own numbers, on a neural frame
+// a probe (the same reprojection test on a sparse grid, nothing written) that
+// asks "how well would the kept frame have predicted THIS frame". While the
+// share of pixels the warp cannot use (off-screen + disocclusion) or the
+// motion per game frame is over its limit - or for `calm` frames after - every
+// frame is neural. With NrAdapt=0 none of this runs and decide() is LR123's.
+struct adapt_params
+{
+    double rej_pct = 5.0;      // NrAdaptRej: % of pixels the warp would fill from the game frame
+    double motion_px = 8.0;    // NrAdaptMotion: mean motion, output pixels per game frame
+    unsigned calm = 2;         // frames that must measure calm before reuse resumes
+};
+struct guard
+{
+    unsigned hold = 0;               // frames still forced neural
+    bool seen = false;               // at least one measurement this run
+    double last_rej = 0.0, last_motion = 0.0;
+    unsigned long long trips = 0;    // measurements over a limit
+    void reset() { *this = guard{}; }
+    // One measurement: px sampled, rej of them unusable, motion_sum = sum of
+    // per-pixel motion (output pixels, over `span` game frames).
+    void measure(const adapt_params &p, unsigned long long px, unsigned long long rej,
+                 unsigned long long motion_sum, unsigned long long span)
+    {
+        if (px == 0ull) return;
+        const double sp = (double)(span == 0ull ? 1ull : span);
+        last_rej = 100.0 * (double)rej / (double)px;
+        last_motion = (double)motion_sum / (double)px / sp;
+        seen = true;
+        if (last_rej > p.rej_pct || last_motion > p.motion_px) { hold = p.calm > 0u ? p.calm : 1u; ++trips; }
+    }
+    // Asked once per real frame, before decide(): true = this frame is neural.
+    // No measurement yet = unsettled (the first frames after a start are neural).
+    bool unsettled() const { return !seen || hold > 0u; }
+    // Once per real frame, after the decision.
+    void step() { if (hold > 0u) --hold; }
+};
 
 // ---- NE2 (LR109): even timing - hold reused frames to the neural delay ----
 // A reused frame is ready far sooner after its capture than a neural one (the

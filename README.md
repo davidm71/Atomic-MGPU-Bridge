@@ -63,7 +63,7 @@ own risk.
   documents as an RTX 50-series feature; an RTX 4090 has been reported working (Cyberpunk 2077).
   **Use an RTX 50-series (or RTX 40-series) card as the second card.** On a card that cannot run it, the driver
   refuses it ("FeatureNotSupported", 0xBAD00001) and you get the picture without neural
-  rendering; the installer's Check and the log both warn when no RTX 50- or 40-series card is found.
+  rendering; the log warns when no RTX 50- or 40-series card is found.
 - A monitor plugged into the **second** card. **Recommended: the card that renders the game
   runs headless** (no monitor), and your monitor hangs off the second card, which does the
   neural work, frame generation and the display.
@@ -75,18 +75,19 @@ own risk.
 
 ## Install
 
-1. Unpack the release zip anywhere and run **`AtomicMGPU-Setup.exe`** from that folder.
-2. Pick the game (your Steam games are listed; "Browse..." finds any other) and click
-   **Install / Update**. It checks the game folder first and says what is missing.
-3. Your own `nvngx_dlssnr.dll`: the installer looks for a copy already on this PC (another game
-   set up for the bridge, Downloads, Desktop, Documents) and offers to copy it into the game's
-   `mgpu` folder - or use "Add my nvngx_dlssnr.dll..." to pick it. It is never shipped.
+Install by hand - the steps, the folder layout and what each file is for are in `README.txt`
+(INSTALL). In short, into the folder with the game's `.exe`, with ReShade (add-on support)
+already installed there:
 
-The installer puts in the add-on and its files, the depth shader, and ReShade with add-on
-support (as `dxgi.dll`, or `d3d12.dll` when another mod owns `dxgi.dll`) if the game has no
-ReShade. It never overwrites your `mgpu.ini` (the new default goes beside it as
-`mgpu.ini.new`), and **Uninstall** removes exactly what it put in. Doing it by hand is
-described in `README.txt`.
+- `nvngx.dll_mgpu_bridge.addon64`, `mgpu.ini`, `gpu1.ini`, `ReShade2.ini` from this download;
+- `reshade-shaders\Shaders\mgpu_depth_tap.fx` from this download;
+- a `mgpu` folder holding your own `nvngx_dlssnr.dll` (never shipped) and, for AMD FSR frame
+  generation, `redist\mgpu\amd_fidelityfx_framegeneration_dx12.dll` from this download. For
+  AMD 3x/4x, add `amd_fidelityfx_framegeneration_mgpu1_dx12.dll` from the separate rebuilt-AMD
+  download beside it (not instead of it).
+
+An installer (`AtomicMGPU-Setup.exe`) that does all of this - ReShade included, and it finds
+your `nvngx_dlssnr.dll` - is available to Patreon supporters.
 
 ## Recommended setup
 
@@ -138,6 +139,10 @@ All of them can be changed in the panel's hotkey section: Ctrl and/or Alt with A
 | CTRL+ALT+W | benchmark sweep start / stop |
 | CTRL+ALT+C / S | clock / stopwatch |
 
+## If a game misbehaves
+
+Since 3.157 the bridge skips the game's own Present while its picture covers the game window (`GamePresentSkip=2`). If a game freezes or stutters, or an in-game frame counter or overlay stops updating, set `GamePresentSkip=0` in mgpu.ini. Games whose swap chain uses a frame-latency waitable object are left alone automatically.
+
 ## Reporting a problem
 
 Set `DetailedLog=1` in `mgpu.ini` (or tick "Detailed log" in the panel), reproduce the
@@ -156,12 +161,6 @@ cmake --build build --config Release
 The ReShade and NGX headers are fetched at the commits pinned in `VENDOR_LOCK.md`;
 `.github/workflows/build.yml` does the whole build and packages the release zip.
 
-To make the installer package from a local build, run `installer\make_package.bat` (or
-`installer\make_package.ps1`). It collects the installer, the add-on and its files into
-`dist\<name>\` and zips it, and bundles ReShade's add-on build with its licence (downloaded
-from reshade.me and unpacked with 7-Zip, or from `-ReShadeSetup <file>`; `-NoReShade` leaves it
-out).
-
 ## License and credit
 
 MIT, as upstream. The add-on, its design and its 0.2.5 code are Marcelo Guibout's
@@ -169,9 +168,8 @@ MIT, as upstream. The add-on, its design and its 0.2.5 code are Marcelo Guibout'
 (`src/live_panel.cpp`) comes from upstream 0.4.0, where it was contributed by
 [NO1950](https://github.com/NO1950). This fork's changes are by davidm71.
 
-The release also carries [ReShade](https://reshade.me) by crosire (its add-on support build,
-BSD 3-clause; the licence text ships beside it as `reshade/ReShade-LICENSE.txt`), for the
-installer to put in. Third-party code built into the add-on: AMD FidelityFX FSR 1 (MIT, Copyright (c) 2021
+When a package carries [ReShade](https://reshade.me) by crosire (its add-on support build,
+BSD 3-clause), the licence text ships beside it as `reshade/ReShade-LICENSE.txt`. Third-party code built into the add-on: AMD FidelityFX FSR 1 (MIT, Copyright (c) 2021
 Advanced Micro Devices, Inc.) and NVIDIA Image Scaling SDK (MIT, Copyright (c) 2022 NVIDIA
 CORPORATION & AFFILIATES); their license texts are in `src/third_party/fsr1/LICENSE.txt` and
 `src/third_party/nis/LICENSE.txt`. See also `ACKNOWLEDGEMENTS.md` and `THIRD_PARTY.md`.

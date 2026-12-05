@@ -1,0 +1,125 @@
+name: Problem report
+description: Something does not work - crashes, no picture, stutter, artifacts.
+title: "[Problem] "
+labels: ["problem"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting. **Please attach ReShade.log** (in the game's exe folder) - most problems can only be found there.
+        Wrong or old DLLs and drivers are the most common cause. **Run `mgpu-report.bat`** first: copy it from the
+        release (next to AtomicMGPU-Setup.exe) into the game's exe folder and double-click it. It writes
+        `mgpu-report.txt` with your driver version and every DLL's version and SHA-256 hash. Attach that file too.
+  - type: input
+    id: build
+    attributes:
+      label: Bridge version and build tag
+      description: The first [MGPU][R141] line in ReShade.log, or the tray icon's About.
+      placeholder: e.g. 3.0 IN17
+    validations:
+      required: true
+  - type: dropdown
+    id: what
+    attributes:
+      label: What happens
+      options:
+        - Game crashes or closes
+        - Bridge does not start / no picture
+        - Picture shows but stutters
+        - Visual artifacts
+        - Installer problem
+        - Something else
+    validations:
+      required: true
+  - type: textarea
+    id: describe
+    attributes:
+      label: Describe it
+      description: What you did, what you expected, what happened instead, and when (game start, arming, in game, opening the panel).
+    validations:
+      required: true
+  - type: input
+    id: gpus
+    attributes:
+      label: Graphics cards
+      description: The card the game runs on, the card the bridge runs on, and any iGPU.
+      placeholder: e.g. game RTX 3080 Ti, bridge RTX 5060 Ti, Intel UHD 750
+    validations:
+      required: true
+  - type: input
+    id: driver
+    attributes:
+      label: NVIDIA driver version
+      description: NVIDIA App, or Device Manager → display adapter → Driver.
+      placeholder: e.g. 5xx.xx
+    validations:
+      required: true
+  - type: input
+    id: dlssnr
+    attributes:
+      label: nvngx_dlssnr.dll version and where it came from
+      description: In the game's mgpu folder → right-click → Properties → Details → File version.
+      placeholder: e.g. 310.x.x, from the NVIDIA DLSS SDK
+    validations:
+      required: true
+  - type: input
+    id: reshade
+    attributes:
+      label: ReShade version
+      description: Must be the build with add-on support.
+      placeholder: e.g. 6.8.0 add-on
+    validations:
+      required: true
+  - type: input
+    id: amd
+    attributes:
+      label: AMD frame-generation DLL (only if you use FrameGen=3)
+      placeholder: e.g. not used / FidelityFX SDK 2.x
+  - type: input
+    id: link
+    attributes:
+      label: Bridge card's slot and PCIe link
+      description: GPU-Z → Bus Interface.
+      placeholder: e.g. lower x16 slot, PCIe 4.0 x4
+  - type: input
+    id: display
+    attributes:
+      label: Monitor(s), resolution, refresh, which card it is plugged into, HDR
+      placeholder: e.g. 3840x2160 @ 240 Hz on the 5060 Ti, HDR on
+  - type: input
+    id: game
+    attributes:
+      label: Game, DirectX version and the game's upscaler
+      placeholder: e.g. Cyberpunk 2077, DX12, DLSS Quality, game FG off
+    validations:
+      required: true
+  - type: input
+    id: settings
+    attributes:
+      label: Bridge settings you changed (mgpu.ini)
+      placeholder: e.g. FrameGen=4, FGMultiplier=4, SRUpscale=0
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      placeholder: e.g. Windows 11 24H2
+  - type: textarea
+    id: check
+    attributes:
+      label: Installer check output
+      description: Run AtomicMGPU-Setup.exe, pick the game, press Check, and paste the text.
+      render: text
+  - type: textarea
+    id: report
+    attributes:
+      label: mgpu-report.txt
+      description: Drag in the file mgpu-report.bat wrote (driver version, file versions and SHA-256 hashes).
+    validations:
+      required: true
+  - type: textarea
+    id: log
+    attributes:
+      label: ReShade.log
+      description: Drag the file in here (from the game's exe folder).
+    validations:
+      required: true

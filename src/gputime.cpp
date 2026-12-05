@@ -71,12 +71,16 @@ struct slot
     bool detached = false;                // REC whose queue was forgotten: no sample
     ID3D12Fence *fence = nullptr;         // AddRef'd in SUB / ORPH
     UINT64 value = 0;
+    unsigned long long tag = 0;           // PD1: cookie for take_tagged(), 0 = none
+    bool copy = false;                    // LR151 (PD2): its timestamps are in the copy-queue heap
 };
 
 struct devctx
 {
     ID3D12Device *dev = nullptr;          // AddRef'd while the context exists
     ID3D12QueryHeap *heap = nullptr;
+    ID3D12QueryHeap *cheap = nullptr;     // LR151 (PD2): COPY_QUEUE_TIMESTAMP, same slot numbering
+    bool copy_tried = false;              // LR151: cheap was attempted (made or refused)
     ID3D12Resource *rb = nullptr;
     const UINT64 *map = nullptr;
     slot s[N_SLOTS];
@@ -91,9 +95,16 @@ devctx g_d[N_DEV];
 qinfo g_q[N_Q];
 unsigned g_gen = 0;
 LONGLONG g_qpc_freq = 0;
+bool g_copy_timing = false;   // LR151 (PD2)
+bool g_copy_ok = false;       // LR151 (PD2): a copy list was timed at least once
 
 struct ival { LONGLONG a, b; };
 std::vector<ival> g_pending;
+
+// PD1 (LR131): finished tagged lists waiting for take_tagged().
+const size_t N_TAGGED = 8192;
+std::vector<tagged> g_tagged;
+unsigned long long g_tagged_dropped = 0;
 
 // WT1: every finished list of the last ~30 s, by queue, for "what else ran then".
 struct hist { LONGLONG a, b; int qi; };
@@ -193,6 +204,7 @@ void drop_ctx(int di, bool keep_failed)
     for (int i = 0; i < N_SLOTS; ++i) free_slot(d.s[i]);
     if (d.rb != nullptr) { if (d.map != nullptr) d.rb->Unmap(0, nullptr); d.rb->Release(); }
     if (d.heap != nullptr) d.heap->Release();
+    if (d.cheap != nullptr) d.cheap->Release();   // LR151
     ID3D12Device *dev = d.dev;
     const bool was_retiring = d.retiring;
     d = devctx{};
@@ -324,12 +336,40 @@ static int begin_impl(ID3D12Device *dev, ID3D12CommandQueue *q, ID3D12GraphicsCo
     if (dev == nullptr || q == nullptr || cl == nullptr) return -1;
     // CQ1: a TIMESTAMP heap may not be written from a COPY list (that needs a
     // COPY_QUEUE_TIMESTAMP heap); doing it makes the list fail to Close.
-    if (cl->GetType() == D3D12_COMMAND_LIST_TYPE_COPY) return -1;
+    // LR151 (PD2): with copy timing on, copy lists use a heap of that type.
+    const bool is_copy = cl->GetType() == D3D12_COMMAND_LIST_TYPE_COPY;
     std::lock_guard<std::mutex> lk(g_mx);
+    if (is_copy && !g_copy_timing) return -1;
     if (g_qpc_freq == 0) { LARGE_INTEGER f{}; QueryPerformanceFrequency(&f); g_qpc_freq = f.QuadPart ? f.QuadPart : 1; }
     const int di = ctx_for(dev);
     if (di < 0) return -1;
     devctx &d = g_d[di];
+    if (is_copy)
+    {
+        if (!d.copy_tried)
+        {
+            d.copy_tried = true;
+            D3D12_FEATURE_DATA_D3D12_OPTIONS3 o3{};
+            HRESULT hr = dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, &o3, sizeof o3);
+            if (SUCCEEDED(hr) && o3.CopyQueueTimestampQueriesSupported)
+            {
+                D3D12_QUERY_HEAP_DESC qh{};
+                // D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP (5 in d3d12.h; spelled as the
+                // number so older headers without the name still build)
+                qh.Type = (D3D12_QUERY_HEAP_TYPE)5;
+                qh.Count = N_SLOTS * 2;
+                hr = dev->CreateQueryHeap(&qh, IID_PPV_ARGS(&d.cheap));
+                if (FAILED(hr)) d.cheap = nullptr;
+            }
+            char l[220];
+            snprintf(l, sizeof l, d.cheap != nullptr
+                         ? "[MGPU][PD2] copy-queue lists are timed too (COPY_QUEUE_TIMESTAMP heap)."
+                         : "[MGPU][PD2] this card gives no copy-queue timestamps (0x%08X) - the copy queue stays unmeasured.",
+                     (unsigned)hr);
+            mgpu::diag::info(l);
+        }
+        if (d.cheap == nullptr) return -1;
+    }
     const int qi = qindex(q, di);
     if (qi < 0) return -1;
     if (aux) g_q[qi].aux = true;
@@ -339,8 +379,9 @@ static int begin_impl(ID3D12Device *dev, ID3D12CommandQueue *q, ID3D12GraphicsCo
         if (d.s[i].state != FREE) continue;
         d.next = (i + 1) % N_SLOTS;
         d.s[i] = slot{};
-        d.s[i].state = REC; d.s[i].qi = qi;
-        cl->EndQuery(d.heap, D3D12_QUERY_TYPE_TIMESTAMP, (UINT)(i * 2));
+        d.s[i].state = REC; d.s[i].qi = qi; d.s[i].copy = is_copy;
+        cl->EndQuery(is_copy ? d.cheap : d.heap, D3D12_QUERY_TYPE_TIMESTAMP, (UINT)(i * 2));
+        if (is_copy) g_copy_ok = true;
         return make_id(di, i);
     }
     return -1;   // all in use: this list goes unmeasured
@@ -354,8 +395,10 @@ void end(ID3D12GraphicsCommandList *cl, int id)
     slot *s = slot_of(id, &d);
     if (s == nullptr || s->state != REC) return;
     const int i = (int)(s - d->s);
-    cl->EndQuery(d->heap, D3D12_QUERY_TYPE_TIMESTAMP, (UINT)(i * 2 + 1));
-    cl->ResolveQueryData(d->heap, D3D12_QUERY_TYPE_TIMESTAMP, (UINT)(i * 2), 2, d->rb, (UINT64)i * 16ull);
+    ID3D12QueryHeap *h = s->copy ? d->cheap : d->heap;   // LR151 (PD2)
+    if (h == nullptr) return;
+    cl->EndQuery(h, D3D12_QUERY_TYPE_TIMESTAMP, (UINT)(i * 2 + 1));
+    cl->ResolveQueryData(h, D3D12_QUERY_TYPE_TIMESTAMP, (UINT)(i * 2), 2, d->rb, (UINT64)i * 16ull);
 }
 
 void cancel(int id)
@@ -367,13 +410,14 @@ void cancel(int id)
     free_slot(*s);   // the caller guarantees the list was never executed
 }
 
-void submitted(int id, ID3D12Fence *fence, unsigned long long value)
+// LR158 (HC2): sample = false retires the slot without a sample (discard).
+static void submitted_impl(int id, ID3D12Fence *fence, unsigned long long value, bool sample)
 {
     std::lock_guard<std::mutex> lk(g_mx);
     devctx *d = nullptr;
     slot *s = slot_of(id, &d);
     if (s == nullptr || s->state != REC) return;
-    const bool want = !s->detached && s->qi >= 0;
+    const bool want = sample && !s->detached && s->qi >= 0;
     if (fence != nullptr)
     {
         fence->AddRef();
@@ -397,6 +441,9 @@ void submitted(int id, ID3D12Fence *fence, unsigned long long value)
     }
     s->state = PIN;   // nothing proves completion: kept until the device is removed
 }
+
+void submitted(int id, ID3D12Fence *fence, unsigned long long value) { submitted_impl(id, fence, value, true); }
+void discard(int id, ID3D12Fence *fence, unsigned long long value) { submitted_impl(id, fence, value, false); }
 
 void poll()
 {
@@ -423,6 +470,7 @@ void poll()
             if (done < s.value) continue;
             const UINT64 t0 = d.map[i * 2], t1 = d.map[i * 2 + 1];
             const int qi = s.qi;
+            const unsigned long long tg = s.tag;   // PD1
             free_slot(s);
             if (qi < 0 || g_q[qi].q == nullptr || g_q[qi].freq == 0 || t1 < t0) continue;
             qinfo &q = g_q[qi];
@@ -437,6 +485,11 @@ void poll()
                 g_hist[g_hist_next] = hist{ a, b, qi };                            // WT1
                 g_hist_next = (g_hist_next + 1) % N_HIST;
                 if (g_hist_n < N_HIST) ++g_hist_n;
+                if (tg != 0ull)   // PD1
+                {
+                    if (g_tagged.size() < N_TAGGED) g_tagged.push_back(tagged{ tg, a, b });
+                    else ++g_tagged_dropped;
+                }
             }
         }
         if (lost && !d.retiring)
@@ -456,6 +509,25 @@ void poll()
     // Lists on another queue that overlap these may finish a little later:
     // only intervals that started more than 200 ms ago are final.
     account(qpc_now() - g_qpc_freq / 5);
+}
+
+void tag(int id, unsigned long long cookie)
+{
+    std::lock_guard<std::mutex> lk(g_mx);
+    slot *s = slot_of(id, nullptr);
+    if (s == nullptr || s->state != REC) return;
+    s->tag = cookie;
+}
+
+int take_tagged(tagged *out, int max, unsigned long long *dropped)
+{
+    std::lock_guard<std::mutex> lk(g_mx);
+    if (dropped) { *dropped = g_tagged_dropped; }
+    if (out == nullptr || max <= 0 || g_tagged.empty()) return 0;
+    const int n = (int)g_tagged.size() < max ? (int)g_tagged.size() : max;
+    for (int i = 0; i < n; ++i) out[i] = g_tagged[(size_t)i];
+    g_tagged.erase(g_tagged.begin(), g_tagged.begin() + n);
+    return n;
 }
 
 bool queue_seconds(ID3D12CommandQueue *nr, double *nr_s, double *other_s)
@@ -532,6 +604,40 @@ bool around(long long a, long long b, ID3D12CommandQueue *self, overlap *out)
     out->any_ms = union_ms(any, a, b);
     out->len_ms = (double)(b - a) * 1000.0 / (double)g_qpc_freq;
     return true;
+}
+
+void set_copy_timing(bool on)
+{
+    std::lock_guard<std::mutex> lk(g_mx);
+    g_copy_timing = on;
+}
+
+bool copy_timing_ok()
+{
+    std::lock_guard<std::mutex> lk(g_mx);
+    return g_copy_ok;
+}
+
+bool idle_at(long long t, bool *running, long long *last_end)
+{
+    std::lock_guard<std::mutex> lk(g_mx);
+    if (running) *running = false;
+    LONGLONG best = 0;
+    bool found = false;
+    for (int k = 0; k < g_hist_n; ++k)
+    {
+        const hist &h = g_hist[k];
+        if (h.qi < 0 || h.qi >= N_Q || g_q[h.qi].aux) continue;   // 3D work only
+        if (h.a <= t && h.b > t)
+        {
+            if (running) *running = true;
+            if (last_end) *last_end = t;
+            return true;
+        }
+        if (h.b <= t && (!found || h.b > best)) { best = h.b; found = true; }
+    }
+    if (found && last_end) *last_end = best;
+    return found;
 }
 
 bool busy(double *frac)

@@ -53,6 +53,7 @@
 #include "framewarp.hpp"   // FW1
 #include "replay.hpp"      // BM2
 #include "tray.hpp"        // TR1
+#include "game_window_away.hpp"   // LR154 (GW1), tested
 
 // T4 (brief section 00, exception 1): the add-on's own module handle,
 // defined in dllmain.cpp and captured at DLL_PROCESS_ATTACH.
@@ -343,6 +344,156 @@ namespace
     {
         EnumDisplayMonitors(nullptr, nullptr, monitor_enum_cb,
                             reinterpret_cast<LPARAM>(&out));
+    }
+
+    // ---- LR154 (GW1): THE GAME'S OWN WINDOW OFF THE NEURAL CARD'S MONITORS ----
+    //
+    // GameWindowAway=1 (experiment, off by default). See game_window_away.hpp
+    // for why. Bridge thread, once a second while the picture is up: if the
+    // game's own window touches a monitor cabled to the neural card (by the
+    // Windows display configuration, as AM1), it is moved, size unchanged, to a
+    // monitor of another card. Asynchronous (the window belongs to the game's
+    // thread), never activated, at most GW_MAX_MOVES times a session, and only
+    // a normal window: a maximised or minimised one is left alone. A size the
+    // game changes right after a move (a different DPI there) is reported.
+    LUID      g_gw_luid{};
+    bool      g_gw_luid_ok = false;
+    int       g_gw_on = -1;
+    ULONGLONG g_gw_next = 0;
+    unsigned  g_gw_moves = 0;
+    const unsigned GW_MAX_MOVES = 10;
+    HWND      g_gw_hwnd = nullptr;
+    long      g_gw_w = 0, g_gw_h = 0;
+    bool      g_gw_watch = false;
+    bool      g_gw_said_ccd = false, g_gw_said_none = false, g_gw_said_max = false, g_gw_said_zoom = false;
+
+    void gw_set_luid(void *adapter)
+    {
+        IDXGIAdapter1 *a = static_cast<IDXGIAdapter1 *>(adapter);
+        DXGI_ADAPTER_DESC1 d{};
+        if (a != nullptr && SUCCEEDED(a->GetDesc1(&d))) { g_gw_luid = d.AdapterLuid; g_gw_luid_ok = true; }
+    }
+
+    void game_window_away_tick()
+    {
+        namespace gwa = mgpu::game_window_away;
+        if (g_gw_on < 0)
+        {
+            const int v = mgpu::gpu1::ui_ini_read("GameWindowAway", 0);
+            g_gw_on = (v == 2) ? 2 : (v != 0 ? 1 : 0);
+            if (g_gw_on == 2)
+                mgpu::diag::info("[MGPU][GW1] game window away OFF-SCREEN (GameWindowAway=2, measuring only): once the "
+                                 "picture is up, the game's own window is parked outside every monitor, so Windows has no "
+                                 "screen to copy it to. FOR MEASURING ONLY: the add-on passes the mouse by keeping the "
+                                 "pointer inside the game's window, which cannot work off-screen - menus will not take "
+                                 "the mouse. Some games also pause when their window is on no monitor. A [MGPU][GW1] line "
+                                 "for every move.");
+            else if (g_gw_on != 0)
+                mgpu::diag::info("[MGPU][GW1] game window away ON (GameWindowAway=1, experiment): once the picture is up, the "
+                                 "game's own window (the one under the picture) is moved off any monitor cabled to the neural "
+                                 "card, so Windows stops copying every game frame to that card. You still watch the picture "
+                                 "where it is. A [MGPU][GW1] line for every move.");
+        }
+        if (g_gw_on == 0 || (g_gw_on == 1 && !g_gw_luid_ok)) return;
+        const ULONGLONG now = GetTickCount64();
+        if (now < g_gw_next) return;
+        g_gw_next = now + 1000ull;
+        if (mgpu::gpu1::dcomp_overlay_mode() || mgpu::gpu1::bridge_window_hidden()) return;
+        HWND gw = (HWND)mgpu::gpu1::dcomp_game_hwnd();
+        if (gw == nullptr || !IsWindow(gw)) return;
+        RECT wr{};
+        if (!GetWindowRect(gw, &wr)) return;
+        char l[640];
+        if (g_gw_watch && gw == g_gw_hwnd)
+        {
+            g_gw_watch = false;
+            const long w = wr.right - wr.left, h = wr.bottom - wr.top;
+            if (w != g_gw_w || h != g_gw_h)
+            {
+                snprintf(l, sizeof l, "[MGPU][GW1] the game resized its window after the move: %ldx%ld -> %ldx%ld (probably a "
+                         "different display scaling on that monitor). If the game's picture size changed with it, set "
+                         "both monitors to the same scaling in Windows, or GameWindowAway=0.", g_gw_w, g_gw_h, w, h);
+                mgpu::diag::warn(l);
+            }
+        }
+        desktop_monitors mons;
+        enumerate_desktop_monitors(mons);
+        bool on_neural[8]{};
+        const char *how = nullptr;
+        if (g_gw_on == 1 && ccd_monitors_on_adapter(g_gw_luid, mons, on_neural, &how) == 0)
+        {
+            if (!g_gw_said_ccd)
+            {
+                g_gw_said_ccd = true;
+                mgpu::diag::warn("[MGPU][GW1] the Windows display configuration names no monitor on the neural card, so it "
+                                 "is not known which monitors to keep the game's window off - nothing is moved.");
+            }
+            return;
+        }
+        gwa::rect mr[8]{};
+        for (UINT i = 0; i < mons.count; ++i)
+            mr[i] = gwa::rect{ mons.rect[i].left, mons.rect[i].top, mons.rect[i].right, mons.rect[i].bottom };
+        const gwa::rect wrr{ wr.left, wr.top, wr.right, wr.bottom };
+        const gwa::plan pl = (g_gw_on == 2) ? gwa::choose_offscreen(mr, (int)mons.count, wrr)   // LR155
+                                            : gwa::choose(mr, on_neural, (int)mons.count, wrr);
+        if (!pl.touches) return;
+        if (!pl.move)
+        {
+            if (!g_gw_said_none)
+            {
+                g_gw_said_none = true;
+                mgpu::diag::warn("[MGPU][GW1] the game's window is on a monitor of the neural card and there is no monitor "
+                                 "on another card to move it to (a monitor or a dummy plug on the render card or the iGPU "
+                                 "would do) - nothing is moved.");
+            }
+            return;
+        }
+        if (IsZoomed(gw) || IsIconic(gw))
+        {
+            if (!g_gw_said_zoom)
+            {
+                g_gw_said_zoom = true;
+                mgpu::diag::warn("[MGPU][GW1] the game's window is maximised or minimised - not moved. Use the game's "
+                                 "windowed or borderless mode.");
+            }
+            return;
+        }
+        if (g_gw_moves >= GW_MAX_MOVES)
+        {
+            if (!g_gw_said_max)
+            {
+                g_gw_said_max = true;
+                snprintf(l, sizeof l, "[MGPU][GW1] the game's window keeps coming back to the neural card's monitor - "
+                         "stopped after %u moves this session (something moves it back: the game, or another setting).",
+                         GW_MAX_MOVES);
+                mgpu::diag::warn(l);
+            }
+            return;
+        }
+        ++g_gw_moves;
+        const long ww = wr.right - wr.left, wh = wr.bottom - wr.top;
+        const BOOL ok = SetWindowPos(gw, nullptr, (int)pl.x, (int)pl.y, 0, 0,
+                                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        char dn[40] = "off-screen";
+        if (pl.target >= 0)
+            WideCharToMultiByte(CP_UTF8, 0, mons.device[pl.target], -1, dn, 39, nullptr, nullptr);
+        if (!ok)
+        {
+            snprintf(l, sizeof l, "[MGPU][GW1] moving the game's window to \"%s\" failed (error %lu).",
+                     dn, (unsigned long)GetLastError());
+            mgpu::diag::warn(l);
+            return;
+        }
+        g_gw_hwnd = gw; g_gw_w = ww; g_gw_h = wh; g_gw_watch = true;
+        char where[64];
+        if (pl.target >= 0) snprintf(where, sizeof where, "\"%s\"", dn);
+        else snprintf(where, sizeof where, "outside every monitor");
+        snprintf(l, sizeof l, "[MGPU][GW1] moved the game's own window (%ldx%ld) off the neural card's monitor to %s "
+                 "at (%ld,%ld)%s - move %u. Windows no longer copies the game's frames to the neural card.",
+                 ww, wh, where, pl.x, pl.y,
+                 pl.fits ? "" : " - it is larger than that monitor, so part of it may still be composed elsewhere",
+                 g_gw_moves);
+        mgpu::diag::info(l);
     }
 
     struct bridge_placement
@@ -759,6 +910,7 @@ namespace
                 // against the wrong panel.
                 bridge_placement place;
                 pick_bridge_placement(sel, place);
+                gw_set_luid(sel.selected_adapter);   // LR154 (GW1)
                 // Its own buffer: the enclosing `line` is 320 bytes and this
                 // message is longer. A truncated log line is a wrong answer
                 // that looks like a right one - the same reason the P1.3g
@@ -1550,6 +1702,8 @@ namespace
                 // gate returns true every time and the loop behaves exactly as
                 // T5 shipped it. The gate does the waiting itself, so a false
                 // return means "nothing new, and we have already slept".
+                game_window_away_tick();   // LR154 (GW1): off unless GameWindowAway=1
+                mgpu::gpu1::mem_report_tick();   // LR156-psc6 (MB1): off unless PacingProbe or RingResidency
                 mgpu::gpu1::stream_poll();
                 if (!mgpu::gpu1::stream_present_gate(4))
                     continue;
@@ -1562,6 +1716,7 @@ namespace
                 bool fg_failed = false;
                 const bool fg_taken = mgpu::gpu1::fg_handoff(cr, cg, cb, fg_failed);
                 if (fg_failed) break;
+                if (fg_taken) mgpu::gpu1::fg_handoff_hold();   // LR127 (FP4): off unless FGHandoffHold=1
 
                 if (!fg_taken && !mgpu::gpu1::present_frame(cr, cg, cb))
                 {

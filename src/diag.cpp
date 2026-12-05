@@ -45,6 +45,18 @@ const char *const kRelease[] = {
     "[MGPU][FV6]",                         // FV6 (LR112): NR cost per neural frame incl. the foveated region (PerfLog=1)
     "[MGPU][FV7]",                         // FV7 (LR114): native foveation available, or the mix pass missing
     "[MGPU][NE2]",                         // NE2 (LR109): reused-frame hold for even timing - only when NrInterval > 1
+    "[MGPU][PT1]",                         // PT1 (LR122): predictive frame transport - only when PredictSend=1
+    "[MGPU][NA1]",                         // NA1 (LR124): NrInterval motion guard - only when NrAdapt=1
+    "[MGPU][FP1]",                         // FP1 (LR125): first in-between frame on the timetable (every 30 s with FG)
+    "[MGPU][FP2]",                         // FP2 (LR126): per-slot timing of shown frames (every 30 s with FG)
+    "[MGPU][FP3]", "[MGPU][FP4]",          // FP3 / FP4 (LR127): precise waits, first-frame hold switched
+    "[MGPU][FP5]",                         // FP5 (LR128): screen times by slot, screen trim (every 30 s with FGScreenTrim on)
+    "[MGPU][GL1]",                         // GL1 (LR136): last in-between frame advance (GenLastAdvance=1)
+    "[MGPU][FP6]",                         // FP6 (LR137): padding from GPU-ready times (FGPadding=1)
+    "[MGPU][DR9]",                         // DR9 (LR137): evenness-driven NR resolution (SRDynEvenness=1)
+    "[MGPU][VFG]",                         // VF1/VF2 (LR138): NVIDIA Video Frame Generation (FrameGen=5 / VFGFallback=1)
+    "[MGPU][NG1]",                         // NG1 (LR135): neural gate (NeuralGate=1)
+    "[MGPU][PD1]",                         // PD1 (LR131): pacing probe - GPU timing of each presented frame (PacingProbe=1)
     "[MGPU][PO1]",                         // PO1: panel shown by itself, opened/closed
     "[MGPU][PO3]",                         // PO3 (IN87): pointer put back when the panel closes
     "[MGPU][GS1]",                         // GPU safety (SF1, IN70): a GPU error path took the safe branch

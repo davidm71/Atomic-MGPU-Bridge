@@ -2,12 +2,15 @@
 #include "gamepresent.hpp"
 #include "diag.hpp"
 #include "gpu1_context.hpp"   // ui_ini_read, dcomp_visual_rooted, gp_brake
+#include "hookprobe.hpp"      // LR154 (GP4): foreign()
+#include "hc_rg_policy.hpp"    // LR158b (GP6): gppolicy::choose
 
 #include <dxgi1_4.h>
 
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <cwchar>
 #include <mutex>
 
@@ -35,10 +38,24 @@ std::atomic<unsigned long long> g_bridge_since{0};  // start of its current unbr
 std::atomic<bool> g_dead{false};                    // GP2: skipping off for the rest of the session
 
 const unsigned long long WARMUP_MS = 10000ull;       // GP2: the picture runs this long before any skip
+// WU1 (LR156-psc4): only a bridge stop this long starts the warm-up over. Through psc3 any gap
+// over IDLE_MS did, and loading stalls kept restarting it - Windows copied the game's frames for
+// the first 20-30 s of every run (J2, R1-R3). A shorter gap still lets presents through while it lasts.
+const unsigned long long WARMUP_RESET_MS = 2000ull;
 const unsigned long long IDLE_MS = 250ull;
 std::atomic<unsigned> g_latency{2};                  // GamePresentLatency (1..3); GP3: atomic
 
 thread_local int t_depth = 0;                        // GP2: re-entry guard
+// LR154 (GP4): re-entries nested inside one call. The Steam overlay patches a jump
+// into dxgi's own Present and calls on through the swap chain's table, so with this
+// hook in that table the two called each other until the stack ran out (crash.txt
+// 2026-12-03, SW1: gameoverlayrenderer64 x3147 / this hook x3146, on the bridge's own
+// present thread - the table is shared by every swap chain). attach() now refuses to
+// hook over a foreign Present; this catches a hook that arrives later.
+thread_local int t_re = 0;
+const int GP4_LOOP = 4;
+std::atomic<bool> g_loop{false};
+void loop_break();
 
 // Counters for the log. GP3 (IN51 review): atomics. The game presents from one
 // thread, but the hooks sit in a vtable the bridge's own chain can share, so
@@ -120,6 +137,32 @@ void log_window(unsigned long long now)
     mgpu::diag::info(l);
 }
 
+// PS1 (LR156-psc1): is the neural picture on screen over the game's window?
+// LR155 asked only dcomp_visual_rooted(), which is true only with DcompOverlay=1
+// (the picture composed onto the game's window). With DcompOverlay=0 the picture
+// is the bridge's own window and that flag never goes up, so GP2/GP5 let every
+// Present through (run J, 2026-12-04: 0 skipped, 2,135 "picture not on screen").
+// Own-window mode: bw_on_top() - the bridge window is live, top-most over the
+// game's window, the game (or this process) is in front, and the picture is not
+// stepped aside (CTRL+ALT+F6, the ReShade console, a size change). The panel
+// drawn on the picture (BT5) also lets presents through: the game's frames come
+// back whenever anything but the plain picture is up. Logged once per mode.
+bool picture_up()
+{
+    static std::atomic<int> said{-1};
+    const bool overlay = mgpu::gpu1::dcomp_overlay_mode();
+    const int m = overlay ? 1 : 0;
+    if (said.exchange(m) != m)
+        mgpu::diag::info(overlay
+            ? "[MGPU][PS1] picture check: DcompOverlay=1 - the game's Present may be skipped while the picture is "
+              "composed onto the game's window."
+            : "[MGPU][PS1] picture check: the bridge's own window (DcompOverlay=0) - the game's Present may be skipped "
+              "while that window is on top of the game's window; CTRL+ALT+F6, the ReShade console or panel, or another "
+              "program in front lets the game's frames through again.");
+    if (overlay) return mgpu::gpu1::dcomp_visual_rooted();
+    return mgpu::gpu1::bw_on_top() && !mgpu::gpu1::bw_panel();
+}
+
 // One game Present: true = it was skipped (the caller returns S_OK).
 bool try_skip(UINT flags)
 {
@@ -127,9 +170,11 @@ bool try_skip(UINT flags)
     log_window(now);
     if (g_dead.load()) { ++g_pass_other; g_streak = false; return false; }
     if (flags & DXGI_PRESENT_TEST) { ++g_pass_other; return false; }
-    if (!mgpu::gpu1::dcomp_visual_rooted()) { ++g_pass_hidden; g_streak = false; return false; }
     const unsigned long long b = g_bridge_ms.load(std::memory_order_relaxed);
     if (b == 0 || now - b > IDLE_MS) { ++g_pass_idle; g_streak = false; return false; }
+    // PS1 (LR156-psc1): only asked once the bridge is presenting neural frames, so
+    // dcomp_overlay_mode() (latched on its first call) is long decided by then.
+    if (!picture_up()) { ++g_pass_hidden; g_streak = false; return false; }
     const unsigned long long since = g_bridge_since.load(std::memory_order_relaxed);
     if (since == 0 || now - since < WARMUP_MS) { ++g_pass_warm; g_streak = false; return false; }
 
@@ -168,7 +213,13 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain *sc, UINT sync, UINT flags)
 {
     inflight in;   // GP3
     present_fn o = g_o_present.load(std::memory_order_acquire);
-    if (t_depth > 0) { ++g_reenter; return o(sc, sync, flags); }   // called from inside ourselves: straight through
+    if (t_depth > 0)   // called from inside ourselves: straight through
+    {
+        ++g_reenter;
+        if (t_re >= GP4_LOOP) { loop_break(); return S_OK; }   // LR154 (GP4): a loop - this one frame is not shown
+        struct re { re() { ++t_re; } ~re() { --t_re; } } r;
+        return o(sc, sync, flags);
+    }
     struct guard { guard() { ++t_depth; } ~guard() { --t_depth; } } gd;
     if ((void *)sc == g_game.load(std::memory_order_acquire) && try_skip(flags)) return S_OK;
     return o(sc, sync, flags);
@@ -178,10 +229,36 @@ HRESULT STDMETHODCALLTYPE hk_present1(IDXGISwapChain1 *sc, UINT sync, UINT flags
 {
     inflight in;   // GP3
     present1_fn o = g_o_present1.load(std::memory_order_acquire);
-    if (t_depth > 0) { ++g_reenter; return o(sc, sync, flags, pp); }
+    if (t_depth > 0)
+    {
+        ++g_reenter;
+        if (t_re >= GP4_LOOP) { loop_break(); return S_OK; }   // LR154 (GP4)
+        struct re { re() { ++t_re; } ~re() { --t_re; } } r;
+        return o(sc, sync, flags, pp);
+    }
     struct guard { guard() { ++t_depth; } ~guard() { --t_depth; } } gd;
     if ((void *)sc == g_game.load(std::memory_order_acquire) && try_skip(flags)) return S_OK;
     return o(sc, sync, flags, pp);
+}
+
+// LR154 (GP4): a loop was caught - put the table back at once (from inside the
+// call: patch() is a pointer swap, no lock is taken, so this cannot deadlock with
+// attach/detach), stop skipping for the session, and say so once. The calls
+// still on the stack return normally; the next Present goes straight to Windows
+// (and the other program's hook), as it did before GamePresentSkip.
+void loop_break()
+{
+    if (g_loop.exchange(true)) return;
+    void **vt = g_vt;
+    if (vt != nullptr)
+    {
+        if (vt[SLOT_PRESENT] == (void *)&hk_present) patch(&vt[SLOT_PRESENT], (void *)g_o_present.load());
+        if (vt[SLOT_PRESENT1] == (void *)&hk_present1) patch(&vt[SLOT_PRESENT1], (void *)g_o_present1.load());
+    }
+    stop("a call loop between this hook and another program's Present hook was caught and the hook removed");
+    mgpu::diag::warn("[MGPU][GP4] Present call loop caught (another program hooks Present and calls back through the "
+                     "swap chain's table - the Steam overlay does): GamePresentSkip's hook is removed for this session "
+                     "instead of the game crashing. One frame was not shown.");
 }
 
 // AU3: once a vtable slot has pointed at hk_present / hk_present1, this module
@@ -222,6 +299,260 @@ void unpatch_locked()
         mgpu::diag::warn("[MGPU][GP2] a Present call was still inside the hook 500 ms after it was removed.");
 }
 
+// ---- LR155 (GP5): GamePresentSkip=2 - THE GAME'S SWAP CHAIN ONLY, THROUGH ITS OWN TABLE ----
+//
+// GP2 (=1) patches Present in the method table every DXGI swap chain shares, the
+// bridge's included. The Steam overlay patches a jump into dxgi's own Present and
+// calls on through the object's table, so the two called each other until the
+// stack ran out (2026-12-03). GP5 leaves the shared table alone: the game's swap
+// chain object alone gets a private copy of its table (every entry, plus the word
+// before it), with Present and Present1 pointing here. A Present that is passed
+// on runs with Windows' table put back on the object for the length of the call,
+// so code that calls back through the object's table (Steam's) reaches Windows'
+// Present, never this hook. The skip itself, its brake and its stop rules are
+// GP2's (try_skip). The table-pointer swaps happen under a small lock that
+// nothing waits inside, so detach and a Present in flight cannot leave our table
+// on an object we have let go.
+const size_t PV_MAX = 256;
+// LR158 (GP6): one hook context per attached object instead of one shared table. Through LR157 a
+// restore that timed out with a call still inside the hook was followed by the next attach
+// overwriting the single private table and the shared "original table" pointer - a call still in
+// flight for the old object could then read the new object's entries. Now each context keeps its
+// table, its object and Windows' table for that object, and has its own in-flight count.
+// LR158b (GP6): a context's table (mem) and Windows' table pointer (orig) are written ONCE, when it
+// is first filled, and never again for the session - no idle time, retire delay or in-flight count
+// is trusted to make a refill safe. The array is static storage, never freed. So a call that found
+// a context (ctx_for) before counting itself in (ctx_in) reads exactly what it would have read a
+// moment earlier. An attach may take back a used, not-live context only when the table it would
+// build is identical to the stored one (same Windows table, same entries; nothing is written) -
+// the usual case for a resize or a recreated swap chain of the same kind. A different table needs
+// an unused context; when all 8 are used the attach is declined and logged (the swap chain keeps
+// Windows' table - GamePresentSkip then does nothing for it).
+const unsigned PV_CTX = 8;
+struct pv_ctx
+{
+    void *mem[PV_MAX + 1] = {};              // [0] = the original's vtable[-1] (RTTI), then the methods. Written once.
+    std::atomic<void **> orig{nullptr};      // Windows' table. Written once.
+    std::atomic<void *>  obj{nullptr};       // the object that last wore it (kept after retire, for late calls)
+    std::atomic<int>     inflight{0};        // calls inside the hooks through this context (diagnostic only)
+    bool live = false;                       // under g_vp_mx: obj wears this table
+    bool used = false;                       // under g_mx: filled (mem/orig/n fixed from now on)
+    size_t n = 0;                            // under g_mx: entries copied
+    std::atomic<unsigned long long> gen{0};  // written under g_mx, read by ctx_for
+    void **table() { return &mem[1]; }
+};
+pv_ctx g_ctx[PV_CTX];
+int g_ctx_live = -1;                         // under g_mx: the context the game's object wears, -1 none
+unsigned long long g_ctx_gen = 0;            // under g_mx
+thread_local int t_ctx_in[PV_CTX] = {};      // this thread's own calls inside each context
+std::mutex g_vp_mx;                          // only around table-pointer writes and `live`
+
+bool rd_ptr(const void *a, void **out)
+{
+    SIZE_T got = 0;
+    return a != nullptr && ReadProcessMemory(GetCurrentProcess(), a, out, sizeof *out, &got) && got == sizeof *out;
+}
+
+bool exec_ptr(void *p)
+{
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (p == nullptr || VirtualQuery(p, &mbi, sizeof mbi) != sizeof mbi || mbi.State != MEM_COMMIT) return false;
+    const DWORD x = mbi.Protect & 0xFF;
+    return x == PAGE_EXECUTE || x == PAGE_EXECUTE_READ || x == PAGE_EXECUTE_READWRITE || x == PAGE_EXECUTE_WRITECOPY;
+}
+
+void **vptr_of(void *obj) { return *reinterpret_cast<void ***>(obj); }
+void set_vptr(void *obj, void **vt) { InterlockedExchangePointer(reinterpret_cast<PVOID volatile *>(obj), (PVOID)vt); }
+
+// The context a call through our table belongs to: the one whose table the object wears, else
+// (its table was put back meanwhile) the newest made for that object. -1 = none.
+int ctx_for(void *obj)
+{
+    void **const vp = vptr_of(obj);
+    for (unsigned i = 0; i < PV_CTX; ++i)
+        if (g_ctx[i].table() == vp) return (int)i;
+    int best = -1;
+    for (unsigned i = 0; i < PV_CTX; ++i)
+        if (g_ctx[i].obj.load(std::memory_order_acquire) == obj &&
+            (best < 0 || g_ctx[i].gen.load(std::memory_order_acquire) > g_ctx[(unsigned)best].gen.load(std::memory_order_acquire)))
+            best = (int)i;
+    return best;
+}
+
+struct ctx_in
+{
+    int i;
+    explicit ctx_in(int k) : i(k) { if (i >= 0) { ++t_ctx_in[i]; g_ctx[i].inflight.fetch_add(1, std::memory_order_acq_rel); } }
+    ~ctx_in() { if (i >= 0) { g_ctx[i].inflight.fetch_sub(1, std::memory_order_acq_rel); --t_ctx_in[i]; } }
+};
+
+template <class F> HRESULT pv_forward(pv_ctx &c, void *obj, F call)
+{
+    void **const orig = c.orig.load(std::memory_order_acquire);
+    {
+        std::lock_guard<std::mutex> lk(g_vp_mx);
+        if (vptr_of(obj) == c.table()) set_vptr(obj, orig);
+    }
+    const HRESULT hr = call();
+    {
+        std::lock_guard<std::mutex> lk(g_vp_mx);
+        if (c.live && c.obj.load(std::memory_order_acquire) == obj && vptr_of(obj) == orig) set_vptr(obj, c.table());
+    }
+    return hr;
+}
+
+HRESULT STDMETHODCALLTYPE hp_present(IDXGISwapChain *sc, UINT sync, UINT flags)
+{
+    inflight in;   // GP3
+    const int k = ctx_for(sc);
+    ctx_in cin(k);   // GP6
+    if (k < 0)   // not ours any more: the object wears Windows' table again - go through it
+        return ((present_fn)vptr_of(sc)[SLOT_PRESENT])(sc, sync, flags);
+    pv_ctx &c = g_ctx[(unsigned)k];
+    const present_fn o = (present_fn)c.orig.load(std::memory_order_acquire)[SLOT_PRESENT];
+    if (t_depth == 0 && (void *)sc == g_game.load(std::memory_order_acquire))
+    {
+        struct guard { guard() { ++t_depth; } ~guard() { --t_depth; } } gd;
+        if (try_skip(flags)) return S_OK;
+    }
+    return pv_forward(c, sc, [&] { return o(sc, sync, flags); });
+}
+
+HRESULT STDMETHODCALLTYPE hp_present1(IDXGISwapChain1 *sc, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS *pp)
+{
+    inflight in;   // GP3
+    const int k = ctx_for(sc);
+    ctx_in cin(k);   // GP6
+    if (k < 0)
+        return ((present1_fn)vptr_of(sc)[SLOT_PRESENT1])(sc, sync, flags, pp);
+    pv_ctx &c = g_ctx[(unsigned)k];
+    const present1_fn o = (present1_fn)c.orig.load(std::memory_order_acquire)[SLOT_PRESENT1];
+    if (t_depth == 0 && (void *)sc == g_game.load(std::memory_order_acquire))
+    {
+        struct guard { guard() { ++t_depth; } ~guard() { --t_depth; } } gd;
+        if (try_skip(flags)) return S_OK;
+    }
+    return pv_forward(c, sc, [&] { return o(sc, sync, flags, pp); });
+}
+
+// Puts Windows' table back on the live context's object (if it still wears ours) and waits,
+// bounded, for calls inside that context. Under g_mx. A context with a call still inside after
+// the wait is simply not reused until the call has left (GP6) - it is never overwritten.
+void pv_restore_locked()
+{
+    if (g_ctx_live < 0) return;
+    const unsigned k = (unsigned)g_ctx_live;
+    pv_ctx &c = g_ctx[k];
+    g_ctx_live = -1;
+    {
+        std::lock_guard<std::mutex> lk(g_vp_mx);
+        c.live = false;
+        void *const obj = c.obj.load(std::memory_order_acquire);
+        if (obj != nullptr && vptr_of(obj) == c.table()) set_vptr(obj, c.orig.load(std::memory_order_acquire));
+    }
+    for (int i = 0; i < 500 && c.inflight.load(std::memory_order_acquire) > t_ctx_in[k]; ++i) Sleep(1);
+    if (c.inflight.load(std::memory_order_acquire) > t_ctx_in[k])
+        mgpu::diag::warn("[MGPU][GP6] a Present call was still inside the hook 500 ms after it was removed - harmless: "
+                         "its hook context is never rewritten, so the call finishes through the same table.");
+}
+
+// Under g_mx. True when the object now wears one of our tables.
+bool pv_attach_locked(void *obj, const DXGI_SWAP_CHAIN_DESC1 &d)
+{
+    char l[1000];
+    void **const cur = vptr_of(obj);
+    for (unsigned i = 0; i < PV_CTX; ++i)
+        if (g_ctx[i].used && g_ctx[i].table() == cur)   // the same object again (a resize): ours already
+        {
+            if (g_ctx_live >= 0 && (unsigned)g_ctx_live != i) pv_restore_locked();
+            std::lock_guard<std::mutex> lk(g_vp_mx);
+            g_ctx[i].live = true;
+            g_ctx[i].obj.store(obj, std::memory_order_release);
+            g_ctx_live = (int)i;
+            return true;
+        }
+    pv_restore_locked();   // another object wore one: give that one back first
+    void *rtti = nullptr;
+    rd_ptr(cur - 1, &rtti);
+    size_t n = 0;
+    for (; n < PV_MAX; ++n)
+    {
+        void *p = nullptr;
+        if (!rd_ptr(cur + n, &p) || !exec_ptr(p)) break;
+    }
+    if (n < 41 || n >= PV_MAX)   // IDXGISwapChain4 has 41 methods; no end found within PV_MAX is not a table we trust
+    {
+        snprintf(l, sizeof l, "[MGPU][GP5] the game's swap chain method table does not look as expected (%zu entries) - "
+                 "GamePresentSkip=2 does nothing here.", n);
+        mgpu::diag::warn(l);
+        return false;
+    }
+    // GP6: would the table built from `cur` be identical to a stored one? Then that context is taken
+    // back without writing anything; otherwise only an unused context may be filled.
+    ::mgpu::gppolicy::ctx_view v[PV_CTX] = {};
+    for (unsigned i = 0; i < PV_CTX; ++i)
+    {
+        pv_ctx &c = g_ctx[i];
+        v[i].used = c.used;
+        v[i].live = c.live;
+        v[i].same_obj = c.obj.load(std::memory_order_acquire) == obj;
+        bool same = c.used && c.orig.load(std::memory_order_acquire) == cur && c.n == n && c.mem[0] == rtti;
+        for (size_t j = 0; same && j < n; ++j)
+        {
+            if (j == SLOT_PRESENT || j == SLOT_PRESENT1) continue;
+            void *p = nullptr;
+            same = rd_ptr(cur + j, &p) && p == c.table()[j];
+        }
+        v[i].same_table = same;
+    }
+    const ::mgpu::gppolicy::pick pk = ::mgpu::gppolicy::choose(v, PV_CTX);
+    if (pk.index < 0)
+    {
+        mgpu::diag::warn("[MGPU][GP6] the game's swap chain is NOT hooked: all 8 hook contexts of this session hold other "
+                         "tables and none is ever rewritten. GamePresentSkip does nothing for this swap chain (its frames "
+                         "go to the screen); restarting the game resets this.");
+        return false;
+    }
+    const int k = pk.index;
+    pv_ctx &c = g_ctx[(unsigned)k];
+    void **const t = c.table();
+    if (pk.fill)   // GP6: the only place a context's table is ever written - once
+    {
+        c.mem[0] = rtti;
+        for (size_t i = 0; i < n; ++i) rd_ptr(cur + i, &t[i]);
+        for (size_t i = n; i < PV_MAX; ++i) t[i] = nullptr;
+        t[SLOT_PRESENT] = (void *)&hp_present;
+        t[SLOT_PRESENT1] = (void *)&hp_present1;
+        c.orig.store(cur, std::memory_order_release);
+        c.n = n;
+        c.used = true;
+    }
+    c.obj.store(obj, std::memory_order_release);
+    c.gen.store(++g_ctx_gen, std::memory_order_release);
+    pin_self();   // AU3: the object will call into this module from now on
+    {
+        std::lock_guard<std::mutex> lk(g_vp_mx);
+        c.live = true;
+        set_vptr(obj, t);
+    }
+    g_ctx_live = k;
+    char a[160], b[160], cn[160], who[300] = {};
+    name_of(cur[SLOT_PRESENT], a, sizeof a);
+    name_of(cur[SLOT_PRESENT1], b, sizeof b);
+    name_of((void *)cur, cn, sizeof cn);
+    const bool f = mgpu::hookprobe::foreign(cur[SLOT_PRESENT], who, sizeof who);
+    snprintf(l, sizeof l, "[MGPU][GP5] ON (GamePresentSkip=2, the default since LR157; the game's swap chain only): after the picture has "
+             "run 10 s, the game's own Present is skipped while the picture is on screen, with GP2's brake (the render "
+             "card's frame from %u frame(s) ago, GamePresentLatency). Only this object wears the hook - a private copy of "
+             "its table (%zu entries, context %d%s); the bridge's and every other swap chain are untouched. Game chain 0x%p, "
+             "%u buffers, flags 0x%X | table %s | Present %s, Present1 %s%s%s.",
+             g_latency.load(), n, k, pk.fill ? "" : ", reused unchanged", obj, d.BufferCount, d.Flags, cn, a, b,
+             f ? " | another program hooks Present too (" : "", f ? who : "");
+    if (f) strncat(l, ") - safe here: a passed-on Present runs with Windows' table in place", sizeof l - strlen(l) - 1);
+    mgpu::diag::warn(l);
+    return true;
+}
+
 } // namespace
 
 bool on()
@@ -229,7 +560,8 @@ bool on()
     int v = g_on.load(std::memory_order_relaxed);
     if (v < 0)
     {
-        v = mgpu::gpu1::ui_ini_read("GamePresentSkip", 0) != 0 ? 1 : 0;
+        const int k = mgpu::gpu1::ui_ini_read("GamePresentSkip", 2);   // LR157: GP5 on by default
+        v = (k == 2) ? 2 : (k != 0 ? 1 : 0);   // LR155: 2 = GP5
         int lat = mgpu::gpu1::ui_ini_read("GamePresentLatency", 2);
         g_latency.store((unsigned)(lat < 1 ? 1 : (lat > 3 ? 3 : lat)), std::memory_order_relaxed);
         g_on.store(v);
@@ -237,11 +569,13 @@ bool on()
     return v != 0;
 }
 
+void stop_session(const char *why) { stop(why); }   // LR158
+
 void bridge_presented()
 {
     const unsigned long long now = GetTickCount64();
     const unsigned long long last = g_bridge_ms.exchange(now, std::memory_order_relaxed);
-    if (last == 0 || now - last > IDLE_MS) g_bridge_since.store(now, std::memory_order_relaxed);
+    if (last == 0 || now - last > WARMUP_RESET_MS) g_bridge_since.store(now, std::memory_order_relaxed);   // WU1
 }
 
 void attach(IUnknown *game_swapchain)
@@ -265,9 +599,55 @@ void attach(IUnknown *game_swapchain)
         return;
     }
 
+    // LR158 (GP7): a swap chain made with a frame-latency waitable object releases that object only
+    // when a Present is really consumed. A game that waits on it before each frame would stall with
+    // its Presents skipped, so GamePresentSkip leaves such a swap chain alone.
+    if ((d.Flags & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0)
+    {
+        char wl[360];
+        snprintf(wl, sizeof wl, "[MGPU][GP7] the game's swap chain uses a frame-latency waitable object (flags 0x%X), "
+                 "which only a real Present releases - GamePresentSkip does nothing for this game (its frames go to the "
+                 "screen as usual).", d.Flags);
+        mgpu::diag::warn(wl);
+        return;
+    }
+
+    // LR155 (GP5): GamePresentSkip=2 - the game's object only, the shared table untouched.
+    if (g_on.load(std::memory_order_relaxed) == 2)
+    {
+        if (pv_attach_locked((void *)game_swapchain, d))
+        {
+            g_streak = false;
+            g_game.store(game_swapchain, std::memory_order_release);
+        }
+        return;
+    }
+
     void **vt = *reinterpret_cast<void ***>(game_swapchain);
+    // LR154 (GP4): never hook over another program's Present hook, and never again
+    // after a loop was caught this session.
+    if (g_loop.load())
+    {
+        mgpu::diag::warn("[MGPU][GP4] GamePresentSkip stays off for this session (a Present call loop was caught earlier).");
+        return;
+    }
     if (g_vt != vt)
     {
+        char who[2][300] = {};
+        const bool f0 = mgpu::hookprobe::foreign(vt[SLOT_PRESENT], who[0], sizeof who[0]);
+        const bool f1 = mgpu::hookprobe::foreign(vt[SLOT_PRESENT1], who[1], sizeof who[1]);
+        if (f0 || f1)
+        {
+            char l[900];
+            snprintf(l, sizeof l, "[MGPU][GP4] GamePresentSkip NOT installed: another program already hooks Present (%s) - "
+                     "hooking on top of it loops until the game crashes (2026-12-03, the Steam overlay). The game's own "
+                     "frames go to the screen as usual. The Steam overlay's code is loaded whenever the game connects to "
+                     "Steam, even with its in-game switch off. GameWindowAway=1 (a monitor on another card) gets the same "
+                     "result without a hook.", f0 ? who[0] : who[1]);
+            mgpu::diag::warn(l);
+            return;
+        }
+
         unpatch_locked();
         // The originals first: another thread (the bridge's chain may share this
         // vtable) can call through a slot the moment it is patched.
@@ -307,6 +687,12 @@ void detach(IUnknown *game_swapchain)
     if (g_game.load() != (void *)game_swapchain) return;
     g_game.store(nullptr, std::memory_order_release);
     g_streak = false;
+    if (g_on.load(std::memory_order_relaxed) == 2)   // LR155 (GP5)
+    {
+        pv_restore_locked();
+        mgpu::diag::info("[MGPU][GP5] the game's swap chain went away (or is being resized) - its own table is back.");
+        return;
+    }
     unpatch_locked();
     mgpu::diag::info("[MGPU][GP2] the game's swap chain went away - hooks removed.");
 }

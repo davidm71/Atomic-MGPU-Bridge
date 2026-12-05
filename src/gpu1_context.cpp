@@ -36,6 +36,7 @@
 #include <thread>   // FG2: the present thread
 #include <condition_variable>
 #include <vector>   // FIX7: the present thread's retire list; R258: the calibration profiles
+#include <algorithm>   // LR131 (PD1): std::sort
 #include <atomic>    // R78: one counter, written from the game's render thread
 #include <memory>    // TL1
 #include <new>       // TL1
@@ -66,6 +67,18 @@
 #include "tstab.hpp"  // TC1: temporal stabilisation of the NR output (TemporalStab, off by default)
 #include "fov_region.hpp"   // LR112: where the foveated rectangle goes (all modes), tested
 #include "nrreuse.hpp"  // NE1: neural rendering on 1 of every N frames (NrInterval, 1 = every frame)
+#include "fg_first.hpp"      // LR125 (FP1): the first in-between frame on the timetable, tested
+#include "fg_trim.hpp"       // LR128 (FP5): per-slot screen trim, tested
+#include "pace_probe.hpp"    // LR131 (PD1): pacing probe - GPU timing of each presented frame, tested
+#include "vfg_hud.hpp"       // LR144 (VF6): the HUD-keep mask for VFG's frames
+#include "vfg.hpp"           // LR138 (VF1): NVIDIA Video Frame Generation (Maxine VFX SDK), FrameGen=5 / VFGFallback=1
+#include "vfg_fallback.hpp"  // LR138 (VF2): when VFG stands in for the chosen generator, tested
+#include "dr9.hpp"           // LR137 (DR9): NR resolution steered by how evenly frames become ready, tested
+#include "gen_last_adv.hpp"  // LR136 (GL1): the last in-between frame sent early when the neural job would land on it, tested
+#include "pace_source.hpp"       // LR156-psc2 (PS2): where the hand-off timing comes from, tested
+#include "hc_rg_policy.hpp"      // LR158: HC1 / RG1 failure-path decisions, tested
+#include "copy_after_draw.hpp"   // LR153 (CAD1): a new frame's copy held until the running drawing has finished, tested
+#include "predict_send.hpp"   // LR122 (PT1): predictive frame transport (PredictSend), tested
 #include "nb_logic.hpp"   // NB3: the timestamp / budget decisions (tested in tests/nb_logic_test.cpp)
 #include "cpuprof.hpp"    // CP1: CPU cost of the per-frame paths (CpuProfile=1)
 #include "gpu_safety.hpp" // SF1: GPU error-path rules
@@ -649,7 +662,61 @@ static thread_local unsigned long long t_fg_cap = 0;
 // neural stage finished. The bridge thread shows it right away; with frame
 // generation it travels with the job to the present thread.
 static std::atomic<unsigned long long> g_lat_cap_qpc{0};
-static std::atomic<unsigned long long> g_ne_t0{0};   // LR116: QPC when the bridge started on that frame
+// LR156-psc2 (PS2): when the bridge first saw that frame land on the neural card
+// (the poll that saw the copy fence move, L2's seen_fence_at), carried like g_lat_cap_qpc.
+static std::atomic<unsigned long long> g_lat_seen_qpc{0};
+static std::atomic<int> g_lat_slot{-1};   // LR156-psc3 (PS2): that frame's hand-over ring slot
+static std::atomic<unsigned long long> g_lat_ne_rec{0};   // LR156-psc4 (PS2): its neural job finished recording
+// LR156-psc6 (PS3): the neural card's own steps for each job, by the ring slot its frame came
+// through (GPU timestamps P2.2: 0 start, 1 seal read, 2 slot unpacked, 3 NR evaluated, 4 list end
+// - frame generation included). Sums in microseconds; the stream thread adds, PS2's report reads.
+static const int PS3_SLOTS = 8;
+static std::atomic<unsigned long long> g_ps3_n[PS3_SLOTS];
+static std::atomic<unsigned long long> g_ps3_us[PS3_SLOTS][4];
+// LR156-psc6 (RR1): RingResidency, as applied (-1 = not asked yet).
+static std::atomic<int> g_rr_on{-1};
+// PS2: the frame cap on the game's render thread (tf_game_frame), read and reset
+// by the present thread every 30 s. Waits in microseconds.
+static std::atomic<unsigned long long> g_ps2_cap_n{0}, g_ps2_cap_wait_us{0}, g_ps2_cap_wait_max_us{0};
+static std::atomic<unsigned long long> g_ps2_cap_tight{0}, g_ps2_cap_late{0}, g_ps2_cap_work_max_us{0};
+static std::atomic<unsigned long long> g_ne_t0{0};
+static std::atomic<int> g_pt_on{0};   // LR122 (PT1): PredictSend, live from the panel
+static std::atomic<int> g_ht_on{1};   // LR124 (HT1): HudTileSkip, read at arm; live for the sweep's +t0 / +t1
+static std::atomic<int> g_fp1_on{0};  // LR125 (FP1): FGFirstOnGrid, read at arm; live for the sweep's +f0 / +f1. LR126: default 0
+// LR126 (FP2): when the neural stage's list was last submitted / last seen finished (QPC), for the
+// present thread's per-slot timing: was the neural card busy with the next frame while this frame presented?
+static std::atomic<long long> g_fp2_nr_sub{0}, g_fp2_nr_done{0};
+// LR127 (FP3): FGPreciseWait - every scheduled frame wait ends with a short spin, so a
+// frame starts within ~0.02 ms of its slot instead of the timer's ~0.3 ms late.
+static std::atomic<int> g_fp3_on{0};
+// LR128 (FP5): FGScreenTrim - 0 off, 1 measure when each frame reached the screen (log only),
+// 2 measure and move each slot's present time so the frames are evenly spaced ON SCREEN.
+static std::atomic<int> g_fp5_on{0};
+// FP5 tuning, read at arm; one coherent snapshot on the presenter thread.
+// Pack cap in microseconds (11 bits), cap percent (5 bits), gain percent (6 bits).
+static constexpr unsigned fp5_pack(unsigned us, unsigned pct, unsigned gain)
+{ return us | (pct << 11u) | (gain << 16u); }
+static std::atomic<unsigned> g_fp5_tuning{fp5_pack(2000, 30, 50)};
+// LR127 (FP4): FGHandoffHold - after handing a group to the present thread, the bridge
+// thread waits (at most FGHandoffHoldMs) until the first in-between frame is shown before
+// it records the next frame. g_fp4_seq: groups handed over; g_fp4_done: the last group
+// whose first frame is out (or that has none). The event is made once, never closed.
+static std::atomic<int> g_fp4_on{0}, g_fp4_cap_x10{30};
+static std::atomic<unsigned long long> g_fp4_seq{0}, g_fp4_done{0};
+static std::atomic<void *> g_fp4_ev{nullptr};
+static std::atomic<unsigned long long> g_fp4_holds{0}, g_fp4_timeouts{0}, g_fp4_hold_us{0};
+// LR135 (NG1): NeuralGate=1 - the same hold, but until the group's LAST in-between
+// frame is out. PD1 (LR131-LR134) found frame timing smooth when the next frame's
+// neural job starts just after the last in-between frame (74-91 % of frames ready on
+// time) and uneven when it drifts onto the others (37-47 %). The bridge thread records
+// and submits that job right after this hold, so the job cannot start before then.
+// g_ng1_done: the last group whose last in-between frame is out (or that ended).
+// Same event as FP4 (one waiter, re-checked in a loop); the present thread never waits.
+static std::atomic<int> g_ng1_on{0};
+static std::atomic<unsigned long long> g_ng1_done{0};
+static std::atomic<unsigned long long> g_ng1_holds{0}, g_ng1_timeouts{0}, g_ng1_hold_us{0}, g_ng1_none{0};
+static double g_ng1_cap_ms = 0.0;   // bridge thread: this group's cap, set at the hand-off
+static long long pt_qpcf() { static long long f = 0; if (f == 0) { LARGE_INTEGER q{}; QueryPerformanceFrequency(&q); f = (long long)q.QuadPart; } return f; }   // LR116: QPC when the bridge started on that frame
 static std::atomic<int> g_ne_kind{0};   // NE2: that frame was 1 neural / 2 reused (NrInterval > 1), 0 otherwise (bridge thread)
 // FW1: the QPC time the picture the present thread is showing belongs to - the
 // real frame's hand-over time, or for an in-between frame its place between
@@ -1213,6 +1280,7 @@ void tray_details(char *out, size_t n)
         else snprintf(fg, sizeof fg, "NVIDIA DLSS frame generation, %dx (not generating yet)", ui_fg_mult());
     }
     else if (fgm == 3) snprintf(fg, sizeof fg, "AMD FSR 3 frame generation, %dx", ui_fsr_mult());
+    else if (fgm == 5) snprintf(fg, sizeof fg, "NVIDIA VFG, %dx", ui_vfg_mult());   // LR138
     else if (fgm == 1 || fgm == 2) snprintf(fg, sizeof fg, "the bridge's own (mode %d)", fgm);
     else snprintf(fg, sizeof fg, "off");
     const char *hdr = mgpu::hdr::game_hdr() ? "the game's own HDR, passed through"
@@ -1402,6 +1470,36 @@ static void bw_sync()
                 snprintf(fg_who, sizeof fg_who, "%s, window class %s", base ? base + 1 : exe, cls);
             }
         }
+        // KF1 (LR156-psc4): "ours" counts any window of the game's process and the taskbar's
+        // surfaces, but the KEYBOARD goes only to the active window. RoboCop R3 (2026-12-04):
+        // mouse worked, keyboard did not until Alt+Tab - the game also owns a splash window
+        // (SplashScreenClass). Name the active window when the picture counts the game as in
+        // front but its own window has not been active for 1 s; once per window, at most 20.
+        {
+            static HWND kf_fg = nullptr; static ULONGLONG kf_since = 0; static int kf_lines = 0;
+            if (fg == g_game_hwnd || fg == nullptr || !ours) { kf_fg = nullptr; kf_since = 0; }
+            else
+            {
+                const ULONGLONG kn = GetTickCount64();
+                if (fg != kf_fg) { kf_fg = fg; kf_since = kn; }
+                else if (kf_since != 0 && kn - kf_since >= 1000 && kf_lines < 20)
+                {
+                    kf_since = 0;   // once for this window
+                    ++kf_lines;
+                    char kc[96] = {};
+                    GetClassNameA(fg, kc, sizeof kc);
+                    RECT kr{}; GetWindowRect(fg, &kr);
+                    char kl[420];
+                    snprintf(kl, sizeof kl,
+                             "[MGPU][KF1] keyboard: the active window is not the game's (%s, class %s, %s, %ldx%ld) - the "
+                             "picture still counts the game as in front, so the mouse reaches the game but key presses go to "
+                             "that window. Alt+Tab to the game (or click its taskbar button) to get the keyboard back.",
+                             (pid != 0 && pid == GetCurrentProcessId()) ? "another window of the game itself" : "a taskbar surface",
+                             kc, IsWindowVisible(fg) ? "visible" : "hidden", (long)(kr.right - kr.left), (long)(kr.bottom - kr.top));
+                    mgpu::diag::info(kl);
+                }
+            }
+        }
         static ULONGLONG lost_since = 0;
         if (ours) lost_since = 0;
         else
@@ -1567,6 +1665,132 @@ static thread_local D3D12_RESOURCE_STATES t_fg_rest = D3D12_RESOURCE_STATE_COMMO
 //   N          submitted and covered by present fence value N
 //   UINT64_MAX submitted but NOT covered by any fence (Signal failed)
 static thread_local unsigned long long t_present_fv = 0;
+// LR126 (FP2): the parts of the last present_frame call on this thread, ms. Waits for
+// room in Windows' present queue (LP1), for this slot's previous use (D6), the Present
+// call itself; the rest of the call is recording and submitting.
+static thread_local double t_pf_lat_ms = 0.0, t_pf_slot_ms = 0.0, t_pf_call_ms = 0.0;
+// LR128 (FP5): after a shown frame (FGScreenTrim on, present thread, frame-generation frames only):
+// its present count, and what Windows last reported on screen - ok, that frame's present count, its QPC time.
+static thread_local unsigned t_pf_pc = 0, t_pf_st_pc = 0;
+static thread_local int t_pf_st_kind = 0;          // LR129: 0 no report, 1 report, 2 DXGI_ERROR_FRAME_STATISTICS_DISJOINT
+static thread_local long long t_pf_st_qpc = 0;
+// LR129 (FP5): a new swap chain - another chain object, or its present count went
+// backwards. Stays set until the present thread's FP5 bookkeeping takes it.
+static thread_local bool t_pf_chain_new = false;
+// LR131 (PD1, PacingProbe=1, diagnostic): each frame-generation present gets a
+// number; its drawing list is tagged with it (gputime::tag), and the CPU side -
+// when the list was submitted and when Present was called - is kept here until
+// the GPU side comes back. Present thread only: present_frame runs under
+// g_present_mx and only frames with t_fg_src set (the FG present thread) count.
+static std::atomic<int> g_pd_on{ 0 };
+static std::atomic<int> g_pq_high{ 0 };   // LR132 (PQ1): the present queue was created at HIGH priority
+// LR153 (CAD1): CopyAfterDraw=1 (experiment, off by default) - see copy_after_draw.hpp.
+// The FG present thread publishes the present-fence value of its last drawing and
+// when the next one is planned; the bridge thread holds a new frame's copy, with the
+// stream lock released, until that drawing has finished.
+static std::atomic<int> g_cad_on{ 0 };
+static std::atomic<int> g_cad_max_us{ 2000 };
+static std::atomic<int> g_cad_win_us{ 1500 };
+static std::atomic<unsigned long long> g_cad_sub_fv{ 0 };   // last FG drawing's present-fence value
+static std::atomic<long long> g_cad_due{ 0 };               // QPC of the next FG drawing, 0 = none known
+struct cad_stats
+{
+    unsigned long long frames = 0, run = 0, next = 0, none = 0, noroom = 0, timeout = 0, nofence = 0, held = 0;
+    double sum_ms = 0.0, max_ms = 0.0;
+};
+static cad_stats s_cad;
+static ULONGLONG s_cad_log_at = 0;
+// LR136 (GL1): GenLastAdvance=1 - see gen_last_adv.hpp. Present thread only, past the
+// switch; it needs PD1's GPU timings, so it turns PD1 on.
+static std::atomic<int> g_gl_on{ 0 };
+static std::atomic<int> g_gl_max_us{ 1500 };
+static mgpu::gen_last::ctl s_gl;
+// LR138 (VF1/VF2): NVIDIA VFG. FrameGen=5 uses it always; VFGFallback=1 lets it stand in
+// for the chosen generator while the game gives no motion vectors. Bridge thread state.
+static std::atomic<int> g_vfg_fb_on{ 0 };            // VFGFallback
+static std::atomic<int> g_vfg_mult{ 2 };             // VFGMultiplier 2-4
+static std::atomic<int> g_vfg_hud{ 0 };              // LR144 (VF6): VFGHudKeep 0 off, 1 on, 2 on + magenta tint
+static std::atomic<int> g_vfg_fb_active{ 0 };        // for the panel and the log
+static std::atomic<unsigned long long> g_vfg_not_ready{ 0 }, g_vfg_fb_on_n{ 0 }, g_vfg_fb_off_n{ 0 };
+static mgpu::vfg::fallback g_vfg_fb;
+static double g_vfg_fb_last = -1.0;                  // s, the last frame the fallback saw
+static unsigned g_vfg_slot = 0;                      // the input buffer the next frame goes to
+static bool g_vfg_prev_ok = false;                   // the other input buffer holds the previous frame
+struct vfg_pend { bool on = false, input = false, gen = false, executed = false; unsigned k = 0, n = 0, prev = 0, cur = 0; unsigned long long f = 0; };
+static vfg_pend g_vfgp;                              // this frame's VFG work, done once its list completed
+static ID3D12CommandAllocator *g_vfg_ca = nullptr;   // the small list that copies VFG's frames into the set
+static ID3D12GraphicsCommandList *g_vfg_cl = nullptr;
+static ID3D12Device *g_vfg_cl_dev = nullptr;         // not owned: which device they were made on
+static bool g_vfg_cl_stuck = false;                  // a copy list that never completed: not reused
+static bool g_vfg_copied = false;                    // the last copy list completed
+// LR138 (VF1/VF2): VFG's mgpu.ini keys, read at arm. Defined where the ini readers are.
+static void vfg_read_ini(unsigned fg_on);
+// LR138 (VF1): the copy list goes with the stream (keep: the device is gone).
+static void vfg_list_release(bool keep)
+{
+    if (!keep && !g_vfg_cl_stuck)   // LR144: a list that never confirmed it finished is kept, not released under the GPU
+    {
+        if (g_vfg_cl != nullptr) g_vfg_cl->Release();
+        if (g_vfg_ca != nullptr) g_vfg_ca->Release();
+    }
+    g_vfg_cl = nullptr; g_vfg_ca = nullptr; g_vfg_cl_dev = nullptr; g_vfg_cl_stuck = false;
+    g_vfgp = vfg_pend{};
+    g_vfg_prev_ok = false;
+}
+// LR137 (FP6): FGPadding=1 - FP5's per-slot controller (fg_trim.hpp: medians, caps, watchdog,
+// spike / jump rejection) fed with PD1's GPU-ready times instead of Windows' frame statistics
+// (which failed validation, LR130-fp5m1). R = when the frame's drawing finished - when the slot
+// was planned; slots that come out early are held back (padded) by the difference, capped.
+static std::atomic<int> g_fp6_on{ 0 };
+static std::atomic<int> g_fp6_max_us{ 1500 };
+static mgpu::fg_trim::state s_fp6;
+static mgpu::fg_trim::params s_fp6_p;
+static unsigned long long s_fp6_fed = 0;
+// The group a present belongs to, for FP6: its hand-off (QPC) and planned time (ms after it).
+static thread_local long long t_pd_t0 = 0;
+static thread_local double t_pd_plan = -1.0;
+// LR137 (DR9): SRDynEvenness=1 - the dynamic resolution steps NR down when frames become
+// ready unevenly, whatever the card's busy %. Readings every 2 s from the present thread.
+static std::atomic<int> g_dr9_on{ 0 };
+static std::atomic<int> g_dr9_within_x1000{ -1 };   // the last reading, x1000; -1 none
+static std::atomic<unsigned> g_dr9_seq{ 0 };         // readings so far
+static std::atomic<int> g_dr9_bad_run{ 0 };          // consecutive readings under 65 %
+static std::atomic<int> g_dr9_good_run{ 0 };         // consecutive readings at 78 % or better
+static std::atomic<unsigned long long> g_dr9_spikes{ 0 };   // spikes ignored, all run
+static std::atomic<long long> g_dr9_at{ 0 };          // QPC of the last reading (stale after 10 s)
+static mgpu::pace_probe::evenness s_dr9_ev;           // present thread
+static mgpu::dr9::ctl s_dr9;                          // the DR controller's thread
+static mgpu::dr9::params s_dr9_p;
+static std::atomic<int> g_dr9_downs{ 0 }, g_dr9_restores{ 0 };
+static long long s_dr9_t = 0;
+static unsigned long long s_dr9_prev_seq = 0;
+static double s_dr9_prev_end = 0.0;
+static unsigned long long s_dr9_n_read = 0, s_dr9_n_bad = 0, s_dr9_n_good = 0;   // 30 s window
+static double s_dr9_sum = 0.0, s_dr9_lo = 2.0, s_dr9_hi = -1.0;
+static unsigned s_gl_ng = 0;       // in-between frames per group, as last seen by the FG loop
+static double s_gl_step = 0.0;     // their spacing, ms
+static unsigned long long s_gl_nores = 0;   // neural jobs with no last in-between frame near them
+static thread_local unsigned t_pd_slot = mgpu::pace_probe::NO_SLOT;   // set by the FG loop: 0 real, 1.. in-between
+struct pd_rec { unsigned long long seq = 0; unsigned slot = mgpu::pace_probe::NO_SLOT; long long submit = 0, call = 0;
+                long long t0 = 0; double plan = -1.0; };   // LR137 (FP6): the group's hand-off and the slot's plan
+static const unsigned PD_RING = 2048;   // ~12 s of frames at 167/s; read back after ~0.25 s
+static pd_rec s_pd_rec[PD_RING];
+static unsigned long long s_pd_seq = 0;
+static ID3D12CommandQueue *s_pd_queue = nullptr;   // identity only (gputime::around leaves it out), never dereferenced
+static thread_local const void *t_pf_sc_last = nullptr;
+static thread_local unsigned t_pf_pc_last = 0;
+// LR129 (FP5): what the two queries cost the present thread (frame-generation frames
+// with FGScreenTrim on - the present thread only, under g_present_mx). Reported and
+// cleared with the [MGPU][FP5] line.
+struct fp5_query_cost { unsigned long long n = 0, over = 0; double lpc_ms = 0.0, fs_ms = 0.0, max_ms = 0.0; };
+static fp5_query_cost s_fp5_q;
+static inline double fp2_ms(long long a, long long b)
+{
+    static double qms = 0.0;
+    if (qms == 0.0) { LARGE_INTEGER f{}; QueryPerformanceFrequency(&f); qms = f.QuadPart > 0 ? 1000.0 / (double)f.QuadPart : 0.0; }
+    return (double)(b - a) * qms;
+}
+static inline long long fp2_qpc() { LARGE_INTEGER t{}; QueryPerformanceCounter(&t); return (long long)t.QuadPart; }
 static std::atomic<unsigned long long> g_hud_gen_count{0};
 
 // ---- PF1: performance summary in ReShade.log every 10 s ----
@@ -2175,9 +2399,29 @@ bool create_present_chain(HWND hwnd)
         qd.Priority = 0;
         qd.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
         qd.NodeMask = 0;
-        const HRESULT hr = dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue));
+        // LR132 (PQ1, PresentQueuePriority=1, experiment, off by default): the
+        // present queue - each shown frame's drawing - at HIGH priority, so the
+        // GPU scheduler runs it ahead of the neural stage's work instead of
+        // behind it (PD1, LR131: the drawing waited 1.0-1.4 ms on average, neural
+        // work running during half of it). Read when the chain is built; a chain
+        // rebuild (restart) applies a change. Refused: normal, as before.
+        const bool pq_high = ui_ini_read("PresentQueuePriority", 0) == 1;
+        if (pq_high) qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
+        HRESULT hr = dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue));
+        if (FAILED(hr) && pq_high)
+        {
+            snprintf(line, sizeof line, "[MGPU][PQ1] HIGH priority refused for the present queue (0x%08X) - using normal.",
+                     (unsigned)hr);
+            mgpu::diag::warn(line);
+            qd.Priority = 0;
+            hr = dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue));
+        }
         if (FAILED(hr))
             return fail("CreateCommandQueue", hr);
+        g_pq_high.store(qd.Priority == D3D12_COMMAND_QUEUE_PRIORITY_HIGH ? 1 : 0, std::memory_order_relaxed);
+        if (pq_high && qd.Priority == D3D12_COMMAND_QUEUE_PRIORITY_HIGH)
+            mgpu::diag::info("[MGPU][PQ1] present queue at HIGH priority (PresentQueuePriority=1, experiment): each shown "
+                             "frame's drawing goes ahead of the neural stage's work on the neural card.");
     }
 
     // 2. The swapchain, against the window.
@@ -2903,10 +3147,14 @@ bool present_frame(float r, float g, float b)
     // left the queue, so the frame drawn next goes to the screen at the next
     // opportunity instead of waiting behind others. Bounded: a stuck queue
     // never hangs the present thread (it then presents as before).
+    t_pf_lat_ms = t_pf_slot_ms = t_pf_call_ms = 0.0;   // LR126 (FP2)
+    t_pf_pc = t_pf_st_pc = 0; t_pf_st_kind = 0; t_pf_st_qpc = 0;   // LR128 (FP5)
     if (lat_wait != nullptr)
     {
         cp_pf.pause();   // CP1
+        const long long fp2_a = fp2_qpc();   // LR126 (FP2)
         (void)WaitForSingleObjectEx(lat_wait, 100, TRUE);
+        t_pf_lat_ms = fp2_ms(fp2_a, fp2_qpc());
         cp_pf.resume();
     }
 
@@ -2975,7 +3223,9 @@ bool present_frame(float r, float g, float b)
             return fail("SetEventOnCompletion (slot reuse)", static_cast<unsigned>(ehr));
 
         cp_pf.pause();   // CP1
+        const long long fp2_a = fp2_qpc();   // LR126 (FP2)
         const DWORD wr = WaitForSingleObject(event, 5000);
+        t_pf_slot_ms = fp2_ms(fp2_a, fp2_qpc());
         cp_pf.resume();
         if (wr != WAIT_OBJECT_0)
         {
@@ -3585,6 +3835,18 @@ bool present_frame(float r, float g, float b)
         return fail("Close", static_cast<unsigned>(hr));
     }
 
+    // LR131 (PD1): number this frame and tag its list, just before it goes to the GPU.
+    unsigned long long pd_seq = 0;
+    if (t_fg_src != nullptr && gt_slot >= 0 && g_pd_on.load(std::memory_order_relaxed) != 0)
+    {
+        pd_seq = ++s_pd_seq;
+        pd_rec &pr = s_pd_rec[pd_seq % PD_RING];
+        pr.seq = pd_seq; pr.slot = t_pd_slot; pr.call = 0; pr.submit = fp2_qpc();
+        pr.t0 = t_pd_t0; pr.plan = t_pd_plan;   // LR137 (FP6)
+        t_pd_t0 = 0; t_pd_plan = -1.0;          // one present only
+        mgpu::gputime::tag(gt_slot, pd_seq);
+        s_pd_queue = queue;
+    }
     ID3D12CommandList *const lists[1] = { cl };
     queue->ExecuteCommandLists(1, lists);
     t_present_fv = ~0ull;   // FIX8: on the GPU, not yet covered by a fence
@@ -3610,6 +3872,7 @@ bool present_frame(float r, float g, float b)
         S.slot_value[slot] = fence_value;   // D6: this slot is busy until here
     }
     t_present_fv = fence_value;
+    if (t_fg_src != nullptr) g_cad_sub_fv.store(fence_value, std::memory_order_release);   // LR153 (CAD1)
     mgpu::capture::on_present_submitted(fence, fence_value);   // SS1/VR1
 
     // ---- L5: THE PRESENT INTERVAL IS A LATENCY DECISION, NOT A STYLE ONE ----
@@ -3641,9 +3904,12 @@ bool present_frame(float r, float g, float b)
     cp_pf.pause();   // CP1: the Present call is measured on its own
     {
         const long long cp_t = mgpu::cpuprof::on() ? mgpu::cpuprof::qpc() : 0;
+        const long long fp2_a = fp2_qpc();   // LR126 (FP2)
+        if (pd_seq != 0ull) s_pd_rec[pd_seq % PD_RING].call = fp2_a;   // LR131 (PD1): the Present call
         // PG1 (LR99): guarded - a hook rewriting Windows' Present under this
         // thread costs one frame, not the game (crashlog::guarded_present).
         hr = (HRESULT)mgpu::crashlog::guarded_present(sc, pi_interval, 0);
+        t_pf_call_ms = fp2_ms(fp2_a, fp2_qpc());
         if (cp_t != 0) mgpu::cpuprof::add(mgpu::cpuprof::PRESENT_CALL, mgpu::cpuprof::qpc() - cp_t);
     }
     cp_pf.resume();
@@ -3681,6 +3947,42 @@ bool present_frame(float r, float g, float b)
             }
         }
         g_hud_present_count.fetch_add(1ull, std::memory_order_relaxed);
+        // LR128 (FP5): which present this was, and which one Windows last put on the screen
+        // and when. Only frame-generation frames on the present thread, only with
+        // FGScreenTrim on: off, nothing here runs. Same thread, same chain as the Present
+        // above, under g_present_mx.
+        if (t_fg_src != nullptr && g_fp5_on.load(std::memory_order_relaxed) != 0)
+        {
+            LARGE_INTEGER q0{}, q1{}, q2{}, qf{};
+            QueryPerformanceCounter(&q0);
+            UINT pc = 0;
+            if (SUCCEEDED(sc->GetLastPresentCount(&pc))) t_pf_pc = pc;
+            QueryPerformanceCounter(&q1);
+            DXGI_FRAME_STATISTICS fs{};
+            const HRESULT fh = sc->GetFrameStatistics(&fs);
+            QueryPerformanceCounter(&q2);
+            // LR129: DISJOINT (the statistics do not follow on from the last ones - a
+            // display mode change, another output) is kept apart from "no report".
+            if (fh == S_OK) { t_pf_st_kind = 1; t_pf_st_pc = fs.PresentCount; t_pf_st_qpc = (long long)fs.SyncQPCTime.QuadPart; }
+            else t_pf_st_kind = (fh == DXGI_ERROR_FRAME_STATISTICS_DISJOINT) ? 2 : 0;
+            // LR129: another chain object, or a count that went backwards: a new chain.
+            if (t_pf_sc_last != (const void *)sc || (t_pf_pc != 0u && t_pf_pc < t_pf_pc_last))
+            {
+                if (t_pf_sc_last != nullptr) t_pf_chain_new = true;
+                t_pf_sc_last = (const void *)sc;
+            }
+            if (t_pf_pc != 0u) t_pf_pc_last = t_pf_pc;
+            QueryPerformanceFrequency(&qf);
+            if (qf.QuadPart > 0)
+            {
+                const double a = (double)(q1.QuadPart - q0.QuadPart) * 1000.0 / (double)qf.QuadPart;
+                const double b = (double)(q2.QuadPart - q1.QuadPart) * 1000.0 / (double)qf.QuadPart;
+                ++s_fp5_q.n;
+                s_fp5_q.lpc_ms += a; s_fp5_q.fs_ms += b;
+                if (a + b > s_fp5_q.max_ms) s_fp5_q.max_ms = a + b;
+                if (a + b > 0.5) ++s_fp5_q.over;
+            }
+        }
         mgpu::capture::on_present_shown();   // BM1
         perf_present(g_hud_nr_ok_count.load(std::memory_order_relaxed),
                      g_hud_gen_count.load(std::memory_order_relaxed));   // PF1
@@ -10338,6 +10640,7 @@ namespace
         // Six slots costs ~50 MB at 1080p and buys back the margin the display
         // took away. THE ACTUAL FIX IS TO STOP PACING THE CONSUMER WITH THE
         // PRESENTER - see the note in stream_poll.
+        // (LR156-psc5-ring7, a test-only tag, had 7 here: RoboCop's 6-frame stumble - ring or timing?)
         static const unsigned RING = 6;
 
         // The bound. See the header comment. Overridable with Frames= in
@@ -10443,6 +10746,31 @@ namespace
         // Process-local memory, written and read under s.cs, so it needs none
         // of the seal's cross-adapter machinery.
         unsigned long long slot_game_frame[RING] = {};
+
+        // LR122 (PT1): predictive frame transport (PredictSend). The rule and
+        // its estimates are src/predict_send.hpp; read and written under s.cs
+        // by the producer (game frame, hold or send) and the consumer (ready,
+        // take, idle, arrival lag from GPU 0's timestamps).
+        predict_send::state pt;
+        predict_send::params pt_p;
+        unsigned long long slot_produce_qpc[RING] = {};  // when the game finished the frame sealed in each slot
+        unsigned long long slot_produce_f[RING] = {};    // LR123: ... and which frame that was (a lag sample must match)
+        long long pt_frame_qpc = 0;                      // the current game frame's
+        unsigned long long pt_sent = 0, pt_held = 0, pt_why[predict_send::REASONS] = {};
+        unsigned long long pt_waits_after_hold = 0;      // GPU 1 found nothing within a cycle of a hold
+        long long pt_last_hold = 0;
+        bool pt_was_idle = false;
+        // GPU clocks -> QPC (for the arrival lag): the game's queue, GPU 0's copy
+        // queue. LR123: each new pair is checked against the last (a jump restarts
+        // the lag estimate) and a pair older than 1 s is not used.
+        predict_send::clock_map pt_cal_gq, pt_cal_cq;
+        long long pt_cal_at = 0;
+        unsigned long long pt_clock_jumps = 0, pt_w_clock_jumps = 0;
+        // the [MGPU][PT1] window
+        long long pt_report_at = 0;
+        unsigned long long pt_w_sent = 0, pt_w_held = 0, pt_w_skipped = 0, pt_w_waits = 0;
+        unsigned long long pt_w_why[predict_send::REASONS] = {};
+        bool pt_said_reuse = false, pt_said_stride = false, pt_said_nolag = false;
 
         static const unsigned long long FAULT_LOG_CAP = 20;
         unsigned long long logged_stale = 0, logged_reord = 0, logged_drop = 0;
@@ -10820,6 +11148,18 @@ namespace
         ID3D12CommandQueue *nq = nullptr;
         ID3D12CommandAllocator *na = nullptr;
         ID3D12GraphicsCommandList *nl = nullptr;
+        // LR148 (NS1, NRSplit=1, experiment): the neural job sent as two packages -
+        // NR + stabilisation in nl, frame generation onwards in nl2 - so a waiting
+        // drawing can run between them. nl_a holds nl while nl2 is being recorded.
+        ID3D12CommandAllocator *na2 = nullptr;
+        ID3D12GraphicsCommandList *nl2 = nullptr;
+        ID3D12GraphicsCommandList *nl_a = nullptr;
+        HRESULT ns_close_fail = S_OK;          // the first package's Close failed: the frame is not sent
+        bool ns_on = false;                    // NRSplit=1 and the second list exists
+        unsigned long long ns_split = 0, ns_single = 0, ns_failed = 0;   // since the last NS1 line
+        unsigned long long ns_reset_fail = 0;  // LR149: the second list could not be reset (since the last line)
+        unsigned ns_reset_run = 0;             // LR149: ... in a row; NS1 turns itself off at 3
+        bool ns_rf_now = false;                // LR149: this frame's reset failed (not also counted as "one")
         ID3D12Fence *nf = nullptr;
         HANDLE nev = nullptr;
         UINT64 nf_value = 0;
@@ -10857,6 +11197,26 @@ namespace
         ID3D12GraphicsCommandList *cql[2] = {};
         ID3D12Fence *cqf = nullptr;
         UINT64 cqf_value = 0;                  // the frame index last signalled
+        // LR156-psc9 (HC1, HudCopyLast=1, experiment, off): in HUD-less mode the frame WITH
+        // the HUD (tex_ui) is copied by a second list AFTER the copy fence's Signal, under
+        // its own fence (cqf_ui, value = frame index). The neural job waits only for what
+        // NR reads; the HUD put-back and everything after it go out as a second package
+        // that waits for cqf_ui.
+        bool hc_on = false;
+        bool hc_nl2 = false;                   // nl2/na2 were made for HC1 only (NRSplit=0)
+        bool hc_wait = false;                  // this frame: wait on cqf_ui before the 2nd package
+        bool hc_first = false;                 // this frame: no split - wait before the only package
+        ID3D12CommandAllocator *cqa_ui[2] = {};
+        ID3D12GraphicsCommandList *cql_ui[2] = {};
+        ID3D12Fence *cqf_ui = nullptr;
+        UINT64 cqa_ui_value[2] = {};
+        unsigned char cq_hc[2] = {};           // half ii's HUD frame came by the second list
+        unsigned long long hc_split = 0, hc_single = 0, hc_fail = 0, hc_inline = 0;
+        // LR158 (HC2): the last value signalled on cqf_ui (list B submitted and signalled), for every
+        // drain and idle check that covers the copy queue; and the stop after a withheld second package.
+        UINT64 cqf_ui_value = 0;
+        bool hc_halt = false;
+        unsigned long long hc_cpu_wait = 0;
         // The copy-fence value each allocator was last submitted with. NEVER
         // FREE - OR RESET - UNDER THE GPU is the existing rule and an
         // allocator is the easiest place to break it: a frame whose neural
@@ -10870,6 +11230,8 @@ namespace
         // blocking under it costs.
         UINT64 cqa_value[2] = {};
         unsigned long long cq_issued = 0;      // highest frame whose copy is submitted
+        unsigned long long cj_f = 0;           // LR156-psc8 (CJ1): next frame's copy held until the neural job is sent
+        unsigned cj_half = 0;                  // CJ1: the tex_in half it goes into
         // FIX6. Which frame each tex_in half holds, and which half the current
         // evaluate reads. Upstream tied the half to the frame's PARITY
         // (tex_in[f & 1]), so late-latch could only latch a frame of the
@@ -10906,6 +11268,7 @@ namespace
         unsigned ll_on = 0;                    // ini LateLatch
         unsigned ll_age = 2;                   // ini LateLatchAge, frames
         unsigned long long ll_pending = 0;     // frame latched for the next poll
+        unsigned long long cad_seen = 0;       // LR153 (CAD1): newest arrival the copy hold has looked at
         double ll_list_ms = 0.0;               // last direct-list GPU time, all segments
         double ll_copy_ms = 0.0;               // last copy-queue unpack time
         unsigned long long ll_issued = 0, ll_hits = 0, ll_stale = 0, ll_early = 0;
@@ -11025,6 +11388,20 @@ namespace
         // frame is shown instead of composite-on-neural (which let the scene
         // show through the menu: it looked transparent).
         ID3D12Resource *ui_cnt = nullptr, *ui_cnt_read = nullptr;
+        // LR124 (HT1): the HUD tile map - one uint per 8x8 tile, 1 = the HUD
+        // (or anything that differs between the frame with and without it) is
+        // in that tile. Written by the FIRST HUD pass of a neural-stage list,
+        // read by every later one in the same list (each generated frame and
+        // the real frame), which then skip the two full-size reads in tiles
+        // with no HUD. Bit-identical output: a skipped tile is exactly one the
+        // pass would have left untouched. HudTileSkip=0 is the old pass.
+        ID3D12Resource *ui_tiles = nullptr;
+        unsigned ui_tiles_cap = 0;                      // tiles the buffer holds
+        bool ui_tiles_valid = false;                    // written by this list
+        unsigned ui_tiles_ii = 0;                       // ... for this tex_in / tex_ui half
+        bool ui_tiles_menu = false;                     // ... with this menu state
+        ID3D12GraphicsCommandList *ui_tiles_cl = nullptr;   // ... in this list
+        unsigned long long ui_ht_write = 0, ui_ht_read = 0;   // passes that wrote / used the map
         bool ui_cnt_pending = false, ui_menu = false;
         bool hl3_on = false;   // HL3: the scene copy stopped - the game's frames are shown
         unsigned long long hl3_resumed_ms = 0;   // HL3b: when copies started firing again
@@ -11054,6 +11431,10 @@ namespace
         unsigned nr_last_result = 0, nr_last_fail = 0;
         // BM1: the seal's hand-over time (qpc_submit) of the frame being consumed.
         unsigned long long cur_cap_qpc = 0;
+        unsigned long long cur_seen_qpc = 0;   // LR156-psc2 (PS2): seen_fence_at for that frame
+        int cur_slot = -1;                     // LR156-psc3 (PS2): its ring slot, (frame_index - 1) % RING as written
+        int ts_slot_was = -1;                  // LR156-psc6 (PS3): the slot of the list whose timestamps are read next
+        unsigned long long cur_fi = 0;         // LR156-psc7 (PS4): the frame being consumed (its seal's frame_index)
         void *fsr_ctx = nullptr;               // ffxContext
         // FD1: depth resampled to the vectors' size for AMD frame generation, which
         // needs both at one size (RE Requiem: depth 2560x1440, vectors 1708x960).
@@ -13147,6 +13528,23 @@ namespace
         if ((*k < '0' || *k > '9') && *k != '-') return dflt;
         const int v = atoi(k);
         return (v < lo || v > hi) ? dflt : v;
+    }
+
+    // LR138 (VF1/VF2) helper: a text value (to the end of its line, trimmed), or "".
+    static void ini_read_text(const char *key, char *out, size_t n)
+    {
+        if (out == nullptr || n == 0) return;
+        out[0] = '\0';
+        char buf[INI_BYTES];
+        if (!ini_slurp(buf, sizeof buf)) return;
+        const char *k = ini_find(buf, key);
+        if (k == nullptr) return;
+        size_t i = 0;
+        while (*k == ' ' || *k == '\t') ++k;
+        while (k[i] != '\0' && k[i] != '\r' && k[i] != '\n' && k[i] != ';' && i + 1 < n) { out[i] = k[i]; ++i; }
+        while (i > 0 && (out[i - 1] == ' ' || out[i - 1] == '\t' || out[i - 1] == '"')) --i;
+        out[i] = '\0';
+        if (out[0] == '"') memmove(out, out + 1, i);
     }
 
     // R278b: is the key present at all (any value)? The mirror cannot say:
@@ -15355,7 +15753,9 @@ static bool g0_stage_release(stream_state &s, bool game_q_done)
         return mgpu::gpusafe::drain_fence(f, v, first_ms, ext_ms, dev);
     }
 
-    void stream_release()
+    // LR140: loader_lock = called from stream_shutdown on the DllMain path (passed down
+    // explicitly - it was a shared flag in LR139, which concurrent callers could disturb).
+    void stream_release(bool loader_lock = false)
     {
         stream_state &s = str();
 
@@ -15440,6 +15840,8 @@ static bool g0_stage_release(stream_state &s, bool game_q_done)
         // so this drains the copy queue whether or not the last per-frame
         // Signal was the one that succeeded - which the cqf_value bookkeeping
         // alone cannot promise.
+        // LR158 (HC2): this also drains HudCopyLast's second list (it is on the same queue,
+        // so the trailing Signal passes only after it) before tex_ui and its lists are freed.
         // SF1: the outcome decides below whether anything is freed at all.
         bool sf_cq_ok = true, sf_nq_ok = true, sf_removed = false;
         if (s.cq != nullptr && s.cqf != nullptr)
@@ -15539,6 +15941,13 @@ static bool g0_stage_release(stream_state &s, bool game_q_done)
         s.fg_extras_failed = false;
         s.fg_ready_n = 0;
         s.fg_ready_show = 0;
+        // LR138 (VF1): VFG's buffers and effect go with the frame sets. LR139 (VF3): bounded,
+        // and under the loader lock (stream_shutdown from DllMain) everything is kept and no
+        // NVIDIA or CUDA call is made; the worker, if still preparing, is never waited for.
+        mgpu::vfg::shutdown(sf_keep || loader_lock, loader_lock ? 0u : 2000u);
+        // LR144 (VF6): the mask's textures - kept if the copy list never confirmed it finished
+        mgpu::vfg_hud::release(sf_keep || loader_lock || g_vfg_cl_stuck);
+        vfg_list_release(sf_keep);
         if (!sf_keep) fsr_destroy(s);   // FSR1: the AMD context goes before the resources it saw
         if (!sf_keep) dgp_release();    // DGP1: the probe's feature and textures, same point
         if (s.fsr_out != nullptr) { if (!sf_keep) s.fsr_out->Release(); s.fsr_out = nullptr; }
@@ -15588,6 +15997,8 @@ static bool g0_stage_release(stream_state &s, bool game_q_done)
         if (s.ui_heap != nullptr) { if (!sf_keep) s.ui_heap->Release(); s.ui_heap = nullptr; }
         if (s.ui_cnt != nullptr) { if (!sf_keep) s.ui_cnt->Release(); s.ui_cnt = nullptr; }              // HL2
         if (s.ui_cnt_read != nullptr) { if (!sf_keep) s.ui_cnt_read->Release(); s.ui_cnt_read = nullptr; }
+        if (s.ui_tiles != nullptr) { if (!sf_keep) s.ui_tiles->Release(); s.ui_tiles = nullptr; }        // LR124 (HT1)
+        s.ui_tiles_cap = 0; s.ui_tiles_valid = false; s.ui_tiles_cl = nullptr;
         s.ui_cnt_pending = false; s.ui_menu = false; s.ui_cnt_last = 0; s.ui_menu_ev = s.ui_game_ev = 0;
         s.hl3_on = false;
         g_ui_menu.store(false, std::memory_order_relaxed);
@@ -15624,9 +16035,23 @@ static bool g0_stage_release(stream_state &s, bool game_q_done)
         s.cq_ts_ok = false;
         if (s.nev != nullptr) { if (!sf_keep) CloseHandle(s.nev); s.nev = nullptr; }
         if (s.nf  != nullptr) { if (!sf_keep) s.nf->Release();  s.nf = nullptr; }
+        if (s.nl_a != nullptr) { s.nl = s.nl_a; s.nl_a = nullptr; }   // LR148: never left swapped
         if (s.nl  != nullptr) { if (!sf_keep) s.nl->Release();  s.nl = nullptr; }
         if (s.na  != nullptr) { if (!sf_keep) s.na->Release();  s.na = nullptr; }
+        if (s.nl2 != nullptr) { if (!sf_keep) s.nl2->Release(); s.nl2 = nullptr; }   // LR148 (NS1)
+        if (s.na2 != nullptr) { if (!sf_keep) s.na2->Release(); s.na2 = nullptr; }
+        s.ns_on = false; s.ns_close_fail = S_OK;
         if (s.nq  != nullptr) { mgpu::gputime::forget(s.nq); if (!sf_keep) s.nq->Release();  s.nq = nullptr; }   // GT2
+        // LR156-psc9 (HC1): the HUD frame's copy list and fence (the copy queue is released above).
+        for (int ci = 1; ci >= 0; --ci)
+        {
+            if (s.cql_ui[ci] != nullptr) { if (!sf_keep) s.cql_ui[ci]->Release(); s.cql_ui[ci] = nullptr; }
+            if (s.cqa_ui[ci] != nullptr) { if (!sf_keep) s.cqa_ui[ci]->Release(); s.cqa_ui[ci] = nullptr; }
+            s.cqa_ui_value[ci] = 0; s.cq_hc[ci] = 0;
+        }
+        if (s.cqf_ui != nullptr) { if (!sf_keep) s.cqf_ui->Release(); s.cqf_ui = nullptr; }
+        s.hc_on = false; s.hc_nl2 = false; s.hc_wait = false; s.hc_first = false;
+        s.cqf_ui_value = 0; s.hc_halt = false; s.hc_cpu_wait = 0;   // LR158 (HC2)
         if (s.gate_ev != nullptr) { if (!sf_keep) CloseHandle(s.gate_ev); s.gate_ev = nullptr; }
         if (s.tsread != nullptr) { if (!sf_keep) s.tsread->Release(); s.tsread = nullptr; }
         if (s.tsheap != nullptr) { if (!sf_keep) s.tsheap->Release(); s.tsheap = nullptr; }
@@ -16443,20 +16868,32 @@ namespace
         "Texture2D<float4> full : register(t1);\n"
         "RWTexture2D<float4> dst : register(u0);\n"
         "RWByteAddressBuffer cnt : register(u1);\n"
-        "cbuffer C : register(b0) { uint w; uint h; uint mode; uint pad; };\n"
+        "RWByteAddressBuffer tiles : register(u2);\n"   // LR124 (HT1)
+        // mode: 1 menu (copy the game's frame), 2 count (HL2), 4 write the
+        // tile map, 8 read it and skip tiles with no HUD. tw: tiles per row.
+        "cbuffer C : register(b0) { uint w; uint h; uint mode; uint tw; };\n"
         "groupshared uint g_n;\n"
+        "groupshared uint g_act;\n"
         "[numthreads(8, 8, 1)]\n"
-        "void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)\n"
+        "void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex, uint3 gid : SV_GroupID)\n"
         "{\n"
-        "    if (gi == 0u) g_n = 0u;\n"
+        "    if (gi == 0u) { g_n = 0u; g_act = 0u; }\n"
         "    GroupMemoryBarrierWithGroupSync();\n"
+        "    const uint ti = gid.y * tw + gid.x;\n"
+        "    uint tv = 1u;\n"
+        "    [branch] if ((mode & 8u) != 0u && (mode & 1u) == 0u) tv = tiles.Load(ti * 4u);\n"
+        "    const bool skip = (tv == 0u);\n"
         "    bool inb = (id.x < w) && (id.y < h);\n"
         "    float3 d = float3(0.0, 0.0, 0.0);\n"
-        "    if (inb) d = full[id.xy].rgb - hl[id.xy].rgb;\n"
-        "    if (inb && (mode & 2u) != 0u && any(abs(d) > 0.02)) InterlockedAdd(g_n, 1u);\n"
+        "    [branch] if (inb && !skip) d = full[id.xy].rgb - hl[id.xy].rgb;\n"
+        "    if (inb && !skip && (mode & 2u) != 0u && any(abs(d) > 0.02)) InterlockedAdd(g_n, 1u);\n"
+        // A tile is active if any pixel would be written below - the exact
+        // negation of the skip test there (NaN counts as active).
+        "    if (inb && !skip && (mode & 4u) != 0u && !all(abs(d) < 0.25 / 1023.0)) InterlockedOr(g_act, 1u);\n"
         "    GroupMemoryBarrierWithGroupSync();\n"
         "    if (gi == 0u && (mode & 2u) != 0u && g_n != 0u) { uint o0; cnt.InterlockedAdd(0, g_n, o0); }\n"
-        "    if (!inb) return;\n"
+        "    if (gi == 0u && (mode & 4u) != 0u) tiles.Store(ti * 4u, g_act);\n"
+        "    if (!inb || skip) return;\n"
         "    if ((mode & 1u) != 0u) { float4 m = dst[id.xy]; m.rgb = full[id.xy].rgb; dst[id.xy] = m; return; }\n"
         "    if (all(abs(d) < 0.25 / 1023.0)) return;\n"
         "    float4 o = dst[id.xy];\n"
@@ -16509,7 +16946,7 @@ namespace
         rng[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
         rng[1].NumDescriptors = 1; rng[1].BaseShaderRegister = 0;
         rng[1].OffsetInDescriptorsFromTableStart = 2;
-        D3D12_ROOT_PARAMETER rp[3] = {};
+        D3D12_ROOT_PARAMETER rp[4] = {};
         rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         rp[0].DescriptorTable.NumDescriptorRanges = 2;
         rp[0].DescriptorTable.pDescriptorRanges = rng;
@@ -16521,8 +16958,11 @@ namespace
         rp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;   // HL2: the counter, u1
         rp[2].Descriptor.ShaderRegister = 1;
         rp[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        rp[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;   // LR124 (HT1): the tile map, u2
+        rp[3].Descriptor.ShaderRegister = 2;
+        rp[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
         D3D12_ROOT_SIGNATURE_DESC rsd{};
-        rsd.NumParameters = 3; rsd.pParameters = rp;
+        rsd.NumParameters = 4; rsd.pParameters = rp;
         ID3DBlob *sig = nullptr;
         hr = D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err);
         if (err != nullptr) err->Release();
@@ -16571,6 +17011,26 @@ namespace
                 bd.Flags = D3D12_RESOURCE_FLAG_NONE;
                 hr = dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
                                                   nullptr, IID_PPV_ARGS(&s.ui_cnt_read));
+            }
+        }
+        if (SUCCEEDED(hr) && s.width != 0u && s.height != 0u)   // LR124 (HT1): optional - without it the old pass runs
+        {
+            const unsigned tn = ((s.width + 7u) / 8u) * ((s.height + 7u) / 8u);
+            D3D12_HEAP_PROPERTIES hp{};
+            hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            D3D12_RESOURCE_DESC bd{};
+            bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = (UINT64)tn * 4ull; bd.Height = 1;
+            bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1;
+            bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+            if (SUCCEEDED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+                                                       D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                       IID_PPV_ARGS(&s.ui_tiles))))
+                s.ui_tiles_cap = tn;
+            else
+            {
+                s.ui_tiles = nullptr; s.ui_tiles_cap = 0;
+                mgpu::diag::warn("[MGPU][HT1] the HUD tile map could not be made - the HUD pass reads every pixel, as before.");
             }
         }
         if (FAILED(hr))
@@ -16684,14 +17144,42 @@ namespace
         // HL2: the real frame's pass (set 0) counts; every pass copies the
         // game's frame wholesale while a menu is up.
         const bool count = (set == 0u) && !s.ui_cnt_pending;
-        const UINT c[4] = { (UINT)dd.Width, dd.Height, (s.ui_menu ? 1u : 0u) | (count ? 2u : 0u), 0u };
+        // LR124 (HT1): the first pass in this list writes the tile map (it reads
+        // every pixel anyway); later passes on the same tex_in / tex_ui half read
+        // it and skip the HUD-free tiles. Same output, bit for bit: every input
+        // a pass reads (tex_in[ii], tex_ui[ii]) is unchanged within the list, and
+        // a skipped tile is one where the pass writes nothing. Never in a menu
+        // (every pixel is copied then).
+        const UINT tw = ((UINT)dd.Width + 7u) / 8u, th = (dd.Height + 7u) / 8u;
+        unsigned tmode = 0u;
+        if (s.ui_tiles != nullptr && tw * th <= s.ui_tiles_cap && g_ht_on.load(std::memory_order_relaxed) != 0)
+        {
+            if (s.ui_tiles_valid && s.ui_tiles_cl == cl && s.ui_tiles_ii == ii && s.ui_tiles_menu == s.ui_menu &&
+                !s.ui_menu)
+                tmode = 8u;
+            else
+                tmode = 4u;
+        }
+        const UINT c[4] = { (UINT)dd.Width, dd.Height, (s.ui_menu ? 1u : 0u) | (count ? 2u : 0u) | tmode, tw };
         cl->SetComputeRoot32BitConstants(1, 4, c, 0);
         cl->SetComputeRootUnorderedAccessView(2, s.ui_cnt->GetGPUVirtualAddress());
-        cl->Dispatch(((UINT)dd.Width + 7u) / 8u, (dd.Height + 7u) / 8u, 1);
-        D3D12_RESOURCE_BARRIER ub{};
-        ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-        ub.UAV.pResource = dst;
-        cl->ResourceBarrier(1, &ub);
+        // u2 is never touched without mode 4/8; the counter's address keeps the
+        // root slot valid when there is no tile map.
+        cl->SetComputeRootUnorderedAccessView(3, (s.ui_tiles != nullptr) ? s.ui_tiles->GetGPUVirtualAddress()
+                                                                         : s.ui_cnt->GetGPUVirtualAddress());
+        cl->Dispatch(tw, th, 1);
+        D3D12_RESOURCE_BARRIER ub[2] = {};
+        ub[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        ub[0].UAV.pResource = dst;
+        ub[1].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        ub[1].UAV.pResource = s.ui_tiles;
+        cl->ResourceBarrier(tmode == 4u ? 2u : 1u, ub);   // HT1: the map is read by the next pass
+        if (tmode == 4u)
+        {
+            s.ui_tiles_valid = true; s.ui_tiles_cl = cl; s.ui_tiles_ii = ii; s.ui_tiles_menu = s.ui_menu;
+            ++s.ui_ht_write;
+        }
+        else if (tmode == 8u) ++s.ui_ht_read;
         if (count)
         {
             barrier(cl, s.ui_cnt, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -17326,6 +17814,101 @@ namespace
 
     // Returns true when it has put the HUD back onto nr_final itself (HL1),
     // so the caller must not do it a second time.
+    // ---- LR138 (VF1/VF2): NVIDIA Video Frame Generation ----
+    //
+    // In-between frames 1..n this set can hold: fg_out[k] and fg_outx[k][0..].
+    static unsigned vfg_outs(const stream_state &s, unsigned k)
+    {
+        int want = g_vfg_mult.load(std::memory_order_relaxed) - 1;
+        if (want < 1) want = 1;
+        if (want > 3) want = 3;
+        if (s.fg_out[k] == nullptr) return 0;
+        unsigned n = 1;
+        while ((int)n < want && n - 1u < stream_state::FG_MAX_EXTRA && s.fg_outx[k][n - 1u] != nullptr) ++n;
+        return n;
+    }
+    // Does VFG make this frame's in-between frames? FrameGen=5 always; with
+    // VFGFallback=1, while the chosen generator has had no motion vectors for 2 s
+    // (until they have been back for 5 s). Warms VFG up in the background while
+    // the fallback waits, so a switch is immediate.
+    static bool vfg_take(stream_state &s, bool mv_ok, ID3D12Resource *cur, unsigned k)
+    {
+        if (s.fg_on == 5u) return true;
+        if (g_vfg_fb_on.load(std::memory_order_relaxed) == 0 || s.fg_on == 0u) return false;
+        LARGE_INTEGER q{}, fq{};
+        QueryPerformanceCounter(&q); QueryPerformanceFrequency(&fq);
+        const double now = fq.QuadPart > 0 ? (double)q.QuadPart / (double)fq.QuadPart : 0.0;
+        if (g_vfg_fb_last >= 0.0 && now - g_vfg_fb_last > 1.0) g_vfg_fb.pause();   // a pause is not evidence
+        g_vfg_fb_last = now;
+        if (g_vfg_fb.note(mv_ok, now))
+        {
+            // A switch either way: both generators start from a fresh pair.
+            s.fg_prev_valid = false;
+            g_vfg_prev_ok = false;
+            if (ext_up(s)) s.fsr_frame_id += 2ull;
+            g_vfg_fb_active.store(g_vfg_fb.active ? 1 : 0, std::memory_order_relaxed);
+            (g_vfg_fb.active ? g_vfg_fb_on_n : g_vfg_fb_off_n).fetch_add(1ull, std::memory_order_relaxed);
+            mgpu::diag::info(g_vfg_fb.active
+                ? "[MGPU][VFG] no motion vectors for 2 s - NVIDIA VFG stands in for the chosen frame generator "
+                  "(VFGFallback=1)."
+                : "[MGPU][VFG] motion vectors back for 5 s - the chosen frame generator takes over again.");
+        }
+        if (!g_vfg_fb.active && cur != nullptr && s.ndev_b != nullptr)
+        {
+            const D3D12_RESOURCE_DESC cd = cur->GetDesc();
+            const unsigned n = vfg_outs(s, k);
+            if (n > 0u && mgpu::vfg::format_ok(cd.Format))
+                mgpu::vfg::prepare(s.ndev_b, (unsigned)cd.Width, cd.Height, cd.Format, n);
+        }
+        return g_vfg_fb.active;
+    }
+    // fg_record's VFG branch: the HUD goes onto the frame first (VFG pairs the
+    // finished pictures), the frame becomes the set's real frame and is copied
+    // into VFG's input buffer. The in-between frames are made once this list has
+    // completed (vfg_finish, stream_poll). Returns what fg_record returns.
+    static bool vfg_record(stream_state &s, ID3D12GraphicsCommandList *cl, unsigned ii, unsigned k,
+                           ID3D12Resource *cur, ID3D12Resource *real, unsigned long long f, bool hud,
+                           bool fd2_prev_valid)
+    {
+        bool ui_done = false;
+        if (hud) ui_done = ui_apply(s, cl, cur, ii, 0u);
+        s.fg_hl_k[k] = false;   // VFG keeps its own previous frame - no HUD-less history is paired
+        const D3D12_RESOURCE_DESC cd = cur->GetDesc();
+        const unsigned n = vfg_outs(s, k);
+        bool ready = false;
+        if (n > 0u && s.ndev_b != nullptr)
+        {
+            mgpu::vfg::prepare(s.ndev_b, (unsigned)cd.Width, cd.Height, cd.Format, n);
+            ready = mgpu::vfg::ready_for(s.ndev_b, (unsigned)cd.Width, cd.Height, cd.Format, n);
+        }
+        barrier(cl, cur, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        barrier(cl, real, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        cl->CopyResource(real, cur);
+        barrier(cl, real, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        const unsigned slot = g_vfg_slot & 1u;
+        const bool in_ok = ready && mgpu::vfg::record_input(cl, cur, slot);
+        barrier(cl, cur, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        const bool gen = in_ok && g_vfg_prev_ok && s.fg_prev_valid;
+        // LR149: the HUD-keep history starts over when VFG's pair is broken (a start, a
+        // generator or mode change, a failed frame). LR150: consecutive frames are checked
+        // in the history itself, against the last observation confirmed to have run.
+        if (!gen) mgpu::vfg_hud::reset_history();
+        g_vfgp.on = true; g_vfgp.input = in_ok; g_vfgp.gen = gen; g_vfgp.executed = false;
+        g_vfgp.k = k; g_vfgp.n = n; g_vfgp.prev = slot ^ 1u; g_vfgp.cur = slot; g_vfgp.f = f;
+        if (!ready) g_vfg_not_ready.fetch_add(1ull, std::memory_order_relaxed);
+        if (gen) fd2_count(FD2_MADE);
+        else if (!fd2_prev_valid) fd2_count(g_fd2_break);
+        else if (!ready) fd2_count(FD2_NO_BUFFER);
+        else fd2_count(FD2_FG_CALL);
+        s.fg_prev_valid = true;
+        s.fg_k = k;
+        s.fg_ready = f; s.fg_ready_k = k; s.fg_ready_gen = gen;
+        s.fg_ready_n = gen ? n : 0u;
+        s.fg_ready_show = 0u;
+        if (gen) ++s.fg_made;
+        return ui_done;
+    }
+
     static bool fg_record(stream_state &s, ID3D12GraphicsCommandList *cl, unsigned ii,
                           bool mv_ok, bool depth_ok, float mv_el, unsigned long long f,
                           bool hud)
@@ -17358,6 +17941,10 @@ namespace
             if (ext_up(s)) s.fsr_frame_id += 2ull;
             return false;
         }
+
+        // LR138 (VF1/VF2): NVIDIA VFG - FrameGen=5, or standing in while there are no motion vectors.
+        if (vfg_take(s, mv_ok, cur, k))
+            return vfg_record(s, cl, ii, k, cur, real, f, hud, fd2_prev_valid);
 
         // DLSSG1: FrameGen=4 (NVIDIA) uses the FSR slot: same inputs, output in fsr_out.
         const bool use_fsr = ((s.fg_on == 3u) && !s.fsr_failed) || ((s.fg_on == 4u) && !g_dg.fg_failed);
@@ -18285,6 +18872,7 @@ namespace
         // looks unrelated.
         HRESULT sh = s.na->Reset();
         if (SUCCEEDED(sh)) sh = s.nl->Reset(s.na, nullptr);
+        s.ui_tiles_valid = false; s.ui_tiles_cl = nullptr;   // LR124 (HT1): the tile map is per list
         if (FAILED(sh))
         {
             snprintf(line, sizeof line,
@@ -18851,6 +19439,7 @@ namespace
         mgpu::diag::info("[MGPU][P4.1] arm step 1: resetting the arm command allocator and list");
         HRESULT ch = s.na->Reset();
         if (SUCCEEDED(ch)) ch = s.nl->Reset(s.na, nullptr);
+        s.ui_tiles_valid = false; s.ui_tiles_cl = nullptr;   // LR124 (HT1): the tile map is per list
         {
             char am[160];
             snprintf(am, sizeof am, "[MGPU][P4.1] arm step 2: list open hr=0x%08X", (unsigned)ch);
@@ -20655,6 +21244,9 @@ void stream_shutdown(unsigned lock_timeout_ms)
     reflex::restore();
 
     stream_state &s = str();
+    // LR139 (VF3) / LR140: a timeout means DllMain (the REV note below); passed down to
+    // stream_release, where VFG then keeps everything and makes no vendor call.
+    const bool loader_lock = lock_timeout_ms != 0u;
     std::unique_lock<std::mutex> lk(s.cs, std::defer_lock);
     if (lock_timeout_ms == 0u) lk.lock();
     else
@@ -20700,7 +21292,7 @@ void stream_shutdown(unsigned lock_timeout_ms)
     // teardown - if the process dies here, this line names the reason.
     mgpu::diag::info("[MGPU][T5] entering the ordered release - IF THIS IS THE LAST LINE, "
                      "IT DIED IN NGX ReleaseFeature OR IN A RESOURCE RELEASE UNDER IT");
-    stream_release();
+    stream_release(loader_lock);
     mgpu::diag::info("[MGPU][T5] NGX features released.");
 
     // ---- V40: DESTROY THE PARAMETER BLOCKS. NEVER DONE BEFORE. ----
@@ -22029,7 +22621,7 @@ void present_screen_state(int &st_out, const char *&l1, const char *&l2)
     // this function can read without inference: the resources exist and the
     // ring is live. Every branch after it is an answer to "why is it NOT
     // armed", and none of them can be right while it is.
-    else if (s.armed && s.neural && s.nr_tried && !s.nr_ok)
+    else if (s.armed && s.nr_tried && !s.nr_ok)   // LR134: the stage comes up with Neural=0 too
     {
         // V30. THE FIRST CONDITION WORTH AN ERROR CODE, AND IT EARNED ONE THE
         // hard way: a run on 2026-09-12 sat on "WAITING FOR THE FIRST FRAME"
@@ -22640,6 +23232,73 @@ void ui_set_present_mode(int mode)
 // off leaves at most one latched frame, which the next poll uses or drops by
 // the same age rule; turning it on engages only when the copy queue is up
 // (the wait site tests s.copy_queue && use_cq).
+// LR122 (PT1): predictive frame transport, live. The estimates keep running
+// either way, so turning it on acts as soon as they are fresh.
+void ui_set_predict_send(bool on)
+{
+    const int v = on ? 1 : 0;
+    if (g_pt_on.exchange(v, std::memory_order_relaxed) == v) return;
+    {
+        stream_state &s = str();
+        std::lock_guard<std::mutex> lk(s.cs);
+        s.pt.run = 0;
+        s.pt_said_reuse = false;
+    }
+    mgpu::diag::info(on ? "[MGPU][PT1] predictive transport ON from the panel, live from the next frame"
+                        : "[MGPU][PT1] predictive transport OFF from the panel: every frame is sent again");
+}
+bool ui_predict_send() { return g_pt_on.load(std::memory_order_relaxed) != 0; }
+
+// LR124 (HT1): the HUD pass's tile skip, live (the benchmark sweep's +t0 / +t1
+// A/B). Off = every HUD pass reads every pixel, exactly the LR123 pass.
+void ui_set_hud_tile_skip(bool on)
+{
+    const int v = on ? 1 : 0;
+    if (g_ht_on.exchange(v, std::memory_order_relaxed) == v) return;
+    mgpu::diag::info(on ? "[MGPU][HT1] HUD tile skip ON (live): HUD passes after the first skip tiles without HUD."
+                        : "[MGPU][HT1] HUD tile skip OFF (live): every HUD pass reads every pixel.");
+}
+bool ui_hud_tile_skip() { return g_ht_on.load(std::memory_order_relaxed) != 0; }
+
+// LR125 (FP1): the first in-between frame on the timetable, live (the sweep's
+// +f0 / +f1 A/B). Off = LR124's timing: frame 0 shown as soon as the pair arrives.
+void ui_set_fg_first_on_grid(bool on)
+{
+    const int v = on ? 1 : 0;
+    if (g_fp1_on.exchange(v, std::memory_order_relaxed) == v) return;
+    mgpu::diag::info(on ? "[MGPU][FP1] first in-between frame on the timetable ON (live)."
+                        : "[MGPU][FP1] first in-between frame on the timetable OFF (live): LR124 timing.");
+}
+bool ui_fg_first_on_grid() { return g_fp1_on.load(std::memory_order_relaxed) != 0; }
+
+// LR127: FP3 precise waits and FP4 first-frame hold, live (the sweep's +p0/+p1, +h0/+h1).
+void ui_set_fg_precise_wait(bool on)
+{
+    const int v = on ? 1 : 0;
+    if (g_fp3_on.exchange(v, std::memory_order_relaxed) == v) return;
+    mgpu::diag::info(on ? "[MGPU][FP3] precise frame waits ON (live)." : "[MGPU][FP3] precise frame waits OFF (live).");
+}
+bool ui_fg_precise_wait() { return g_fp3_on.load(std::memory_order_relaxed) != 0; }
+void ui_set_fg_handoff_hold(bool on)
+{
+    const int v = on ? 1 : 0;
+    if (g_fp4_on.exchange(v, std::memory_order_relaxed) == v) return;
+    mgpu::diag::info(on ? "[MGPU][FP4] first-frame hold ON (live): the bridge records the next frame after the first "
+                          "in-between frame is shown." : "[MGPU][FP4] first-frame hold OFF (live).");
+}
+bool ui_fg_handoff_hold() { return g_fp4_on.load(std::memory_order_relaxed) != 0; }
+// LR128 (FP5): screen trim, live (the sweep's +s0 / +s1 / +s2). The present thread starts
+// the measurement afresh, offsets at zero, when it sees the change.
+void ui_set_fg_screen_trim(int mode)
+{
+    const int v = mode < 0 ? 0 : (mode > 2 ? 2 : mode);
+    if (g_fp5_on.exchange(v, std::memory_order_relaxed) == v) return;
+    mgpu::diag::info(v == 2 ? "[MGPU][FP5] screen trim ON (live): each slot's present time follows when its frames reach the screen."
+                   : v == 1 ? "[MGPU][FP5] screen trim measuring only (live): screen times are logged, nothing is moved."
+                            : "[MGPU][FP5] screen trim OFF (live).");
+}
+int ui_fg_screen_trim() { return g_fp5_on.load(std::memory_order_relaxed); }
+
 void ui_set_late_latch(bool on)
 {
     stream_state &s = str();
@@ -22689,8 +23348,12 @@ struct fg_job
     LARGE_INTEGER t0{};
     double half_ms = 0.0;
     unsigned long long cap_qpc = 0;   // BM1: hand-over time of the real frame
+    unsigned long long seen_qpc = 0;  // LR156-psc2 (PS2): when the bridge saw it land on the neural card
+    int slot = -1;                    // LR156-psc3 (PS2): its hand-over ring slot
+    unsigned long long ne_start = 0, ne_rec = 0;   // LR156-psc4 (PS2): the bridge started on it / recorded its job
     float frac[1u + stream_state::FG_MAX_EXTRA] = {};   // DMF5: where each shown in-between frame sits (0 = even)
     bool clock = false;                // FC1: every generated frame is here; the present thread picks per tick
+    unsigned long long fp4_seq = 0;    // LR127 (FP4): this group's hand-off number
 };
 static std::mutex g_fgp_mx;
 static std::condition_variable g_fgp_cv;
@@ -22757,6 +23420,27 @@ static void fg_job_drop(fg_job &j)
     j.gen = j.real = nullptr;
 }
 
+// LR153 (CAD1): the FG present thread says when its next drawing is planned
+// (clipped to now - it is about to be sent), and clears it once sent.
+static void cad_due_qpc(long long due)
+{
+    if (g_cad_on.load(std::memory_order_relaxed) == 0) return;
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    g_cad_due.store(due > now.QuadPart ? due : now.QuadPart, std::memory_order_release);
+}
+static void cad_due_at(const LARGE_INTEGER &t0, double ms)
+{
+    if (g_cad_on.load(std::memory_order_relaxed) == 0) return;
+    LARGE_INTEGER fq{};
+    QueryPerformanceFrequency(&fq);
+    cad_due_qpc(t0.QuadPart + (long long)(ms * (double)fq.QuadPart / 1000.0));
+}
+static void cad_due_clear()
+{
+    if (g_cad_on.load(std::memory_order_relaxed) != 0) g_cad_due.store(0, std::memory_order_release);
+}
+
 static void fg_wait_until(const LARGE_INTEGER &t0, double ms)
 {
     LARGE_INTEGER now{}, fq{};
@@ -22764,6 +23448,38 @@ static void fg_wait_until(const LARGE_INTEGER &t0, double ms)
     QueryPerformanceFrequency(&fq);
     if (fq.QuadPart == 0) return;
     double wait_ms = ms - (double)(now.QuadPart - t0.QuadPart) * 1000.0 / (double)fq.QuadPart;
+    // LR127 (FP3): sleep to ~0.6 ms before the slot, then spin to it. The timer
+    // otherwise wakes ~0.3 ms late on every wait - but the first in-between frame
+    // of a group never waits, so the late 0.3 ms landed on one gap only.
+    if (g_fp3_on.load(std::memory_order_relaxed) != 0 && wait_ms > 0.0 && wait_ms <= 30.0)
+    {
+        const double spin_ms = 0.6;
+        const LONGLONG target = t0.QuadPart + (LONGLONG)(ms * (double)fq.QuadPart / 1000.0);
+        if (wait_ms > spin_ms + 0.2)
+        {
+            if (g_fg_timer == nullptr)
+            {
+                g_fg_timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+                if (g_fg_timer == nullptr) g_fg_timer = CreateWaitableTimerW(nullptr, TRUE, nullptr);
+            }
+            LARGE_INTEGER due{};
+            due.QuadPart = -(LONGLONG)((wait_ms - spin_ms) * 10000.0);
+            if (g_fg_timer != nullptr && SetWaitableTimer(g_fg_timer, &due, 0, nullptr, nullptr, FALSE))
+                (void)WaitForSingleObject(g_fg_timer, 40);
+            else
+                Sleep((DWORD)(wait_ms - spin_ms));
+        }
+        // Bounded: at most 2 ms of spinning whatever the clock does.
+        const LONGLONG spin_end = now.QuadPart + (LONGLONG)((wait_ms + 2.0) * (double)fq.QuadPart / 1000.0);
+        for (;;)
+        {
+            LARGE_INTEGER c{};
+            QueryPerformanceCounter(&c);
+            if (c.QuadPart >= target || c.QuadPart >= spin_end) break;
+            YieldProcessor();
+        }
+        return;
+    }
     if (wait_ms <= 0.2) return;
     if (wait_ms > 30.0) wait_ms = 30.0;
     if (g_fg_timer == nullptr)
@@ -22787,6 +23503,1034 @@ static void fg_wait_until(const LARGE_INTEGER &t0, double ms)
 }
 
 static unsigned long long s_fw_prev_cap = 0;   // FW1: the previous real frame's hand-over time (present thread)
+
+// LR125 (FP1): present thread only. See fg_first.hpp.
+static mgpu::fg_first::est s_fp1;
+static const mgpu::fg_first::params s_fp1_p{};
+static unsigned long long s_fp1_pairs = 0, s_fp1_pairs_on = 0;   // pairs measured / shown with the offset (30 s window)
+static double s_fp1_off_sum = 0.0;
+
+// LR126 (FP2): per-slot timing of the shown frames, present thread only, off
+// the even clock. Slot 0 = the real frame, 1..N = in-between frames, as in the
+// sweep's "gap by slot" - and the gap is measured the way the sweep measures it
+// (from one Present call returning to the next). Each gap is split into: how
+// late the frame started against its slot on the timetable, the waits inside
+// present_frame (Windows' present queue, the slot's previous use), the Present
+// call itself, and recording; plus how often the neural card was running the
+// next frame's list while this frame presented.
+struct fp2_slot
+{
+    double gap = 0, late = 0, lat = 0, slotw = 0, call = 0, rec = 0;
+    unsigned long long n = 0, nr_busy = 0;
+};
+static fp2_slot s_fp2[2u + stream_state::FG_MAX_EXTRA];
+static unsigned s_fp2_ng = 0;          // in-between frames per group the sums are for
+static long long s_fp2_prev_end = 0;   // when the previous Present returned
+static void fp2_reset() { for (auto &x : s_fp2) x = fp2_slot{}; }
+// LR127 (FP4): present thread - this group's first frame is out (or it has none):
+// release a bridge thread that may be holding for it.
+static void fp4_release(unsigned long long seq)
+{
+    if (seq == 0ull) return;
+    unsigned long long cur = g_fp4_done.load(std::memory_order_relaxed);
+    while (cur < seq && !g_fp4_done.compare_exchange_weak(cur, seq, std::memory_order_release, std::memory_order_relaxed)) {}
+    void *ev = g_fp4_ev.load(std::memory_order_acquire);
+    if (ev != nullptr) SetEvent((HANDLE)ev);
+}
+// LR135 (NG1): present thread - this group's last in-between frame is out (or it ended).
+static void ng1_release(unsigned long long seq)
+{
+    if (seq == 0ull) return;
+    unsigned long long cur = g_ng1_done.load(std::memory_order_relaxed);
+    while (cur < seq && !g_ng1_done.compare_exchange_weak(cur, seq, std::memory_order_release, std::memory_order_relaxed)) {}
+    void *ev = g_fp4_ev.load(std::memory_order_acquire);
+    if (ev != nullptr) SetEvent((HANDLE)ev);
+}
+// One shown frame: slot k, due = ms after t0 it was meant for, started at qa,
+// present_frame returned at qb.
+static void fp2_note(unsigned k, const LARGE_INTEGER &t0, double due, long long qa, long long qb)
+{
+    if (k >= 2u + stream_state::FG_MAX_EXTRA) return;
+    fp2_slot &a = s_fp2[k];
+    const double gap = (s_fp2_prev_end != 0) ? fp2_ms(s_fp2_prev_end, qb) : -1.0;
+    s_fp2_prev_end = qb;
+    if (!(gap > 0.0) || gap > 100.0) return;   // the first frame, or across a hitch
+    const double total = fp2_ms(qa, qb);
+    a.gap += gap;
+    a.late += fp2_ms((long long)t0.QuadPart, qa) - due;
+    a.lat += t_pf_lat_ms; a.slotw += t_pf_slot_ms; a.call += t_pf_call_ms;
+    a.rec += total - t_pf_lat_ms - t_pf_slot_ms - t_pf_call_ms;
+    ++a.n;
+    if (g_fp2_nr_sub.load(std::memory_order_relaxed) > g_fp2_nr_done.load(std::memory_order_relaxed)) ++a.nr_busy;
+}
+
+// LR128 (FP5): per-slot screen trim, present thread only. See fg_trim.hpp. Slots in
+// group order: 0..ng-1 the in-between frames, ng the real frame.
+static mgpu::fg_trim::state s_fp5;
+static mgpu::fg_trim::params s_fp5_p{};  // present thread only
+static unsigned s_fp5_tuning = fp5_pack(2000, 30, 50);
+static void fp5_set_tuning(unsigned packed)
+{
+    s_fp5_p.cap_ms = (double)(packed & 2047u) / 1000.0;
+    s_fp5_p.cap_frac = (double)((packed >> 11u) & 31u) / 100.0;
+    s_fp5_p.gain = (double)((packed >> 16u) & 63u) / 100.0;
+    s_fp5_tuning = packed;
+}
+static int s_fp5_mode = 0;   // the mode s_fp5 was measured in (a change starts afresh)
+static double fp5_qpc_per_ms()
+{
+    static double v = 0.0;
+    if (v == 0.0) { LARGE_INTEGER f{}; QueryPerformanceFrequency(&f); v = (double)f.QuadPart / 1000.0; }
+    return v;
+}
+// After present_frame for slot `slot` of the group handed over at t0; planned =
+// the slot's time in ms after t0 without the trim.
+static double fp5_now_ms() { return (double)fp2_qpc() / fp5_qpc_per_ms(); }
+static void fp5_after(unsigned slot, const LARGE_INTEGER &t0, double planned)
+{
+    if (t_pf_chain_new) { t_pf_chain_new = false; s_fp5.reset_chain(); }   // LR129: nothing from the old chain applies
+    if (t_pf_pc != 0u) s_fp5.note_present(t_pf_pc, slot, (long long)t0.QuadPart, planned);
+    const mgpu::fg_trim::report k = t_pf_st_kind == 1 ? mgpu::fg_trim::report::ok
+                                  : t_pf_st_kind == 2 ? mgpu::fg_trim::report::disjoint : mgpu::fg_trim::report::none;
+    s_fp5.note_stats(k, t_pf_st_pc, t_pf_st_qpc, fp5_qpc_per_ms(), s_fp5_p, fp5_now_ms());
+}
+
+// ---- LR156-psc9 (RG1): RingRecheck - time a copy out of every ring slot when the stream arms ----
+// R14 vs R15/R16: the same build and settings gave launches where every slot copied onto the neural
+// card in ~9.1 ms (spread 0.04 ms) and launches where slots 0-5 took 10.8/13.9/14.1/12.2/9.8/10.7 ms
+// - the 6-frame stumble. The ring is made once per launch. This times each slot BEFORE the game
+// writes anything, so the two causes separate: uneven here = where the memory sits (and a new ring
+// may fix it); even here but uneven in play (PS4) = the render card's writes get in the way.
+//   RingRecheck=1  measure and log only.
+//   RingRecheck=2  measure; if the slowest slot is more than RingRecheckPct (default 3) % slower than
+//                  the fastest, make a new ring and measure again - up to 3 new rings. Rejected rings
+//                  are held until the end so Windows cannot hand back the same memory, then freed;
+//                  the most even one is kept. Costs up to ~1 s at arm (the game waits) and, briefly,
+//                  up to four rings of system memory.
+// The copy is the whole slot, a buffer copy on a COPY queue of its own on the neural card, timed on
+// the CPU around a fence wait; one warm-up pass, then the median of three.
+// LR158 (RG2): every test copy ends in a known state (mgpu::rgpolicy): its completion is observed through
+// the shared GPU-safety drain (event, then bounded fence polling if the event cannot be registered, device
+// removal read from the fence and the device), or the copy is "unobservable" (its Signal failed) or "timed
+// out". In those two cases nothing it may touch is released - not the test objects, and not the ring.
+static ::mgpu::rgpolicy::measured rs_measure(ID3D12Device *gdev, ID3D12Device *ndev, ID3D12Heap *gheap,
+                                             const D3D12_RESOURCE_DESC &bd, UINT64 slot_bytes, double *ms_out,
+                                             HRESULT &why)
+{
+    using namespace ::mgpu::rgpolicy;
+    measured out{ false, copy_end::done, 0.0 };
+    ID3D12Heap *nheap = nullptr;
+    ID3D12Resource *src = nullptr, *dst = nullptr;
+    ID3D12CommandQueue *q = nullptr;
+    ID3D12CommandAllocator *a = nullptr;
+    ID3D12GraphicsCommandList *l = nullptr;
+    ID3D12Fence *fe = nullptr;
+    HANDLE sh = nullptr;
+    HRESULT h = gdev->CreateSharedHandle(gheap, nullptr, GENERIC_ALL, nullptr, &sh);
+    if (SUCCEEDED(h)) h = ndev->OpenSharedHandle(sh, IID_PPV_ARGS(&nheap));
+    if (sh != nullptr) CloseHandle(sh);
+    if (SUCCEEDED(h))
+        h = ndev->CreatePlacedResource(nheap, 0, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&src));
+    if (SUCCEEDED(h)) h = make_buf(ndev, slot_bytes, D3D12_HEAP_TYPE_DEFAULT, &dst);
+    if (SUCCEEDED(h))
+    {
+        D3D12_COMMAND_QUEUE_DESC qd{};
+        qd.Type = D3D12_COMMAND_LIST_TYPE_COPY;
+        h = ndev->CreateCommandQueue(&qd, IID_PPV_ARGS(&q));
+    }
+    if (SUCCEEDED(h)) h = ndev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY, IID_PPV_ARGS(&a));
+    if (SUCCEEDED(h)) h = ndev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, a, nullptr, IID_PPV_ARGS(&l));
+    if (SUCCEEDED(h)) h = l->Close();
+    if (SUCCEEDED(h)) h = ndev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fe));
+    const unsigned R = stream_state::RING;
+    const unsigned PASSES = 4u;   // pass 0 warms up
+    double t[4][stream_state::RING] = {};
+    UINT64 v = 0;
+    LARGE_INTEGER fq{};
+    QueryPerformanceFrequency(&fq);
+    if (fq.QuadPart <= 0) h = E_FAIL;
+    copy_end end = copy_end::done;
+    for (unsigned p = 0; p < PASSES && SUCCEEDED(h); ++p)
+        for (unsigned k = 0; k < R && SUCCEEDED(h); ++k)
+        {
+            // The previous copy is confirmed finished here (end == done), so the allocator may be reset.
+            h = a->Reset();
+            if (SUCCEEDED(h)) h = l->Reset(a, nullptr);
+            if (SUCCEEDED(h))
+            {
+                l->CopyBufferRegion(dst, 0, src, (UINT64)k * slot_bytes, slot_bytes);
+                h = l->Close();
+            }
+            if (FAILED(h)) break;   // nothing executed this round
+            LARGE_INTEGER t0{}, t1{};
+            QueryPerformanceCounter(&t0);
+            ID3D12CommandList *const ls[1] = { l };
+            q->ExecuteCommandLists(1, ls);
+            copy_step stp{ true, false, true, 0 };
+            const HRESULT sgh = q->Signal(fe, ++v);
+            stp.signal_ok = SUCCEEDED(sgh);
+            if (stp.signal_ok)
+            {
+                const ::mgpu::gpusafe::drain_r d = ::mgpu::gpusafe::drain_fence(fe, v, 3000, 2000, ndev);
+                stp.wait = d.drained ? 0 : (d.removed ? 2 : 1);
+            }
+            QueryPerformanceCounter(&t1);
+            end = classify(stp);
+            if (end != copy_end::done)
+            {
+                h = !stp.signal_ok ? (FAILED(sgh) ? sgh : E_FAIL)
+                  : end == copy_end::removed ? DXGI_ERROR_DEVICE_REMOVED : HRESULT_FROM_WIN32(WAIT_TIMEOUT);
+                break;
+            }
+            t[p][k] = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)fq.QuadPart;
+        }
+    if (SUCCEEDED(h))
+    {
+        for (unsigned k = 0; k < R; ++k)
+        {
+            double x = t[1][k], y = t[2][k], z = t[3][k];   // median of three
+            ms_out[k] = (x > y) ? ((y > z) ? y : ((x > z) ? z : x)) : ((x > z) ? x : ((y > z) ? z : y));
+        }
+        out.ok = true;
+    }
+    out.end = end;
+    if (may_release_test_objects(end))
+    {
+        if (fe != nullptr) fe->Release();
+        if (l != nullptr) l->Release();
+        if (a != nullptr) a->Release();
+        if (q != nullptr) q->Release();
+        if (dst != nullptr) dst->Release();
+        if (src != nullptr) src->Release();
+        if (nheap != nullptr) nheap->Release();
+    }
+    // else: a copy may still be running - every object it can touch is left alive on purpose.
+    why = h;
+    return out;
+}
+
+static HRESULT rs_ring_heap(stream_state &s, ID3D12Device *gdev, const D3D12_HEAP_DESC &hd,
+                            const D3D12_RESOURCE_DESC &bd)
+{
+    using namespace ::mgpu::rgpolicy;
+    s.gheap = nullptr;
+    const int mode = ui_ini_read("RingRecheck", 2);   // LR157: on by default (re-roll an uneven ring)
+    if (mode != 1 && mode != 2 && mode != 3)   // LR156-psc10: 3 = test - always one new ring as well
+    {
+        mgpu::diag::info("[MGPU][RG1] RingRecheck=0 (off): the ring is used as made, not timed.");
+        return gdev->CreateHeap(&hd, IID_PPV_ARGS(&s.gheap));
+    }
+    // LR156-psc10: default 3 (was 10). Good launches measured 0.7-1.6 %; the one bad launch caught
+    // at startup (Black Myth, psc9b) measured 3.9 %, below the old 10 % limit.
+    int pct = ui_ini_read("RingRecheckPct", 3);
+    if (pct < 2) pct = 2;
+    if (pct > 50) pct = 50;
+    // LR158 (RG3): the neural card's device is held by its own reference for the whole check.
+    ID3D12Device *ndev = nullptr;
+    {
+        std::lock_guard<std::mutex> g(st().cs);
+        ndev = st().device;
+        if (ndev != nullptr) ndev->AddRef();
+    }
+    if (ndev == nullptr)
+    {
+        mgpu::diag::warn("[MGPU][RG1] RingRecheck is on but the neural card's device is not up yet - the ring is "
+                         "used as made, not timed.");
+        return gdev->CreateHeap(&hd, IID_PPV_ARGS(&s.gheap));
+    }
+    ID3D12Heap *heaps[MAX_RINGS] = {};
+    HRESULT make_err = S_OK;
+    const unsigned tries = (mode >= 2) ? 4u : 1u;
+    auto make = [&](unsigned i) -> bool {
+        const HRESULT ch = gdev->CreateHeap(&hd, IID_PPV_ARGS(&heaps[i]));
+        if (SUCCEEDED(ch)) return true;
+        heaps[i] = nullptr;
+        make_err = ch;
+        if (i > 0)
+        {
+            char e[200];
+            snprintf(e, sizeof e, "[MGPU][RG1] a new ring could not be made (0x%08X).", (unsigned)ch);
+            mgpu::diag::warn(e);
+        }
+        return false;
+    };
+    auto measure = [&](unsigned i, bool last, bool force) -> measured {
+        double ms[stream_state::RING] = {};
+        HRESULT why = S_OK;
+        measured m = rs_measure(gdev, ndev, heaps[i], bd, s.slot_bytes, ms, why);
+        double lo = 1e30, hi = 0.0;
+        for (unsigned k = 0; k < stream_state::RING; ++k) { if (ms[k] < lo) lo = ms[k]; if (ms[k] > hi) hi = ms[k]; }
+        m.spread = (m.ok && lo > 0.0) ? 100.0 * (hi - lo) / lo : 1e30;
+        const bool even = m.ok && m.spread <= (double)pct;
+        char l[900];
+        int o = snprintf(l, sizeof l, "[MGPU][RG1] ring check %u/%u (RingRecheck=%d): copy of each whole %.1f MB slot onto "
+                         "the neural card, before the game writes to it (median of 3, ms):",
+                         i + 1u, tries, mode, (double)s.slot_bytes / (1024.0 * 1024.0));
+        for (unsigned k = 0; k < stream_state::RING && o > 0 && o < (int)sizeof l - 40; ++k)
+            o += snprintf(l + o, sizeof l - (size_t)o, " slot %u %.2f%s", k, ms[k], k + 1u < stream_state::RING ? " |" : "");
+        if (o > 0 && o < (int)sizeof l)
+        {
+            if (m.end == copy_end::removed)
+                snprintf(l + o, sizeof l - (size_t)o, " - THE DEVICE WAS REMOVED (0x%08X): the stream does not start.",
+                         (unsigned)why);
+            else if (quarantine(m.end))
+                snprintf(l + o, sizeof l - (size_t)o, " - a test copy was NOT CONFIRMED FINISHED (0x%08X, %s): this ring is "
+                         "set aside unused and never freed (the copy may still read it), measuring stops.", (unsigned)why,
+                         m.end == copy_end::unobservable ? "its Signal failed" : "it timed out");
+            else if (!m.ok)
+                snprintf(l + o, sizeof l - (size_t)o, " - MEASUREMENT FAILED before any copy ran (0x%08X): this ring is "
+                         "usable, unmeasured.", (unsigned)why);
+            else
+                snprintf(l + o, sizeof l - (size_t)o, " | spread %.1f%% (limit %d%%) - %s", m.spread, pct,
+                         (even && force) ? "EVEN - RingRecheck=3 (test): making one more ring anyway"
+                              : even ? "EVEN, kept"
+                              : mode == 1 ? "UNEVEN (measure only, RingRecheck=1: kept)"
+                              : last ? "UNEVEN, no tries left: the most even ring is kept"
+                                     : "UNEVEN: making a new ring and timing it");
+        }
+        if (m.ok && even) mgpu::diag::info(l);
+        else if (m.end == copy_end::removed || quarantine(m.end)) mgpu::diag::error(l);
+        else mgpu::diag::warn(l);
+        return m;
+    };
+    const plan p = check_rings(mode, (double)pct, make, measure);
+    ndev->Release();
+    unsigned held = 0;
+    for (unsigned i = 0; i < p.made; ++i)
+    {
+        if (p.release[i] && heaps[i] != nullptr) { heaps[i]->Release(); heaps[i] = nullptr; }
+        else if (p.quarantined[i]) ++held;   // LR158 (RG2): deliberately never released
+    }
+    if (held != 0u)
+    {
+        char q[300];
+        snprintf(q, sizeof q, "[MGPU][RG1] %u ring(s) set aside for the rest of this session (about %.0f MB of system "
+                 "memory each): a test copy into it was never confirmed finished, so it is neither used nor freed.",
+                 held, (double)s.slot_bytes * (double)stream_state::RING / (1024.0 * 1024.0));
+        mgpu::diag::warn(q);
+    }
+    if (p.abort)
+    {
+        char e[300];
+        const HRESULT r = p.removed ? DXGI_ERROR_DEVICE_REMOVED : (FAILED(make_err) ? make_err : E_FAIL);
+        snprintf(e, sizeof e, "[MGPU][RG1] no usable ring (0x%08X)%s - the stream does not start.", (unsigned)r,
+                 p.removed ? ": the graphics device was removed during the check" : "");
+        mgpu::diag::error(e);
+        return r;
+    }
+    s.gheap = heaps[p.chosen];
+    if (p.made > 1u)
+    {
+        char k[260];
+        if (p.measured_ok[p.chosen])
+            snprintf(k, sizeof k, "[MGPU][RG1] using ring %d of %u (spread %.1f%%); the others are freed%s.", p.chosen + 1,
+                     p.made, p.spread[p.chosen], held ? " (except the set-aside one)" : "");
+        else
+            snprintf(k, sizeof k, "[MGPU][RG1] using ring %d of %u, unmeasured (made after a ring was set aside).",
+                     p.chosen + 1, p.made);
+        mgpu::diag::info(k);
+    }
+    return S_OK;
+}
+
+// ---- LR156-psc9 (HC1): HudCopyLast=1 - the objects for copying the HUD frame last ----
+// Never fails the arm: without them the copy goes as before. Needs HUD-less mode (HudLess=1) and the
+// copy queue; uses NRSplit's second list (made here when NRSplit=0).
+static void hc_create(stream_state &s, ID3D12Device *ndev)
+{
+    s.hc_on = false;
+    s.hc_nl2 = false;
+    const int want = ui_ini_read("HudCopyLast", 1);   // LR157: on by default
+    if (want != 1)
+    {
+        if (s.hud_off != 0) mgpu::diag::info("[MGPU][HC1] HudCopyLast=0 (off): the HUD frame is copied with the rest.");
+        return;
+    }
+    if (s.hud_off == 0 || ndev == nullptr)
+    {
+        mgpu::diag::info("[MGPU][HC1] HudCopyLast=1, but HUD-less mode (HudLess=1) is not on for this stream - nothing "
+                         "to copy last.");
+        return;
+    }
+    HRESULT h = S_OK;
+    for (unsigned i = 0; i < 2u && SUCCEEDED(h); ++i)
+    {
+        h = ndev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COPY, IID_PPV_ARGS(&s.cqa_ui[i]));
+        if (SUCCEEDED(h))
+            h = ndev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, s.cqa_ui[i], nullptr, IID_PPV_ARGS(&s.cql_ui[i]));
+        if (SUCCEEDED(h)) h = s.cql_ui[i]->Close();
+    }
+    if (SUCCEEDED(h)) h = ndev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&s.cqf_ui));
+    if (SUCCEEDED(h) && (s.nl2 == nullptr || s.na2 == nullptr))
+    {
+        h = ndev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&s.na2));
+        if (SUCCEEDED(h)) h = ndev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, s.na2, nullptr, IID_PPV_ARGS(&s.nl2));
+        if (SUCCEEDED(h)) h = s.nl2->Close();
+        if (SUCCEEDED(h)) s.hc_nl2 = true;
+        else
+        {
+            if (s.nl2 != nullptr) { s.nl2->Release(); s.nl2 = nullptr; }
+            if (s.na2 != nullptr) { s.na2->Release(); s.na2 = nullptr; }
+        }
+    }
+    if (FAILED(h))
+    {
+        if (s.cqf_ui != nullptr) { s.cqf_ui->Release(); s.cqf_ui = nullptr; }
+        for (int i = 1; i >= 0; --i)
+        {
+            if (s.cql_ui[i] != nullptr) { s.cql_ui[i]->Release(); s.cql_ui[i] = nullptr; }
+            if (s.cqa_ui[i] != nullptr) { s.cqa_ui[i]->Release(); s.cqa_ui[i] = nullptr; }
+        }
+        char e[220];
+        snprintf(e, sizeof e, "[MGPU][HC1] HudCopyLast=1, but its lists could not be made (0x%08X) - the HUD frame is "
+                 "copied with the rest, as before.", (unsigned)h);
+        mgpu::diag::warn(e);
+        return;
+    }
+    s.hc_on = true;
+    s.cqa_ui_value[0] = s.cqa_ui_value[1] = 0;
+    s.cq_hc[0] = s.cq_hc[1] = 0;
+    s.hc_split = s.hc_single = s.hc_fail = s.hc_inline = 0;
+    mgpu::diag::info("[MGPU][HC1] HudCopyLast=1 (the default since LR157): the frame WITH the HUD is copied after the parts neural "
+                     "rendering reads, under its own fence; the neural job goes out in two packages and only the "
+                     "second (HUD put-back, frame generation) waits for that copy. A [MGPU][HC1] line every 30 s.");
+}
+
+// ---- LR156-psc6 (RR1): RingResidency=1 - the hand-over memory at the highest residency priority ----
+// R6 (psc5-ring7): one slot of the hand-over memory, a different one each run, made every frame
+// through it ~3.5 ms slower on the neural card; runs without such a slot had no "bad state". If
+// Windows moved part of that memory somewhere slower, asking it to keep the memory where it is may
+// stop it. Applied to the heap on the game card's device and on the neural card's (each opens it).
+// Read once per process; off unless RingResidency=1.
+static void rr_apply(ID3D12Device *dev, ID3D12Heap *heap, const char *who)
+{
+    int on = g_rr_on.load(std::memory_order_relaxed);
+    if (on < 0) { on = (ui_ini_read("RingResidency", 0) == 1) ? 1 : 0; g_rr_on.store(on, std::memory_order_relaxed); }
+    if (on != 1 || dev == nullptr || heap == nullptr) return;
+    ID3D12Device1 *d1 = nullptr;
+    HRESULT hr = dev->QueryInterface(IID_PPV_ARGS(&d1));
+    if (SUCCEEDED(hr) && d1 != nullptr)
+    {
+        ID3D12Pageable *pg = heap;
+        const D3D12_RESIDENCY_PRIORITY pr = D3D12_RESIDENCY_PRIORITY_MAXIMUM;
+        hr = d1->SetResidencyPriority(1, &pg, &pr);
+        d1->Release();
+    }
+    char l[320];
+    snprintf(l, sizeof l, "[MGPU][RR1] RingResidency=1 (experiment): the hand-over memory asked to stay where it is, "
+             "at the highest residency priority, on the %s - %s (hr=0x%08X).",
+             who, SUCCEEDED(hr) ? "done" : "REFUSED", (unsigned)hr);
+    mgpu::diag::info(l);
+}
+
+// ---- LR156-psc6 (MB1): both cards' memory against Windows' budget ----
+// Bridge thread (worker loop), no lock held: DXGI calls (DEFECT E). The two adapters are looked
+// up once by LUID, as bridge_attached_outputs does, and kept. Every 30 s while PacingProbe or
+// RingResidency is on.
+void mem_report_tick()
+{
+    static ULONGLONG next = 0;
+    const ULONGLONG now = GetTickCount64();
+    if (now < next) return;
+    next = now + 30000ull;
+    const int rr = g_rr_on.load(std::memory_order_relaxed);
+    if (g_pd_on.load(std::memory_order_relaxed) == 0 && rr != 1) return;
+    static IDXGIAdapter3 *ga = nullptr, *na = nullptr;
+    static bool tried = false;
+    if (!tried)
+    {
+        mgpu::adapter::selection_result sel;
+        mgpu::adapter::get_selection(sel);
+        if (!sel.valid || !sel.game_luid_known) { next = now + 5000ull; return; }   // not settled yet
+        tried = true;
+        IDXGIFactory4 *f4 = nullptr;
+        if (SUCCEEDED(CreateDXGIFactory2(0, __uuidof(IDXGIFactory4), reinterpret_cast<void **>(&f4))) && f4 != nullptr)
+        {
+            if (FAILED(f4->EnumAdapterByLuid(sel.game_luid, __uuidof(IDXGIAdapter3), reinterpret_cast<void **>(&ga)))) ga = nullptr;
+            if (FAILED(f4->EnumAdapterByLuid(sel.selected_luid, __uuidof(IDXGIAdapter3), reinterpret_cast<void **>(&na)))) na = nullptr;
+            f4->Release();
+        }
+    }
+    if (ga == nullptr && na == nullptr) return;
+    char a[240] = "not readable", b[240] = "not readable";
+    auto one = [](IDXGIAdapter3 *ad, char *out, size_t n)
+    {
+        DXGI_QUERY_VIDEO_MEMORY_INFO lo{}, nl{};
+        if (ad == nullptr || FAILED(ad->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &lo)) ||
+            FAILED(ad->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &nl)))
+            return;
+        const double M = 1048576.0;
+        snprintf(out, n, "own memory %.0f of %.0f MB allowed (%.0f%%)%s, system memory it uses %.0f of %.0f MB (%.0f%%)%s",
+                 (double)lo.CurrentUsage / M, (double)lo.Budget / M,
+                 lo.Budget ? 100.0 * (double)lo.CurrentUsage / (double)lo.Budget : 0.0, lo.CurrentUsage > lo.Budget ? " OVER" : "",
+                 (double)nl.CurrentUsage / M, (double)nl.Budget / M,
+                 nl.Budget ? 100.0 * (double)nl.CurrentUsage / (double)nl.Budget : 0.0, nl.CurrentUsage > nl.Budget ? " OVER" : "");
+    };
+    one(ga, a, sizeof a);
+    one(na, b, sizeof b);
+    char l[760];
+    snprintf(l, sizeof l, "[MGPU][MB1] memory against what Windows allows (this process), every 30 s: RENDER card: %s | "
+             "NEURAL card: %s | RingResidency %s. OVER = Windows is moving memory out of the way; near the limit is "
+             "when part of the hand-over memory can end up somewhere slower.", a, b, rr == 1 ? "on" : "off");
+    mgpu::diag::info(l);
+}
+
+// ---- LR156-psc7 (PS4): before and around each neural job, by ring slot ----
+// PS3 (psc6) showed the neural card's own work per job is the same for every slot (~8.5 ms), yet
+// from recording a job to handing it off one slot per ring cycle took several ms more (or less).
+// On the neural card a COPY queue first copies frame f out of its slot of the hand-over memory into
+// the card's own memory, and the neural queue waits for that copy before running the job. PS4 puts
+// both on the CPU's clock (gputime's per-queue calibration): the copy-in, the job's wait in the
+// queue, its run, and where the copy ended against the job's submit. Copy timing needs
+// PacingProbe=2 (PD2); the job's times need PacingProbe on.
+// LR156-psc8 (CJ1): CopyAfterJob - counters (stream thread adds, PS4's report reads) and the switch.
+static std::atomic<int> g_cj_on{-1};
+static std::atomic<unsigned long long> g_cj_held{0}, g_cj_sent{0}, g_cj_dropped{0};
+static bool cj_on()
+{
+    int v = g_cj_on.load(std::memory_order_relaxed);
+    if (v < 0)
+    {
+        v = (ui_ini_read("CopyAfterJob", 0) == 1) ? 1 : 0;
+        g_cj_on.store(v, std::memory_order_relaxed);
+        if (v == 1)
+            mgpu::diag::info("[MGPU][CJ1] CopyAfterJob=1 (experiment): the next frame's copy into the neural card is "
+                             "queued only after the neural job (with LateLatch: after the job has FINISHED). PS4 showed "
+                             "the card running the copy first, so each job waited ~8 ms for the next frame's copy, and "
+                             "a slot that copied slowly made its job late. A [MGPU][CJ1] line every 30 s counts them.");
+        else
+            mgpu::diag::info("[MGPU][CJ1] CopyAfterJob=0 (off): copies queued as shipped.");
+    }
+    return v == 1;
+}
+// Stream thread -> present thread: the job's slot and frame, keyed by its submit time.
+struct ps4_sub_t { std::atomic<unsigned long long> qpc{0}, packed{0}; };
+static ps4_sub_t g_ps4_sub[64];
+static std::atomic<unsigned> g_ps4_sub_i{0};
+static void ps4_submit(unsigned long long qpc, int slot, unsigned long long f)
+{
+    if (slot < 0 || slot > 15) return;
+    ps4_sub_t &e = g_ps4_sub[g_ps4_sub_i.fetch_add(1u, std::memory_order_relaxed) % 64u];
+    e.qpc.store(0ull, std::memory_order_relaxed);
+    e.packed.store(((unsigned long long)slot << 56) | (f & ((1ull << 56) - 1ull)), std::memory_order_relaxed);
+    e.qpc.store(qpc, std::memory_order_release);
+}
+// Present thread only from here (pd_collect and the 30 s report).
+struct ps4_acc_t { unsigned nr_n = 0, cp_n = 0, pair_n = 0, waited_copy = 0; double qwait = 0, run = 0, cprun = 0, cpend = 0, gap = 0; };
+static ps4_acc_t s_ps4[8];
+struct ps4_fr_t { unsigned long long f = 0; bool hc = false, hn = false; long long ca = 0, cb = 0, ns = 0, na = 0; int slot = -1; };
+static ps4_fr_t s_ps4_fr[128];
+static unsigned long long s_ps4_nomatch = 0;
+static void ps4_pair(ps4_fr_t &e)
+{
+    if (!e.hc || !e.hn || e.slot < 0 || e.slot > 7) return;
+    const double qms = fp5_qpc_per_ms();
+    ps4_acc_t &a = s_ps4[e.slot];
+    ++a.pair_n;
+    a.cpend += (double)(e.cb - e.ns) / qms;   // + = the copy was still running when the job was submitted
+    a.gap += (double)(e.na - e.cb) / qms;     // the job's start after the copy ended
+    if (e.cb > e.ns) ++a.waited_copy;
+    e.f = 0; e.hc = e.hn = false;
+}
+static ps4_fr_t &ps4_frame(unsigned long long f)
+{
+    ps4_fr_t &e = s_ps4_fr[f % 128ull];
+    if (e.f != f) { e = ps4_fr_t{}; e.f = f; }
+    return e;
+}
+static void ps4_nr(unsigned long long submit, long long a, long long b)
+{
+    int slot = -1; unsigned long long f = 0;
+    for (ps4_sub_t &x : g_ps4_sub)
+        if (x.qpc.load(std::memory_order_acquire) == submit)
+        {
+            const unsigned long long pk = x.packed.load(std::memory_order_relaxed);
+            slot = (int)(pk >> 56); f = pk & ((1ull << 56) - 1ull);
+            break;
+        }
+    if (slot < 0 || slot > 7 || f == 0) { ++s_ps4_nomatch; return; }
+    const double qms = fp5_qpc_per_ms();
+    ps4_acc_t &acc = s_ps4[slot];
+    ++acc.nr_n;
+    acc.qwait += (double)(a - (long long)submit) / qms;
+    acc.run += (double)(b - a) / qms;
+    ps4_fr_t &e = ps4_frame(f);
+    e.hn = true; e.ns = (long long)submit; e.na = a; e.slot = slot;
+    ps4_pair(e);
+}
+static void ps4_copy(unsigned long long f, long long a, long long b)
+{
+    if (f == 0) return;
+    const int slot = (int)((f - 1ull) % stream_state::RING);
+    if (slot > 7) return;
+    const double qms = fp5_qpc_per_ms();
+    ++s_ps4[slot].cp_n;
+    s_ps4[slot].cprun += (double)(b - a) / qms;
+    ps4_fr_t &e = ps4_frame(f);
+    e.hc = true; e.ca = a; e.cb = b; e.slot = slot;
+    ps4_pair(e);
+}
+static void ps4_report()
+{
+    char l[2200];
+    int w = snprintf(l, sizeof l,
+                     "[MGPU][PS4] before and around each neural job, by ring slot, last 30 s (CPU clock, ms). copy in = "
+                     "the frame copied out of its slot into the neural card's own memory (copy queue; needs "
+                     "PacingProbe=2); queue wait = from the job's submit to its start on the GPU; run = the job; copy end "
+                     "vs submit: + = the copy was still running when the job was submitted (the job then waits for it); "
+                     "after copy = the job's start after the copy ended. %llu job(s) not matched:",
+                     s_ps4_nomatch);
+    for (int k = 0; k < 8 && w > 0 && (size_t)w < sizeof l; ++k)
+    {
+        const ps4_acc_t &a = s_ps4[k];
+        if (a.nr_n == 0 && a.cp_n == 0) continue;
+        w += snprintf(l + w, sizeof l - (size_t)w,
+                      " | slot %d: copy in %.2f (%u), queue wait %.2f, run %.2f (%u jobs), copy end vs submit %+.2f, "
+                      "after copy %.2f, job submitted before its copy ended %u of %u",
+                      k, a.cp_n ? a.cprun / a.cp_n : 0.0, a.cp_n, a.nr_n ? a.qwait / a.nr_n : 0.0,
+                      a.nr_n ? a.run / a.nr_n : 0.0, a.nr_n, a.pair_n ? a.cpend / a.pair_n : 0.0,
+                      a.pair_n ? a.gap / a.pair_n : 0.0, a.waited_copy, a.pair_n);
+    }
+    mgpu::diag::info(l);
+    if (g_cj_on.load(std::memory_order_relaxed) == 1)   // LR156-psc8 (CJ1)
+    {
+        char cl[260];
+        snprintf(cl, sizeof cl, "[MGPU][CJ1] last 30 s: next-frame copies held until the neural job was sent %llu, sent "
+                 "then %llu, not sent then %llu (the next poll copied those as usual). Compare PS4's queue wait.",
+                 g_cj_held.exchange(0), g_cj_sent.exchange(0), g_cj_dropped.exchange(0));
+        mgpu::diag::info(cl);
+    }
+    for (ps4_acc_t &a : s_ps4) a = ps4_acc_t{};
+    s_ps4_nomatch = 0;
+}
+
+// ---- LR156-psc2 (PS2): where the hand-off timing comes from. See pace_source.hpp. ----
+// Present thread only, once a group, while PacingProbe is on. One [MGPU][PS2] line every 30 s.
+static std::vector<mgpu::pace_source::sample> s_ps2;
+static long long s_ps2_since = 0;
+static unsigned long long s_ps2_prev_cap = 0, s_ps2_skipped = 0;
+static void ps2_note(unsigned long long cap, unsigned long long seen, long long t0, int slot,
+                     unsigned long long ne_start, unsigned long long ne_rec)
+{
+    if (g_pd_on.load(std::memory_order_relaxed) == 0) { s_ps2.clear(); s_ps2_since = 0; return; }
+    const double qms = fp5_qpc_per_ms();
+    if (cap != 0ull && seen != 0ull && cap != s_ps2_prev_cap && seen >= cap && t0 >= (long long)seen)
+    {
+        mgpu::pace_source::sample x{ (double)cap / qms, (double)seen / qms, (double)t0 / qms };
+        x.slot = slot;   // LR156-psc3
+        if (ne_start >= seen && ne_rec >= ne_start && (long long)ne_rec <= t0)   // LR156-psc4: same frame's stamps only
+        { x.start_ms = (double)ne_start / qms; x.rec_ms = (double)ne_rec / qms; }
+        s_ps2.push_back(x);
+    }
+    else ++s_ps2_skipped;   // no new frame, or a stamp missing or out of order
+    s_ps2_prev_cap = cap;
+    if (s_ps2_since == 0) { s_ps2_since = t0; return; }
+    if ((double)(t0 - s_ps2_since) / qms < 30000.0) return;
+    s_ps2_since = t0;
+    const mgpu::pace_source::report r = mgpu::pace_source::analyse(s_ps2);
+    const unsigned long long cn = g_ps2_cap_n.exchange(0), cw = g_ps2_cap_wait_us.exchange(0),
+                             cwm = g_ps2_cap_wait_max_us.exchange(0), ct = g_ps2_cap_tight.exchange(0),
+                             cl = g_ps2_cap_late.exchange(0), cwk = g_ps2_cap_work_max_us.exchange(0);
+    char a[160], b[160], c[160], d[160], e[160];
+    mgpu::pace_source::format_stats(a, sizeof a, r.game_gap);
+    mgpu::pace_source::format_stats(b, sizeof b, r.seen_gap);
+    mgpu::pace_source::format_stats(c, sizeof c, r.hand_gap);
+    mgpu::pace_source::format_stats(d, sizeof d, r.transfer);
+    mgpu::pace_source::format_stats(e, sizeof e, r.neural);
+    char sl[1400];
+    mgpu::pace_source::format_slots(sl, sizeof sl, r);   // LR156-psc3
+    char l[3600];
+    snprintf(l, sizeof l,
+             "[MGPU][PS2] where the hand-off timing comes from, last 30 s, %u group(s), %u gap(s) (%llu left out: no new "
+             "frame or a time missing). Off the even clock each group's sends are timed from its HAND-OFF, so its gaps are "
+             "what the screen gets. (1) GAME released frames (after the cap), every: %s | (2) the bridge SAW them land on "
+             "the neural card, every: %s | (3) HANDED to the present thread, every: %s | transfer (1->2): %s | neural "
+             "stage + frame generation (2->3): %s | LATE hand-offs (2 ms+ over the usual gap): %u - put down to the game "
+             "%u, the transfer %u, the neural stage %u, mixed %u | REPEATS: hand-off gaps most alike every %u groups "
+             "(r %.2f; 1 = exactly); at that spacing the game gaps r %.2f, transfer r %.2f, neural stage r %.2f | CAP "
+             "(game thread): %llu frame(s), waited %.2f ms on average (longest %.2f), under 1 ms to spare or behind %llu, "
+             "a whole step late (re-anchored) %llu, the game's own longest frame %.1f ms. | BY RING SLOT (psc3; one slot "
+             "always late = that slot is slower, lateness spread over them = load or timing; times in ms; psc4 splits the "
+             "neural stage: wait = the bridge busy before starting the frame, record = building its neural job, GPU + "
+             "frame gen = from then to the hand-off): %s.",
+             r.groups, r.gaps, s_ps2_skipped, a, b, c, d, e, r.c.late, r.c.game, r.c.transfer, r.c.neural, r.c.mixed,
+             r.best_lag, r.best_r, r.game_r, r.transfer_r, r.neural_r,
+             cn, cn ? (double)cw / 1000.0 / (double)cn : 0.0, (double)cwm / 1000.0, ct, cl, (double)cwk / 1000.0,
+             r.slots > 0 ? sl : "no slot known");
+    mgpu::diag::info(l);
+    {   // LR156-psc6 (PS3): the neural card's steps per slot
+        char p3[1600];
+        int w3 = snprintf(p3, sizeof p3,
+                          "[MGPU][PS3] the neural card's own time per job, by ring slot, last 30 s (GPU timestamps, ms; "
+                          "unpack = reading the frame out of its slot of the hand-over memory, so a slot whose memory is "
+                          "slower shows there; after NR includes frame generation):");
+        for (int k = 0; k < PS3_SLOTS && w3 > 0 && (size_t)w3 < sizeof p3; ++k)
+        {
+            const unsigned long long n3 = g_ps3_n[k].exchange(0);
+            unsigned long long u[4];
+            for (int st_i = 0; st_i < 4; ++st_i) u[st_i] = g_ps3_us[k][st_i].exchange(0);
+            if (n3 == 0) continue;
+            const double d = 1000.0 * (double)n3;
+            w3 += snprintf(p3 + w3, sizeof p3 - (size_t)w3,
+                           " | slot %d: %llu jobs, seal %.2f, unpack %.2f, NR %.2f, after NR %.2f, total %.2f",
+                           k, n3, u[0] / d, u[1] / d, u[2] / d, u[3] / d, (u[0] + u[1] + u[2] + u[3]) / d);
+        }
+        mgpu::diag::info(p3);
+    }
+    ps4_report();   // LR156-psc7 (PS4)
+    s_ps2.clear();
+    s_ps2_skipped = 0;
+}
+
+// ---- LR131 (PD1): the pacing probe, present thread only. See pace_probe.hpp. ----
+// Finished frames come back from gputime (tagged lists); each is joined with its
+// CPU record and added once 0.25 s have passed, so the neural lists that ran
+// around it have finished too (gputime::around reads finished lists only).
+// Every 7th frame also gets "what ran around it" (7, so the sample cycles through the slots). The probe times itself.
+static mgpu::pace_probe::state s_pd;
+static std::vector<mgpu::gputime::tagged> s_pd_pending;
+static unsigned long long s_pd_missing = 0, s_pd_dropped = 0, s_pd_dropped_base = 0, s_pd_backlog = 0;
+static unsigned long long s_pd_cost_n = 0;
+static double s_pd_cost_ms = 0.0, s_pd_cost_max = 0.0;
+// LR133: the neural stage's lists (last ~2 s) and the sends already counted (last ~1000).
+struct pd_nr { mgpu::pace_probe::nr_ival v; bool done; };
+static std::vector<pd_nr> s_pd_nr;
+struct pd_sent { double submit, call; unsigned slot; };
+static std::vector<pd_sent> s_pd_sent;
+static unsigned long long s_pd_nr_stale = 0;
+// LR151 (PD2, PacingProbe=2): every sampled drawing's wait, split by what ran during it.
+struct pd2_slot
+{
+    unsigned long long n = 0, nlong = 0, l3d = 0, lcopy = 0, lnone = 0;
+    double wait = 0.0, wait_copy = 0.0, wait_3d = 0.0, long_none_ms = 0.0;
+};
+struct pd2_idle { unsigned long long n = 0, nlong = 0; double wait = 0.0; };
+static pd2_slot s_pd2[8];          // slot 0..6 (0 = the real frame), 7 = outside a group
+static pd2_idle s_pd2_idle[5];     // waits with nothing of the mod running, by idle time before: running, <0.5, 0.5-2, 2-4, 4+ ms
+static void pd2_clear()
+{
+    for (auto &x : s_pd2) x = pd2_slot{};
+    for (auto &x : s_pd2_idle) x = pd2_idle{};
+}
+static void pd_reset()
+{
+    pd2_clear();   // LR151 (PD2)
+    s_pd.clear_window(); s_pd.gap();
+    s_pd_pending.clear();
+    s_pd_nr.clear(); s_pd_sent.clear(); s_pd_nr_stale = 0;
+    s_pd_missing = s_pd_backlog = 0; s_pd_cost_n = 0; s_pd_cost_ms = s_pd_cost_max = 0.0;
+    unsigned long long d = 0;
+    (void)mgpu::gputime::take_tagged(nullptr, 0, &d);
+    s_pd_dropped_base = d; s_pd_dropped = 0;
+}
+static void pd_collect()
+{
+    if (g_pd_on.load(std::memory_order_relaxed) == 0) return;
+    const long long c0 = fp2_qpc();
+    mgpu::gputime::tagged buf[128];
+    unsigned long long dropped = 0;
+    int got = 0;
+    for (int round = 0; round < 64; ++round)   // bounded: gputime holds at most 8192
+    {
+        const int n = mgpu::gputime::take_tagged(buf, 128, &dropped);
+        if (n <= 0) break;
+        s_pd_pending.insert(s_pd_pending.end(), buf, buf + n);
+        got += n;
+    }
+    s_pd_dropped = dropped - s_pd_dropped_base;
+    const double qms = fp5_qpc_per_ms();
+    // LR133: neural lists (top bit) go to their own list; they are finished already.
+    {
+        size_t w = 0;
+        bool added = false;
+        for (size_t r = 0; r < s_pd_pending.size(); ++r)
+        {
+            const mgpu::gputime::tagged &t = s_pd_pending[r];
+            if (t.cookie >> 63)
+            {
+                ps4_nr(t.cookie & ~(1ull << 63), t.a, t.b);   // LR156-psc7 (PS4)
+                pd_nr e{};
+                e.v.submit = (double)(long long)(t.cookie & ~(1ull << 63)) / qms;
+                e.v.a = (double)t.a / qms; e.v.b = (double)t.b / qms;
+                e.done = false;
+                s_pd_nr.push_back(e);
+                added = true;
+            }
+            else if ((t.cookie >> 62) & 1ull) ps4_copy(t.cookie & ((1ull << 62) - 1ull), t.a, t.b);   // LR156-psc7: not a present
+            else s_pd_pending[w++] = t;
+        }
+        s_pd_pending.resize(w);
+        if (added)
+            std::sort(s_pd_nr.begin(), s_pd_nr.end(), [](const pd_nr &x, const pd_nr &y) { return x.v.a < y.v.a; });
+    }
+    if (!s_pd_pending.empty())
+    {
+        std::sort(s_pd_pending.begin(), s_pd_pending.end(),
+                  [](const mgpu::gputime::tagged &x, const mgpu::gputime::tagged &y) { return x.cookie < y.cookie; });
+        const long long settle = (long long)(250.0 * qms);
+        size_t k = 0;
+        for (; k < s_pd_pending.size(); ++k)
+        {
+            const mgpu::gputime::tagged &t = s_pd_pending[k];
+            if (c0 - t.b < settle) break;
+            const pd_rec &r = s_pd_rec[t.cookie % PD_RING];
+            if (r.seq != t.cookie || r.submit == 0 || r.call == 0) { ++s_pd_missing; s_pd.gap(); continue; }
+            mgpu::pace_probe::sample sm;
+            sm.slot = r.slot; sm.seq = t.cookie;
+            sm.submit = (double)r.submit / qms; sm.call = (double)r.call / qms;
+            sm.begin = (double)t.a / qms; sm.end = (double)t.b / qms;
+            if (t.cookie % 7ull == 0ull && g_pd_on.load(std::memory_order_relaxed) >= 2)   // LR151 (PD2)
+            {
+                const double wait = sm.begin > sm.submit ? sm.begin - sm.submit : 0.0;
+                mgpu::gputime::overlap o2{};
+                if (t.a > r.submit) (void)mgpu::gputime::around(r.submit, t.a, s_pd_queue, &o2);
+                bool run = false;
+                long long le = 0;
+                const bool known = mgpu::gputime::idle_at(r.submit, &run, &le);
+                pd2_slot &ps = s_pd2[sm.slot < 7u ? sm.slot : 7u];
+                ++ps.n; ps.wait += wait; ps.wait_copy += o2.copy_ms; ps.wait_3d += o2.present_ms;
+                const bool busy3d = o2.present_ms >= 0.05, busycp = !busy3d && o2.copy_ms >= 0.05;
+                if (wait >= 0.5)
+                {
+                    ++ps.nlong;
+                    if (busy3d) ++ps.l3d;
+                    else if (busycp) ++ps.lcopy;
+                    else { ++ps.lnone; ps.long_none_ms += wait; }
+                }
+                if (!busy3d && !busycp)
+                {
+                    const double idle = run ? -1.0 : (known ? (double)(r.submit - le) / qms : 1e9);
+                    const int b = idle < 0.0 ? 0 : idle < 0.5 ? 1 : idle < 2.0 ? 2 : idle < 4.0 ? 3 : 4;
+                    pd2_idle &pi = s_pd2_idle[b];
+                    ++pi.n; pi.wait += wait;
+                    if (wait >= 0.5) ++pi.nlong;
+                }
+            }
+            if (t.cookie % 7ull == 0ull)   // 7: cycles through every slot of a 2x-6x group
+            {
+                mgpu::gputime::overlap od{}, ow{};
+                if (mgpu::gputime::around(t.a, t.b, s_pd_queue, &od))
+                {
+                    sm.has_overlap = true;
+                    sm.draw_busy = od.present_ms;
+                    if (t.a > r.submit && mgpu::gputime::around(r.submit, t.a, s_pd_queue, &ow)) sm.wait_busy = ow.present_ms;
+                }
+            }
+            // LR133: where the neural lists were when this drawing was submitted.
+            {
+                mgpu::pace_probe::nr_ival close_nr[8];   // not "near": a Windows macro
+                unsigned nn = 0;
+                for (const pd_nr &e : s_pd_nr)
+                    if (e.v.b > sm.submit && e.v.a < sm.begin && nn < 8u) close_nr[nn++] = e.v;
+                s_pd.classify(sm, close_nr, nn);
+            }
+            s_pd.add(sm);
+            s_pd_sent.push_back(pd_sent{ sm.submit, sm.call, sm.slot });
+            // LR137 (FP6): R for the padding controller - drawing done minus the slot's plan.
+            if (g_fp6_on.load(std::memory_order_relaxed) != 0 && r.slot != mgpu::pace_probe::NO_SLOT && r.t0 != 0 &&
+                r.plan >= 0.0 && s_gl_ng >= 1u)
+            {
+                const unsigned fs = (r.slot == 0u) ? s_gl_ng : r.slot - 1u;
+                s_fp6.note_sample(fs, sm.end - ((double)r.t0 / qms + r.plan), s_fp6_p, fp5_now_ms());
+                ++s_fp6_fed;
+            }
+            // LR137 (DR9): the ready gap, into the 2 s evenness window (spikes ignored there).
+            if (g_dr9_on.load(std::memory_order_relaxed) != 0)
+            {
+                if (s_dr9_prev_seq != 0ull && t.cookie == s_dr9_prev_seq + 1ull) s_dr9_ev.add(sm.end - s_dr9_prev_end, s_gl_step);
+                s_dr9_prev_seq = t.cookie; s_dr9_prev_end = sm.end;
+            }
+        }
+        s_pd_pending.erase(s_pd_pending.begin(), s_pd_pending.begin() + (std::ptrdiff_t)k);
+        // LR137 (DR9): a reading every 2 s for the dynamic resolution.
+        if (g_dr9_on.load(std::memory_order_relaxed) != 0)
+        {
+            if (s_dr9_t == 0) s_dr9_t = c0;
+            if ((double)(c0 - s_dr9_t) / qms >= 2000.0)
+            {
+                const double v = s_dr9_ev.reading();
+                g_dr9_spikes.fetch_add(s_dr9_ev.spikes, std::memory_order_relaxed);
+                if (v >= 0.0)
+                {
+                    g_dr9_within_x1000.store((int)(v * 1000.0 + 0.5), std::memory_order_relaxed);
+                    g_dr9_at.store(c0, std::memory_order_relaxed);
+                    if (v < s_dr9_p.bad) { g_dr9_bad_run.fetch_add(1, std::memory_order_relaxed); ++s_dr9_n_bad; }
+                    else g_dr9_bad_run.store(0, std::memory_order_relaxed);
+                    if (v >= s_dr9_p.good) { g_dr9_good_run.fetch_add(1, std::memory_order_relaxed); ++s_dr9_n_good; }
+                    else g_dr9_good_run.store(0, std::memory_order_relaxed);
+                    g_dr9_seq.fetch_add(1u, std::memory_order_release);
+                    ++s_dr9_n_read; s_dr9_sum += v;
+                    if (v < s_dr9_lo) s_dr9_lo = v;
+                    if (v > s_dr9_hi) s_dr9_hi = v;
+                }
+                s_dr9_ev.clear();
+                s_dr9_t = c0;
+            }
+        }
+        if (s_pd_pending.size() > 4096)   // never grows without bound (the present thread stopped collecting?)
+        {
+            s_pd_backlog += s_pd_pending.size() - 4096;
+            s_pd_pending.erase(s_pd_pending.begin(), s_pd_pending.end() - 4096);
+            s_pd.gap();
+        }
+    }
+    // LR133: each neural list against the sends around it, once the sends after it are counted.
+    if (!s_pd_sent.empty())
+    {
+        const double last_call = s_pd_sent.back().call;
+        const double draw_ms = s_pd.draw.n ? s_pd.draw.mean() : 1.0;
+        for (pd_nr &e : s_pd_nr)
+        {
+            if (e.done || !(last_call > e.v.b + 5.0)) continue;
+            double prev_call = 0.0, next_call = 0.0;
+            unsigned next_slot = mgpu::pace_probe::NO_SLOT, during = 0;
+            for (const pd_sent &ps : s_pd_sent)
+            {
+                if (ps.call <= e.v.a) prev_call = ps.call;
+                else if (next_call == 0.0) { next_call = ps.call; next_slot = ps.slot; }
+                if (ps.submit >= e.v.a && ps.submit < e.v.b) ++during;
+            }
+            s_pd.add_nr(e.v, prev_call, next_call, next_slot, during, draw_ms);
+            // LR136 (GL1): where the job started against the nearest last in-between frame.
+            if (g_gl_on.load(std::memory_order_relaxed) != 0 && s_gl_ng >= 2u && s_gl_step > 0.0)
+            {
+                double best = 1e9;
+                for (const pd_sent &ps : s_pd_sent)
+                    if (ps.slot == s_gl_ng && std::fabs(e.v.a - ps.call) < std::fabs(best)) best = e.v.a - ps.call;
+                if (std::fabs(best) <= s_gl_step) s_gl.add(best);
+                else ++s_gl_nores;
+            }
+            e.done = true;
+        }
+        // Keep ~2 s of neural lists and ~1000 sends; lists never resolved within 3 s are counted and dropped.
+        size_t w = 0;
+        for (size_t r = 0; r < s_pd_nr.size(); ++r)
+        {
+            const pd_nr &e = s_pd_nr[r];
+            if (e.done && e.v.b < last_call - 2000.0) continue;
+            if (!e.done && e.v.b < last_call - 3000.0) { ++s_pd_nr_stale; continue; }
+            s_pd_nr[w++] = e;
+        }
+        s_pd_nr.resize(w);
+        if (s_pd_sent.size() > 1000) s_pd_sent.erase(s_pd_sent.begin(), s_pd_sent.end() - 1000);
+    }
+    if (s_pd_nr.size() > 2000) { s_pd_nr_stale += s_pd_nr.size() - 2000; s_pd_nr.erase(s_pd_nr.begin(), s_pd_nr.end() - 2000); }
+    const double cost = fp2_ms(c0, fp2_qpc());
+    ++s_pd_cost_n; s_pd_cost_ms += cost;
+    if (cost > s_pd_cost_max) s_pd_cost_max = cost;
+    (void)got;
+}
+// LR151 (PD2): the 30 s breakdown line. `ng`: in-between frames per group.
+static void pd2_log(unsigned ng)
+{
+    unsigned long long tot = 0;
+    for (const auto &x : s_pd2) tot += x.n;
+    if (tot == 0) return;
+    char l[2600];
+    int o = snprintf(l, sizeof l, "[MGPU][PD2] what each drawing's wait overlapped, last 30 s (every 7th drawing, %llu; "
+                     "copy queue timed: %s) - per slot: wait mean, share of it with the copy queue running / the neural "
+                     "stage or other 3D work running; waits of 0.5 ms+ and what ran then (3D / copy only / nothing of the "
+                     "mod's, with its mean)", tot, mgpu::gputime::copy_timing_ok() ? "yes" : "NO - copy shares are 0");
+    for (unsigned k = 1; k <= 7u && o > 0 && o < (int)sizeof l; ++k)
+    {
+        const unsigned i = (k <= ng && k < 7u) ? k : (k == 7u ? 0u : 99u);   // the in-between frames, then the real frame
+        if (i == 99u) continue;
+        const pd2_slot &x = s_pd2[i];
+        if (x.n == 0) continue;
+        char nm[16];
+        if (i == 0u) snprintf(nm, sizeof nm, "real0"); else snprintf(nm, sizeof nm, "gen%u", i);
+        o += snprintf(l + o, sizeof l - (size_t)o, " | %s n %llu wait %.2f (copy %.0f%%, 3D %.0f%%), 0.5 ms+ %llu: 3D %llu / "
+                      "copy %llu / nothing %llu (mean %.2f)", nm, x.n, x.wait / (double)x.n,
+                      x.wait > 0.0 ? 100.0 * x.wait_copy / x.wait : 0.0, x.wait > 0.0 ? 100.0 * x.wait_3d / x.wait : 0.0,
+                      x.nlong, x.l3d, x.lcopy, x.lnone, x.lnone ? x.long_none_ms / (double)x.lnone : 0.0);
+    }
+    static const char *bn[5] = { "3D work still running at submit", "idle < 0.5 ms", "idle 0.5-2 ms", "idle 2-4 ms", "idle 4+ ms" };
+    if (o > 0 && o < (int)sizeof l)
+        o += snprintf(l + o, sizeof l - (size_t)o, " || waits with nothing of the mod's running during them, by how long "
+                      "the card had been idle before the drawing was submitted (a card waking up waits longer the longer "
+                      "it was idle):");
+    for (int b = 0; b < 5 && o > 0 && o < (int)sizeof l; ++b)
+    {
+        const pd2_idle &x = s_pd2_idle[b];
+        o += snprintf(l + o, sizeof l - (size_t)o, " %s n %llu wait %.2f, 0.5 ms+ %llu;", bn[b], x.n,
+                      x.n ? x.wait / (double)x.n : 0.0, x.nlong);
+    }
+    mgpu::diag::info(l);
+}
+
+// The 30 s line. `ng`: in-between frames per group (0: none seen).
+static void pd_log(unsigned ng)
+{
+    const mgpu::pace_probe::state &p = s_pd;
+    if (p.frames == 0) return;
+    char pl[3000];
+    auto q = [](const mgpu::pace_probe::hist &h, double x) { return h.quantile(x); };
+    const double ow = p.ov_wait > 0.0 ? 100.0 * p.ov_wait_busy / p.ov_wait : 0.0;
+    const double od = p.ov_draw > 0.0 ? 100.0 * p.ov_draw_busy / p.ov_draw : 0.0;
+    int n = snprintf(pl, sizeof pl,
+        "[MGPU][PD1] pacing probe (LR131, measure only; present queue %s), %ux, last 30 s: %llu frame(s) timed on the "
+        "neural card (not "
+        "timed %llu, lost before collected %llu, backlog dropped %llu, odd times %llu) | SEND gaps (Present call to "
+        "call, = PresentMon MsBetweenPresents): mean %.2f sd %.2f, within 1 ms %.0f%%, p5 %.2f p25 %.2f p50 %.2f p75 %.2f "
+        "p95 %.2f | READY gaps (one frame's drawing done on the GPU to the next's - when frames could really be shown): "
+        "mean %.2f sd %.2f, within 1 ms %.0f%%, p5 %.2f p25 %.2f p50 %.2f p75 %.2f p95 %.2f | the drawing WAITED on the "
+        "GPU before starting: mean %.2f, p50 %.2f p95 %.2f p99 %.2f | drawing took mean %.2f p95 %.2f | done after the "
+        "Present call: mean %.2f p50 %.2f p95 %.2f | neural/other 3D work running (every 7th frame, n %llu): %.0f%% of the "
+        "waiting, %.0f%% of the drawing; waits of 0.5 ms+ with it running %llu (mean %.2f), without %llu (mean %.2f) | "
+        "probe cost avg %.3f ms, max %.3f, %llu call(s) (ms, per slot: wait mean/p95, ready gap mean/sd, send gap mean, "
+        "done after call mean):",
+        g_pq_high.load(std::memory_order_relaxed) ? "HIGH priority (PQ1)" : "normal priority", ng + 1u, p.frames,
+        s_pd_missing, s_pd_dropped, s_pd_backlog, p.odd,
+        p.send_gap.mean(), p.send_gap.sd(), 100.0 * p.send_gap.within(1.0), q(p.send_gap, .05), q(p.send_gap, .25),
+        q(p.send_gap, .5), q(p.send_gap, .75), q(p.send_gap, .95),
+        p.ready_gap.mean(), p.ready_gap.sd(), 100.0 * p.ready_gap.within(1.0), q(p.ready_gap, .05), q(p.ready_gap, .25),
+        q(p.ready_gap, .5), q(p.ready_gap, .75), q(p.ready_gap, .95),
+        p.wait.mean(), q(p.wait, .5), q(p.wait, .95), q(p.wait, .99), p.draw.mean(), q(p.draw, .95),
+        p.after_call.mean(), q(p.after_call, .5), q(p.after_call, .95),
+        p.ov_n, ow, od, p.wait_nr_busy.n, p.wait_nr_busy.mean(), p.wait_nr_idle.n, p.wait_nr_idle.mean(),
+        s_pd_cost_n ? s_pd_cost_ms / (double)s_pd_cost_n : 0.0, s_pd_cost_max, s_pd_cost_n);
+    // Slots in the sweep's order: gen1, gen2, ..., then real; then frames outside groups.
+    for (unsigned k = 0; k <= ng && k < mgpu::pace_probe::MAX_SLOTS && n > 0 && n < (int)sizeof pl - 200; ++k)
+    {
+        const unsigned j = (k == ng) ? 0u : k + 1u;
+        const mgpu::pace_probe::slot_acc &a = p.sl[j];
+        if (a.wait.n == 0) continue;
+        n += snprintf(pl + n, sizeof pl - (size_t)n, " | %s%u wait %.2f/%.2f, ready gap %.2f/%.2f, send gap %.2f, after call %.2f",
+                      j == 0 ? "real" : "gen", j == 0 ? 0u : j, a.wait.mean(), a.wait.quantile(.95), a.ready_gap.mean(),
+                      a.ready_gap.sd(), a.send_gap.mean(), a.after_call.mean());
+    }
+    mgpu::diag::info(pl);
+    // LR133: the neural stage's lists against the sends.
+    if (p.nr_n == 0) return;
+    char nl[2400];
+    const double nn = (double)p.nr_n, fr = p.frames ? (double)p.frames : 1.0;
+    int m = snprintf(nl, sizeof nl,
+        "[MGPU][PD1] neural-stage lists vs the sends (LR133), last 30 s: %llu list(s) (unresolved %llu) | GPU time mean "
+        "%.2f p50 %.2f p95 %.2f | started on the GPU after their submit: mean %.2f p95 %.2f | GPU start after the previous "
+        "Present call: p25 %.2f p50 %.2f p75 %.2f | before the next: p25 %.2f p50 %.2f p75 %.2f | window between those "
+        "two sends: mean %.2f | a drawing was submitted while it ran: %.0f%% of lists | would fit between two sends "
+        "(with %.2f ms for the drawing): %.0f%% | drawings submitted while a neural list ran: %.0f%% (left to run then: "
+        "mean %.2f p50 %.2f p95 %.2f); a neural list started ahead of a drawing already submitted: %llu (%.1f%%) | the "
+        "next send after a list's start was (share of lists), and per slot the share of its drawings submitted while one "
+        "ran / time left:",
+        p.nr_n, s_pd_nr_stale, p.nr_dur.mean(), p.nr_dur.quantile(.5), p.nr_dur.quantile(.95), p.nr_start_delay.mean(),
+        p.nr_start_delay.quantile(.95), p.nr_since_send.quantile(.25), p.nr_since_send.quantile(.5),
+        p.nr_since_send.quantile(.75), p.nr_until_send.quantile(.25), p.nr_until_send.quantile(.5),
+        p.nr_until_send.quantile(.75), p.nr_window.mean(), 100.0 * (double)p.nr_hit / nn,
+        p.draw.n ? p.draw.mean() : 1.0, 100.0 * (double)p.nr_fits / nn, 100.0 * (double)p.draws_nr_running / fr,
+        p.nr_left.mean(), p.nr_left.quantile(.5), p.nr_left.quantile(.95), p.draws_nr_jumped,
+        100.0 * (double)p.draws_nr_jumped / fr);
+    for (unsigned k = 0; k <= ng && k < mgpu::pace_probe::MAX_SLOTS && m > 0 && m < (int)sizeof nl - 160; ++k)
+    {
+        const unsigned j = (k == ng) ? 0u : k + 1u;
+        const mgpu::pace_probe::slot_acc &a = p.sl[j];
+        if (a.wait.n == 0) continue;
+        m += snprintf(nl + m, sizeof nl - (size_t)m, " | %s%u next %.0f%%, drawn into it %.0f%% / %.2f",
+                      j == 0 ? "real" : "gen", j == 0 ? 0u : j, 100.0 * (double)a.nr_next / nn,
+                      100.0 * (double)a.nr_running / (double)a.wait.n, a.nr_left.mean());
+    }
+    mgpu::diag::info(nl);
+}
 
 // ---- FC1: the even frame clock (FGClock=1; dynamic multiplier, NVIDIA FG) ----
 // See fg_clock.hpp. Off by default; live from the panel.
@@ -22864,6 +24608,179 @@ static void fc_wait_until(double qpc)
     }
 }
 
+// ---- LR156-psc9 (CU1): FGCushion=1 - a cushion for fixed multipliers (present thread only) ----
+// Each group's frames are timed from its hand-off, so a late hand-off (a slow copy onto the neural
+// card, the 6-frame stumble) reaches the screen. The game releases frames on a very even clock
+// (PS2: sd 0.03 ms), so CU1 starts each group at the game's release time + the usual hand-off delay
+// + a cushion (FGCushionMs, default 4, at most 40% of a real frame). A hand-off up to that much late
+// is hidden; the price is the cushion in latency. The usual delay is followed slowly (1/32 a group,
+// each step at most 2 ms), so a late group barely moves it. Never earlier than the hand-off. Fixed
+// multipliers only - the dynamic multiplier's even clock (FGClock=1) has its own cushion.
+static std::atomic<int> g_cu_on{-1}, g_cu_ms{-1};
+static double s_cu_base = 0.0;            // usual hand-off delay after the game's release, QPC ticks
+static unsigned long long s_cu_prev_cap = 0;
+static unsigned s_cu_ng = 0;
+static bool s_cu_have = false;
+static unsigned long long s_cu_groups = 0, s_cu_held = 0, s_cu_late = 0, s_cu_restarts = 0;
+static double s_cu_hold_ms = 0.0, s_cu_late_ms = 0.0, s_cu_late_max = 0.0, s_cu_used_ms = 0.0;
+// LR156-psc10 (CU2): FGCushion=2 - automatic. Watches the hand-offs and turns the cushion on for the rest
+// of the launch only when the 6-frame stumble shows: 40 or more groups in a 10 s window handed off 2 ms or
+// more after the usual time, in two windows in a row. "Late" is PS2's measure: a hand-off gap 2 ms+ longer
+// than the game's release gap (the game releases on an even clock, so that is this group's hand-off delay
+// minus the previous group's). PS2 counted: good launches 2-35 per 30 s, bad launches 220-550 per 30 s.
+static bool s_cu_live = false;
+static double s_cu_prev_d = 0.0;
+static unsigned long long s_cu_wt0 = 0, s_cu_wn = 0, s_cu_wlate = 0, s_cu_wlate30 = 0, s_cu_wgroups30 = 0;
+static unsigned s_cu_whits = 0;
+
+static void cu1_wait_until(long long target, long long qpf)
+{
+    const long long spin = (long long)(0.7 * (double)qpf / 1000.0);
+    LARGE_INTEGER n{};
+    QueryPerformanceCounter(&n);
+    if (target - n.QuadPart > spin) fc_wait_until((double)(target - spin));
+    for (;;)
+    {
+        QueryPerformanceCounter(&n);
+        if (n.QuadPart >= target) break;
+        YieldProcessor();
+    }
+}
+
+static void cu1_hold(fg_job &job, unsigned ng)
+{
+    int on = g_cu_on.load(std::memory_order_relaxed);
+    if (on < 0)
+    {
+        on = ui_ini_read("FGCushion", 0);   // LR156-psc10: 2 = automatic (CU2)
+        if (on < 0 || on > 2) on = 0;
+        int ms = ui_ini_read("FGCushionMs", 4);
+        if (ms < 1) ms = 1;
+        if (ms > 10) ms = 10;
+        g_cu_ms.store(ms, std::memory_order_relaxed);
+        g_cu_on.store(on, std::memory_order_relaxed);
+        if (on == 1)
+        {
+            char l[300];
+            snprintf(l, sizeof l, "[MGPU][CU1] FGCushion=1 (experiment): frame generation groups start on the game's own "
+                     "clock, %d ms behind the usual hand-off (at most 40%% of a real frame). A [MGPU][CU1] line every "
+                     "30 s.", ms);
+            mgpu::diag::info(l);
+        }
+        else if (on == 2)
+        {
+            char l[360];
+            snprintf(l, sizeof l, "[MGPU][CU2] FGCushion=2 (automatic, experiment): watching the hand-offs. The %d ms "
+                     "cushion turns on for the rest of this launch only if 40 or more groups in 10 s are handed off 2 ms+ "
+                     "late, twice in a row (the 6-frame stumble). A [MGPU][CU2] line every 30 s.", ms);
+            mgpu::diag::info(l);
+        }
+        else mgpu::diag::info("[MGPU][CU1] FGCushion=0 (off): each group is timed from its hand-off.");
+    }
+    if (on != 1 && on != 2) return;
+    LARGE_INTEGER fq{};
+    QueryPerformanceFrequency(&fq);
+    if (fq.QuadPart <= 0 || job.cap_qpc == 0ull || job.t0.QuadPart <= 0) { s_cu_have = false; return; }
+    const double qms = (double)fq.QuadPart / 1000.0;
+    const unsigned long long cap = job.cap_qpc;
+    const double d = (double)job.t0.QuadPart - (double)cap;   // this group's hand-off delay
+    ++s_cu_groups;
+    if (!s_cu_have || ng != s_cu_ng || cap <= s_cu_prev_cap || cap - s_cu_prev_cap > (unsigned long long)fq.QuadPart / 5ull ||
+        d < 0.0 || d > 500.0 * qms)
+    {
+        s_cu_have = (d >= 0.0 && d <= 500.0 * qms);
+        s_cu_base = d;
+        s_cu_prev_d = d;                                  // LR156-psc10 (CU2): the watch starts over too
+        s_cu_wt0 = 0; s_cu_wn = s_cu_wlate = 0; s_cu_whits = 0;
+        s_cu_ng = ng;
+        s_cu_prev_cap = cap;
+        ++s_cu_restarts;
+        return;
+    }
+    const double span = (double)(cap - s_cu_prev_cap);
+    s_cu_prev_cap = cap;
+    double c = (double)g_cu_ms.load(std::memory_order_relaxed) * qms;
+    if (c > 0.4 * span) c = 0.4 * span;
+    s_cu_used_ms = c / qms;
+    const double target = (double)cap + s_cu_base + c;
+    double e = d - s_cu_base;   // follow the usual delay slowly
+    if (e > 2.0 * qms) e = 2.0 * qms;
+    if (e < -2.0 * qms) e = -2.0 * qms;
+    s_cu_base += e / 32.0;
+    if (on == 2)   // LR156-psc10 (CU2): the watch
+    {
+        const double we = d - s_cu_prev_d;   // this hand-off gap minus the game's release gap
+        s_cu_prev_d = d;
+        ++s_cu_wn; ++s_cu_wgroups30;
+        if (we > 2.0 * qms) { ++s_cu_wlate; ++s_cu_wlate30; }
+        if (s_cu_wt0 == 0) s_cu_wt0 = cap;
+        if (cap - s_cu_wt0 >= (unsigned long long)fq.QuadPart * 10ull)
+        {
+            if (s_cu_wlate >= 40ull) ++s_cu_whits; else s_cu_whits = 0;
+            if (!s_cu_live && s_cu_whits >= 2u)
+            {
+                s_cu_live = true;
+                char l[360];
+                snprintf(l, sizeof l, "[MGPU][CU2] AUTOMATIC CUSHION ON for the rest of this launch: %llu of %llu groups "
+                         "in the last 10 s were handed off 2 ms+ late, after the same in the 10 s before (the 6-frame "
+                         "stumble). Each group now starts %d ms behind the usual hand-off.",
+                         s_cu_wlate, s_cu_wn, g_cu_ms.load(std::memory_order_relaxed));
+                mgpu::diag::warn(l);
+            }
+            s_cu_wt0 = cap; s_cu_wn = s_cu_wlate = 0;
+        }
+        if (!s_cu_live) return;   // watching only: the group is shown as handed off
+    }
+    if ((double)job.t0.QuadPart >= target)
+    {
+        ++s_cu_late;   // the hand-off came after its slot: shown at once, as without CU1
+        const double lm = ((double)job.t0.QuadPart - target) / qms;
+        s_cu_late_ms += lm;
+        if (lm > s_cu_late_max) s_cu_late_max = lm;
+        return;
+    }
+    LARGE_INTEGER now{};
+    QueryPerformanceCounter(&now);
+    if (target - (double)now.QuadPart > 15.0 * qms) { s_cu_have = false; return; }   // never a long sleep
+    if (target > (double)now.QuadPart) cu1_wait_until((long long)target, (long long)fq.QuadPart);
+    s_cu_hold_ms += (target - (double)job.t0.QuadPart) / qms;
+    ++s_cu_held;
+    job.t0.QuadPart = (LONGLONG)target;   // the group's frames are timed from its slot
+}
+
+static void cu1_report()
+{
+    const int on = g_cu_on.load(std::memory_order_relaxed);
+    if (on != 1 && on != 2) return;
+    if (on == 2 && !s_cu_live)   // LR156-psc10 (CU2): watching
+    {
+        char w[360];
+        snprintf(w, sizeof w, "[MGPU][CU2] automatic cushion: watching (off), last 30 s: %llu group(s), %llu handed off "
+                 "2 ms+ late (turns on at 40+ in 10 s, twice in a row).", s_cu_wgroups30, s_cu_wlate30);
+        mgpu::diag::info(w);
+        s_cu_wgroups30 = s_cu_wlate30 = 0;
+        s_cu_groups = s_cu_held = s_cu_late = s_cu_restarts = 0;
+        s_cu_hold_ms = s_cu_late_ms = s_cu_late_max = 0.0;
+        return;
+    }
+    s_cu_wgroups30 = s_cu_wlate30 = 0;
+    LARGE_INTEGER fq{};
+    QueryPerformanceFrequency(&fq);
+    const double qms = fq.QuadPart > 0 ? (double)fq.QuadPart / 1000.0 : 1.0;
+    char l[600];
+    snprintf(l, sizeof l, "[MGPU][%s] FGCushion=%d%s, last 30 s: %llu group(s); %llu held for their slot (%.2f ms on "
+             "average); %llu hand-off(s) came after their slot - shown at once, %.2f ms late on average, %.2f at most "
+             "(these still reach the screen); %llu restart(s) (a pause, a frame-rate or multiplier change). Cushion "
+             "%.2f ms, usual hand-off %.2f ms after the game's release.",
+             on == 2 ? "CU2" : "CU1", on, on == 2 ? " (automatic, ON)" : "",
+             s_cu_groups, s_cu_held, s_cu_held ? s_cu_hold_ms / (double)s_cu_held : 0.0, s_cu_late,
+             s_cu_late ? s_cu_late_ms / (double)s_cu_late : 0.0, s_cu_late_max, s_cu_restarts, s_cu_used_ms,
+             s_cu_base / qms);
+    mgpu::diag::info(l);
+    s_cu_groups = s_cu_held = s_cu_late = s_cu_restarts = 0;
+    s_cu_hold_ms = s_cu_late_ms = s_cu_late_max = 0.0;
+}
+
 
 // ---- FD1: why shown frames go missing (read-only, present thread only) ----
 // The 2026-11-08 13:27 gunfight showed 165 of 180 fps with ~35 gaps of one
@@ -22885,6 +24802,7 @@ struct fd_stats
     double arrive_max = 0.0;
     unsigned shown = 0, fw_on = 0;
     unsigned long long jobs_dropped0 = 0;
+    double step_ms = 0.0;             // LR152: this pair's expected gap between shown frames (0 = unknown)
 };
 static fd_stats g_fd;
 // DR5: running totals the resolution controller reads from its own thread -
@@ -22906,6 +24824,14 @@ static void fd_pair(double wait_ms, const fg_job &job)
     g_fd.first = true;
     g_fd.wait_ms = wait_ms;
     g_fd.real_only = (job.gen == nullptr && job.real != nullptr);
+    // LR152: the gap this pair's frames should have - the real-frame time over the
+    // frames it carries (any generator and multiplier, VFG included).
+    {
+        unsigned n = (job.real != nullptr ? 1u : 0u) + (job.gen != nullptr ? 1u : 0u);
+        for (unsigned e = 0; e < stream_state::FG_MAX_EXTRA; ++e) n += job.genx[e] != nullptr ? 1u : 0u;
+        const double ema = g_fg_ema_ms.load(std::memory_order_relaxed);
+        g_fd.step_ms = (n > 0u && ema > 0.0) ? ema / (double)n : 0.0;
+    }
     ++g_fd.pairs;
     if (g_fd.real_only) ++g_fd.p_nogen;
     g_fd_tot_pairs.fetch_add(1, std::memory_order_relaxed);                       // DR5
@@ -22929,11 +24855,15 @@ static void fd_shown(long long t0)
     ++g_fd.shown;
     if (mgpu::framewarp::enabled() && mgpu::framewarp::camera_live()) ++g_fd.fw_on;
     const int target = dyn_target_now();
-    if (g_fd.last_present != 0 && target > 0)
+    // LR152: a hitch is a gap over twice the gap this pair's frames should have.
+    // It was twice the FGDynTarget gap whatever ran: with an output rate under half
+    // that target (VFG 2x at 42 fps = 84, target 175) nearly every frame counted.
+    const double hitch_ms = g_fd.step_ms > 0.0 ? 2.0 * g_fd.step_ms : (target > 0 ? 2.0 * 1000.0 / (double)target : 0.0);
+    if (g_fd.last_present != 0 && hitch_ms > 0.0)
     {
         const double gap = fd_ms(now, g_fd.last_present);
         const double call = fd_ms(now, t0);
-        if (gap < 200.0 && gap > 2.0 * 1000.0 / (double)target)
+        if (gap < 200.0 && gap > hitch_ms)
         {
             ++g_fd.hits;
             if (gap > g_fd.h_max) g_fd.h_max = gap;
@@ -23008,6 +24938,12 @@ static void fg_present_thread_main()
     // LR111: known as the present thread for as long as this function runs.
     g_fgp_tid.store(GetCurrentThreadId(), std::memory_order_release);
     struct tid_clear { ~tid_clear() { g_fgp_tid.store(0, std::memory_order_release); } } tid_guard;
+    s_fp1.reset(); s_fp1_pairs = s_fp1_pairs_on = 0; s_fp1_off_sum = 0.0;   // LR125 (FP1): a fresh estimate per run
+    fp2_reset(); s_fp2_ng = 0; s_fp2_prev_end = 0;                           // LR126 (FP2)
+    fp5_set_tuning(g_fp5_tuning.load(std::memory_order_relaxed));
+    s_fp5.reset(0); s_fp5_mode = g_fp5_on.load(std::memory_order_relaxed);   // LR128 (FP5)
+    pd_reset();                                                               // LR131 (PD1)
+    s_fp5_q = fp5_query_cost{}; t_pf_chain_new = false; t_pf_sc_last = nullptr; t_pf_pc_last = 0;   // LR129 (FP5)
 
     // DMF5: the FGGlobalPace experiment (PERF1, one fixed output clock across
     // pairs) was retired - measured (518462e3) 208-303 clock rebases per 30 s at
@@ -23041,6 +24977,187 @@ static void fg_present_thread_main()
                      dyn_on_now());
             mgpu::diag::info(line);
             perf1_log_at = perf1_now;
+            // LR125 (FP1): the first in-between frame's slot, every 30 s while pairs run off the even clock.
+            if (s_fp1_pairs != 0)
+            {
+                char fl[400];
+                snprintf(fl, sizeof fl, "[MGPU][FP1] first in-between frame on the timetable %s: %llu pair(s), %llu with "
+                         "the offset, offset %.2f ms average | hand-off to first frame %.2f ms (spread %.2f) | late "
+                         "hand-offs %llu (all time).",
+                         g_fp1_on.load(std::memory_order_relaxed) != 0 ? "ON" : "OFF (LR124 timing)",
+                         s_fp1_pairs, s_fp1_pairs_on, s_fp1_pairs_on ? s_fp1_off_sum / (double)s_fp1_pairs_on : 0.0,
+                         s_fp1.mean, s_fp1.dev, s_fp1.late);
+                mgpu::diag::info(fl);
+                s_fp1_pairs = s_fp1_pairs_on = 0; s_fp1_off_sum = 0.0;
+            }
+            // LR126 (FP2): where each slot's gap went, last 30 s.
+            if (s_fp2_ng != 0 && s_fp2[0].n != 0)
+            {
+                char pl[1400];
+                const unsigned long long h = g_fp4_holds.exchange(0ull), hto = g_fp4_timeouts.exchange(0ull),
+                                         hus = g_fp4_hold_us.exchange(0ull);
+                int n = snprintf(pl, sizeof pl, "[MGPU][FP2] per slot, %ux, last 30 s, precise waits %s, first-frame hold %s "
+                                 "(%llu holds, %.2f ms average, %llu at the cap) (ms: gap = started late vs its slot "
+                                 "+ waits + Present call + drawing; NR = share of frames shown while the neural card ran the "
+                                 "next frame's list):", s_fp2_ng + 1u,
+                                 g_fp3_on.load(std::memory_order_relaxed) ? "ON" : "off",
+                                 g_fp4_on.load(std::memory_order_relaxed) ? "ON" : "off",
+                                 h, h ? (double)hus / 1000.0 / (double)h : 0.0, hto);
+                for (unsigned k = 0; k <= s_fp2_ng && n > 0 && n < (int)sizeof pl - 160; ++k)
+                {
+                    const unsigned j = (k == s_fp2_ng) ? 0u : k + 1u;   // gen1, gen2, ..., then real (the sweep's order)
+                    const fp2_slot &a = s_fp2[j];
+                    if (a.n == 0) continue;
+                    const double d = (double)a.n;
+                    n += snprintf(pl + n, sizeof pl - (size_t)n, " | %s%u gap %.2f: late %.2f, queue wait %.2f, slot wait "
+                                  "%.2f, Present %.2f, draw %.2f, NR %.0f%%",
+                                  j == 0 ? "real" : "gen", j == 0 ? 0u : j, a.gap / d, a.late / d, a.lat / d, a.slotw / d,
+                                  a.call / d, a.rec / d, 100.0 * (double)a.nr_busy / d);
+                }
+                mgpu::diag::info(pl);
+                fp2_reset();
+            }
+            // LR135 (NG1): the neural gate's holds, last 30 s.
+            if (g_ng1_on.load(std::memory_order_relaxed) != 0)
+            {
+                const unsigned long long h = g_ng1_holds.exchange(0ull), hto = g_ng1_timeouts.exchange(0ull),
+                                         hus = g_ng1_hold_us.exchange(0ull), hn = g_ng1_none.exchange(0ull);
+                char gl[400];
+                snprintf(gl, sizeof gl, "[MGPU][NG1] neural gate, last 30 s: %llu hold(s), average %.2f ms, %llu at the cap "
+                         "(the last in-between frame was not out in time - the job went anyway), %llu hand-off(s) without "
+                         "in-between frames or on the even clock (no hold).",
+                         h, h ? (double)hus / 1000.0 / (double)h : 0.0, hto, hn);
+                mgpu::diag::info(gl);
+            }
+            // LR136 (GL1): the advance's window.
+            if (g_gl_on.load(std::memory_order_relaxed) != 0 && s_gl.groups != 0)
+            {
+                char gl[600];
+                snprintf(gl, sizeof gl, "[MGPU][GL1] last in-between frame advance, last 30 s: now %.2f ms, average %.2f, "
+                         "max %.2f, at the limit %llu of %llu group(s) | neural job start after that frame's Present call: "
+                         "median %.2f (range %.2f to %.2f) over the last %u, %llu job(s) measured, %llu started BEFORE it "
+                         "(%.0f%%), %llu with no such frame near | target: start at least 1 ms after it.",
+                         s_gl.adv, s_gl.groups ? s_gl.adv_sum / (double)s_gl.groups : 0.0, s_gl.adv_max, s_gl.at_max,
+                         s_gl.groups, s_gl.n ? s_gl.median() : 0.0, s_gl.x_lo, s_gl.x_hi, s_gl.n, s_gl.samples, s_gl.before,
+                         s_gl.samples ? 100.0 * (double)s_gl.before / (double)s_gl.samples : 0.0, s_gl_nores);
+                mgpu::diag::info(gl);
+                s_gl.clear_window(); s_gl_nores = 0;
+            }
+            // LR131 (PD1): the pacing probe's window, every 30 s while it is on.
+            if (g_pd_on.load(std::memory_order_relaxed) != 0)
+            {
+                pd_collect();
+                pd_log(s_fp2_ng);
+                if (g_pd_on.load(std::memory_order_relaxed) >= 2) pd2_log(s_fp2_ng);   // LR151 (PD2)
+                pd2_clear();
+                s_pd.clear_window();
+                s_pd_missing = s_pd_backlog = 0; s_pd_cost_n = 0; s_pd_cost_ms = s_pd_cost_max = 0.0;
+                s_pd_nr_stale = 0;   // LR133
+                unsigned long long d = 0;
+                (void)mgpu::gputime::take_tagged(nullptr, 0, &d);
+                s_pd_dropped_base = d; s_pd_dropped = 0;
+            }
+            // LR137 (FP6): the padding, per slot (in-between frames 1..n, then the real frame).
+            if (g_fp6_on.load(std::memory_order_relaxed) != 0 && s_fp6.ng != 0)
+            {
+                char pl[1200];
+                int o = snprintf(pl, sizeof pl, "[MGPU][FP6] padding from GPU-ready times, %ux (cap %.2f ms): held back by",
+                                 s_fp6.ng + 1u, mgpu::fg_trim::state::cap_for(s_gl_step, s_fp6_p));
+                for (unsigned i = 0; i <= s_fp6.ng && i < mgpu::fg_trim::MAX_SLOTS && o > 0 && o < (int)sizeof pl; ++i)
+                {
+                    char nm[12];
+                    if (i < s_fp6.ng) snprintf(nm, sizeof nm, "gen%u", i + 1u); else snprintf(nm, sizeof nm, "real");
+                    o += snprintf(pl + o, sizeof pl - (size_t)o, " %s %.2f ms (late by %+.2f)", nm,
+                                  s_fp6.applied(i, s_gl_step, s_fp6_p), s_fp6.last_r[i]);
+                }
+                if (o > 0 && o < (int)sizeof pl)
+                    snprintf(pl + o, sizeof pl - (size_t)o, " | since start: %llu samples, %llu updates, %llu spikes "
+                             "ignored, %llu out of range, %llu regime change(s), %llu pause(s), %llu loss(es).",
+                             s_fp6_fed, s_fp6.updates, s_fp6.spikes, s_fp6.range, s_fp6.disc_jump, s_fp6.disc_gap,
+                             s_fp6.lost_events);
+                mgpu::diag::info(pl);
+            }
+            // LR137 (DR9): the evenness readings of the last 30 s.
+            if (g_dr9_on.load(std::memory_order_relaxed) != 0)
+            {
+                char dl[600];
+                const int cur9 = g_dr_pct_x10.load(std::memory_order_relaxed);
+                if (s_dr9_n_read > 0)
+                    snprintf(dl, sizeof dl, "[MGPU][DR9] evenness, last 30 s: %llu reading(s), average %.0f%% of frames "
+                             "ready within 1 ms (lowest %.0f%%, highest %.0f%%), %llu uneven (<%.0f%%), %llu even "
+                             "(>=%.0f%%); random spikes ignored so far %llu; NR now %.1f%%, DR9 steps down %d, "
+                             "give-ups %d.", s_dr9_n_read, 100.0 * s_dr9_sum / (double)s_dr9_n_read, 100.0 * s_dr9_lo,
+                             100.0 * s_dr9_hi, s_dr9_n_bad, 100.0 * s_dr9_p.bad, s_dr9_n_good, 100.0 * s_dr9_p.good,
+                             g_dr9_spikes.load(std::memory_order_relaxed), cur9 / 10.0,
+                             g_dr9_downs.load(std::memory_order_relaxed), g_dr9_restores.load(std::memory_order_relaxed));
+                else
+                    snprintf(dl, sizeof dl, "[MGPU][DR9] evenness, last 30 s: no reading (frame generation off, the even "
+                             "clock, or too few frames). NR now %.1f%%.", cur9 / 10.0);
+                mgpu::diag::info(dl);
+                s_dr9_n_read = s_dr9_n_bad = s_dr9_n_good = 0; s_dr9_sum = 0.0; s_dr9_lo = 2.0; s_dr9_hi = -1.0;
+            }
+            // LR138 (VF1/VF2): what VFG did in the last 30 s.
+            if (ui_frame_gen() == 5 || g_vfg_fb_on.load(std::memory_order_relaxed) != 0)
+            {
+                const mgpu::vfg::counters c = mgpu::vfg::take_counters();
+                const unsigned long long nr = g_vfg_not_ready.exchange(0ull, std::memory_order_relaxed);
+                const mgpu::vfg::status st = mgpu::vfg::state();
+                const char *sts = st == mgpu::vfg::status::ready ? "ready" : st == mgpu::vfg::status::preparing
+                                  ? "PREPARING (the first time for a size and quality can take minutes)"
+                                  : st == mgpu::vfg::status::failed ? "FAILED" : "not started";
+                char vl[1200];
+                int o = snprintf(vl, sizeof vl, "[MGPU][VFG] last 30 s: %s | %llu group(s), %llu in-between frame(s), "
+                                 "VFG time per group avg %.2f ms, max %.2f (CUDA, wall clock) | %llu failed | %llu frame(s) "
+                                 "before VFG was ready",
+                                 sts, c.groups, c.frames, c.groups ? c.ms_sum / (double)c.groups : 0.0, c.ms_max,
+                                 c.failed, nr);
+                if (g_vfg_fb_on.load(std::memory_order_relaxed) != 0 && o > 0 && o < (int)sizeof vl)
+                    o += snprintf(vl + o, sizeof vl - (size_t)o, " | fallback: %s now, stood in %llu time(s), handed back "
+                                  "%llu", g_vfg_fb_active.load(std::memory_order_relaxed) ? "STANDING IN" : "waiting",
+                                  g_vfg_fb_on_n.load(std::memory_order_relaxed), g_vfg_fb_off_n.load(std::memory_order_relaxed));
+                if (o > 0 && o < (int)sizeof vl)   // LR139 (VF3): what happened to VFG's GPU objects
+                    o += snprintf(vl + o, sizeof vl - (size_t)o, " | since start: %llu preparation(s), %llu freed, %llu kept "
+                                  "(not confirmed idle), %llu taken out of service", c.builds, c.released, c.kept, c.poisoned);
+                if (o > 0 && o < (int)sizeof vl)   // LR144 (VF6)
+                {
+                    const int hk = g_vfg_hud.load(std::memory_order_relaxed);
+                    const unsigned long long hg = mgpu::vfg_hud::take_groups();
+                    const std::string hws = mgpu::vfg_hud::why();   // LR149: a copy
+                    const char *hw = hws.c_str();
+                    if (hk == 0) o += snprintf(vl + o, sizeof vl - (size_t)o, " | HUD-keep off (VFGHudKeep=0)");
+                    else o += snprintf(vl + o, sizeof vl - (size_t)o, " | HUD-keep%s: %llu group(s) masked%s%s",
+                                       hk == 2 ? " (tinted, VFGHudKeep=2)" : "", hg, hw[0] != '\0' ? " - NOT AVAILABLE: " : "", hw);
+                }
+                if (st == mgpu::vfg::status::failed && o > 0 && o < (int)sizeof vl)
+                    snprintf(vl + o, sizeof vl - (size_t)o, " | why: %s", mgpu::vfg::why().c_str());   // LR139: a copy
+                mgpu::diag::info(vl);
+            }
+            // LR128 (FP5): what the screen saw, by slot, last 30 s (FGScreenTrim 1 or 2).
+            if (s_fp5_mode != 0 && s_fp5.ng != 0 && s_fp5.presents != 0)
+            {
+                char tl[1600];
+                const mgpu::fg_trim::state &t = s_fp5;
+                const double qn = s_fp5_q.n ? (double)s_fp5_q.n : 1.0;
+                int n = snprintf(tl, sizeof tl, "[MGPU][FP5] screen trim %s (FGScreenTrim=%d), %ux, last 30 s: Windows "
+                                 "reported %llu of %llu frames on screen (no report %llu, DISJOINT %llu, not matched %llu, "
+                                 "out of range %llu), %llu update(s); timing dropped: pause %llu, step change %llu, latency "
+                                 "jump %llu, new swap chain %llu; measurement lost %llu time(s), restarted %llu%s; queries "
+                                 "avg %.3f + %.3f ms (present count + statistics), max %.3f, over 0.5 ms %llu of %llu "
+                                 "(ms: screen gap = from the frame before on screen; to screen = from the slot's planned "
+                                 "time; moved = the slot's present time shifted by, as used now):",
+                                 s_fp5_mode == 2 ? "ON" : "measuring only", s_fp5_mode, t.ng + 1u, t.matched, t.presents,
+                                 t.nostat, t.disjoint, t.stale, t.range, t.updates, t.disc_gap, t.disc_step, t.disc_jump,
+                                 t.chains, t.lost_events, t.restarts, t.lost ? " - LOST NOW, offsets fading to 0" : "",
+                                 s_fp5_q.lpc_ms / qn, s_fp5_q.fs_ms / qn, s_fp5_q.max_ms, s_fp5_q.over, s_fp5_q.n);
+                const double st_now = t.samp_step > 0.0 ? t.samp_step : 0.0;
+                for (unsigned k = 0; k <= t.ng && n > 0 && n < (int)sizeof tl - 120; ++k)
+                    n += snprintf(tl + n, sizeof tl - (size_t)n, " | %s%u screen gap %.2f, to screen %.2f, moved %+.2f",
+                                  k == t.ng ? "real" : "gen", k == t.ng ? 0u : k + 1u, t.screen_gap(k), t.last_r[k],
+                                  st_now > 0.0 ? t.applied(k, st_now, s_fp5_p) : t.offset(k));
+                mgpu::diag::info(tl);
+                s_fp5.clear_counts();
+                s_fp5_q = fp5_query_cost{};
+            }
             // FC1: how even the shown frames were, and what the clock did.
             if (g_fcs.n > 0 && dyn_on_now() != 0)
             {
@@ -23062,6 +25179,7 @@ static void fg_present_thread_main()
                              mean, sd, mean > 0 ? 100.0 * sd / mean : 0.0, g_fcs.mx);
                 mgpu::diag::info(fl);
             }
+            cu1_report();   // LR156-psc9 (CU1)
             g_fcs.n = g_fcs.sum = g_fcs.sq = g_fcs.mx = 0;
             g_fc.clear_counts();
         }
@@ -23095,7 +25213,7 @@ static void fg_present_thread_main()
                 ok = mgpu::fg_clock::run_pair(
                     g_fc, (double)fq.QuadPart / (double)target, (double)job.t0.QuadPart, (double)span, c, M,
                     [] { LARGE_INTEGER n{}; QueryPerformanceCounter(&n); return (double)n.QuadPart; },
-                    [](double until) { fc_wait_until(until); },
+                    [](double until) { cad_due_qpc((long long)until); fc_wait_until(until); },   // LR153 (CAD1)
                     [&](unsigned j, double) -> bool {
                         const bool real = (j == real_i);
                         t_fg_src = fr[j];
@@ -23105,6 +25223,7 @@ static void fg_present_thread_main()
                         t_fg_content = real ? job.cap_qpc : (unsigned long long)c[j];   // FW1: the scene time of this frame
                         const long long fd_t0 = fd_qpc();   // FD1
                         const bool pok = present_frame(job.r, job.g, job.b);
+                        cad_due_clear();   // LR153 (CAD1)
                         if (pok) fd_shown(fd_t0);
                         t_fg_content = 0; t_fg_cap = 0; t_fg_is_gen = false; t_fg_src = nullptr;
                         if (t_present_fv > fv) fv = t_present_fv;
@@ -23123,7 +25242,12 @@ static void fg_present_thread_main()
                 clock_done = true;
             }
         }
+        ps2_note(job.cap_qpc, job.seen_qpc, (long long)job.t0.QuadPart, job.slot, job.ne_start, job.ne_rec);   // LR156-psc2 (PS2): once a group
         if (!clock_done) g_fc.reset();   // the next clocked pair starts a fresh grid
+        double fp2_real_due = -1.0;      // LR126 (FP2): the real frame's slot time, when this group has in-between frames
+        double fp5_real_plan = 0.0, fp5_step = 0.0;   // LR128 (FP5): the real frame's planned time (no trim), the step
+        unsigned fp5_real_ng = 0;                     // LR128 (FP5): this group's in-between frames when measured, else 0
+        if (clock_done) s_fp2_prev_end = 0;   // LR126 (FP2): the even clock's frames are not in these sums
         if (!clock_done && job.gen != nullptr) ++g_fd.p_fallback;   // FD1
         if (!clock_done && job.gen != nullptr)
         {
@@ -23135,6 +25259,26 @@ static void fg_present_thread_main()
             unsigned ng = 1;
             while (ng < 1u + stream_state::FG_MAX_EXTRA && seq[ng] != nullptr) ++ng;
             const double step = job.half_ms * 2.0 / (double)(ng + 1u);
+            cu1_hold(job, ng);   // LR156-psc9 (CU1): FGCushion=1 - the group starts on the game's even clock, a cushion behind
+            // LR125 (FP1): frame 0 gets a slot of its own. Through LR124 it was shown
+            // as soon as this thread had the pair (t0 + its wake-up), every later
+            // frame at its slot - so the gap before frame 0 was long and the one
+            // after it short by the same amount. The timetable now moves by one
+            // offset (a cautious estimate of that wake-up, fg_first.hpp), so every
+            // gap is a step. Measured on every pair, on or off.
+            double fp1_off = 0.0;
+            {
+                LARGE_INTEGER qn{}, qf{};
+                QueryPerformanceCounter(&qn); QueryPerformanceFrequency(&qf);
+                if (qf.QuadPart > 0)
+                    s_fp1.add((double)(qn.QuadPart - job.t0.QuadPart) * 1000.0 / (double)qf.QuadPart, step, s_fp1_p);
+                ++s_fp1_pairs;
+                if (g_fp1_on.load(std::memory_order_relaxed) != 0)
+                {
+                    fp1_off = s_fp1.offset(step, s_fp1_p);
+                    if (fp1_off > 0.0) { ++s_fp1_pairs_on; s_fp1_off_sum += fp1_off; }
+                }
+            }
             // FW1: in-between frame i shows the scene at prev + (i+1)/(ng+1) of
             // the way from the previous real frame to this one.
             const unsigned long long cap = job.cap_qpc;
@@ -23144,17 +25288,52 @@ static void fg_present_thread_main()
                 LARGE_INTEGER fq{}; QueryPerformanceFrequency(&fq);
                 if (cap - s_fw_prev_cap < (unsigned long long)fq.QuadPart / 5ull) span = cap - s_fw_prev_cap;   // under 200 ms
             }
+            if (ng != s_fp2_ng) { fp2_reset(); s_fp2_ng = ng; }   // LR126 (FP2): sums per multiplier
+            // LR128 (FP5): measured (1) or measured and trimmed (2); a change, or another
+            // multiplier, starts the measurement afresh with no offsets.
+            const int fp5 = g_fp5_on.load(std::memory_order_relaxed);
+            if (fp5 != s_fp5_mode || (fp5 != 0 && s_fp5.ng != ng)) { s_fp5.reset(ng); s_fp5_mode = fp5; }
+            if (fp5 != 0)
+            {
+                const unsigned tuning = g_fp5_tuning.load(std::memory_order_relaxed);
+                if (tuning != s_fp5_tuning) { fp5_set_tuning(tuning); s_fp5.reset(ng); }
+            }
+            // LR129: drops samples taken under other timing (a pause, another step).
+            if (fp5 != 0) s_fp5.begin_group(ng, step, (double)job.t0.QuadPart / fp5_qpc_per_ms(), s_fp5_p);
+            // LR136 (GL1): a new group size starts the control over; the advance applies to the last
+            // in-between frame only, with 2 or more of them.
+            const bool gl_on = g_gl_on.load(std::memory_order_relaxed) != 0 && ng >= 2u;
+            // LR137 (FP6): padding from GPU-ready times - replaces FP5's trim while on.
+            const bool fp6_on = g_fp6_on.load(std::memory_order_relaxed) != 0;
+            if (fp6_on) s_fp6.begin_group(ng, step, (double)job.t0.QuadPart / fp5_qpc_per_ms(), s_fp6_p);
+            if (ng != s_gl_ng) { s_gl.restart(); s_gl_ng = ng; }
+            s_gl_step = step;
             for (unsigned i = 0; i < ng && ok; ++i)
             {
-                if (i > 0u) fg_wait_until(job.t0, step * (double)i);
+                double fp5_plan = mgpu::fg_first::due(i, step, fp1_off);
+                if (gl_on && i + 1u == ng && s_gl.adv > 0.0)
+                    fp5_plan = mgpu::gen_last::due_last(fp5_plan, mgpu::fg_first::due(i - 1u, step, fp1_off), step, s_gl.adv);
+                const double fp5_off = fp6_on ? s_fp6.applied(i, step, s_fp6_p)                   // LR137 (FP6)
+                                     : (fp5 == 2) ? s_fp5.applied(i, step, s_fp5_p) : 0.0;   // LR129: capped at use
+                cad_due_at(job.t0, fp5_plan + fp5_off);   // LR153 (CAD1)
+                if (i > 0u || fp1_off > 0.0 || fp5_off > 0.0) fg_wait_until(job.t0, fp5_plan + fp5_off);   // LR125, LR128
+                const long long fp2_a = fp2_qpc();   // LR126 (FP2)
                 t_fg_src = seq[i]; t_fg_rest = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                 t_fg_is_gen = true;
                 t_fg_content = (span == 0ull) ? cap
                              : (job.frac[i] > 0.0f) ? cap - span + (unsigned long long)((double)span * (double)job.frac[i])   // DMF5
                              : cap - span + span * (unsigned long long)(i + 1u) / (unsigned long long)(ng + 1u);
                 const long long fd_t0 = fd_qpc();   // FD1
+                t_pd_slot = i + 1u;                 // LR131 (PD1): in-between frame i+1
+                t_pd_t0 = job.t0.QuadPart; t_pd_plan = fp5_plan;   // LR137 (FP6): the plan, without the padding
                 ok = present_frame(job.r, job.g, job.b);
+                cad_due_clear();   // LR153 (CAD1)
+                t_pd_slot = mgpu::pace_probe::NO_SLOT;
                 if (ok) fd_shown(fd_t0);
+                if (ok) fp2_note(i + 1u, job.t0, fp5_plan + fp5_off, fp2_a, fp2_qpc());   // LR126 (FP2)
+                if (ok && fp5 != 0) fp5_after(i, job.t0, fp5_plan);                          // LR128 (FP5)
+                if (i == 0u) fp4_release(job.fp4_seq);   // LR127 (FP4): the first frame is out - the bridge may record
+                if (i + 1u == ng) ng1_release(job.fp4_seq);   // LR135 (NG1): the last in-between frame is out
                 t_fg_content = 0;
                 t_fg_is_gen = false;
                 t_fg_src = nullptr;
@@ -23167,7 +25346,14 @@ static void fg_present_thread_main()
                     g_fg_presented.fetch_add(1ull, std::memory_order_relaxed);
                 }
             }
-            if (ok) fg_wait_until(job.t0, step * (double)ng);
+            fp5_real_plan = mgpu::fg_first::due(ng, step, fp1_off);   // LR128 (FP5)
+            fp5_real_ng = (fp5 != 0) ? ng : 0u;
+            fp5_step = step;
+            const double fp5_real_off = fp6_on ? s_fp6.applied(ng, step, s_fp6_p)              // LR137 (FP6)
+                                      : (fp5 == 2) ? s_fp5.applied(ng, step, s_fp5_p) : 0.0;   // LR129: capped at use
+            if (ok) cad_due_at(job.t0, fp5_real_plan + fp5_real_off);   // LR153 (CAD1)
+            if (ok) fg_wait_until(job.t0, fp5_real_plan + fp5_real_off);   // LR125: the real frame, same offset; LR128: + its trim
+            fp2_real_due = fp5_real_plan + fp5_real_off;   // LR126 (FP2)
         }
         if (!clock_done && ok && job.real != nullptr)
         {
@@ -23175,8 +25361,33 @@ static void fg_present_thread_main()
             t_fg_cap = job.cap_qpc;
             t_fg_content = job.cap_qpc;   // FW1
             const long long fd_t0 = fd_qpc();   // FD1
+            const long long fp2_a = fp2_qpc();   // LR126 (FP2)
+            t_pd_slot = (fp2_real_due >= 0.0) ? 0u : mgpu::pace_probe::NO_SLOT;   // LR131 (PD1): a group's real frame
+            t_pd_t0 = job.t0.QuadPart; t_pd_plan = (fp2_real_due >= 0.0) ? fp5_real_plan : -1.0;   // LR137 (FP6)
+            cad_due_at(job.t0, 0.0);   // LR153 (CAD1): being sent now
             ok = present_frame(job.r, job.g, job.b);
+            cad_due_clear();
+            t_pd_slot = mgpu::pace_probe::NO_SLOT;
             if (ok) { fc_note_present(); fd_shown(fd_t0); }
+            pd_collect();   // LR131 (PD1): once a group - frames timed ~0.25 s ago
+            if (g_fp6_on.load(std::memory_order_relaxed) != 0 && fp2_real_due >= 0.0 && s_gl_ng >= 1u)   // LR137 (FP6)
+                (void)s_fp6.update(s_gl_ng, fp5_step, s_fp6_p, true, fp5_now_ms());
+            if (g_gl_on.load(std::memory_order_relaxed) != 0 && s_gl_ng >= 2u)   // LR136 (GL1): once a group
+            {
+                mgpu::gen_last::params gp;
+                gp.max_ms = (double)g_gl_max_us.load(std::memory_order_relaxed) / 1000.0;
+                (void)s_gl.update(gp);
+            }
+            if (ok)   // LR126 (FP2): a group's real frame is slot 0; one without in-between frames only moves the clock
+            {
+                if (fp2_real_due >= 0.0) fp2_note(0u, job.t0, fp2_real_due, fp2_a, fp2_qpc());
+                else s_fp2_prev_end = fp2_qpc();
+                if (fp5_real_ng != 0u)   // LR128 (FP5): the group's last frame - note it, then maybe update the offsets
+                {
+                    fp5_after(fp5_real_ng, job.t0, fp5_real_plan);
+                    (void)s_fp5.update(fp5_real_ng, fp5_step, s_fp5_p, s_fp5_mode == 2, fp5_now_ms());
+                }
+            }
             t_fg_content = 0;
             t_fg_cap = 0;
             if (job.cap_qpc != 0ull) s_fw_prev_cap = job.cap_qpc;   // FW1
@@ -23198,6 +25409,8 @@ static void fg_present_thread_main()
         }
         if (job.gen != nullptr || job.real != nullptr)
             g_fg_set_busy[job.set % 3u].fetch_sub(1u, std::memory_order_acq_rel);
+        fp4_release(job.fp4_seq);   // LR127 (FP4): whatever happened to this group, never leave a hold waiting on it
+        ng1_release(job.fp4_seq);   // LR135 (NG1): the same
         if (!ok)
         {
             // REV3: said once, where it happens - the bridge thread only sees the flag.
@@ -23211,6 +25424,55 @@ static void fg_present_thread_main()
 
 // Bridge thread, after the present gate opens. Returns true when this NR frame
 // was handed to the present thread (the caller must then NOT present it).
+// LR127 (FP4): the bridge thread's hold, right after a hand-off returned true.
+// Waits until the present thread has shown that group's first in-between frame,
+// at most FGHandoffHoldMs (default 3). No lock is held here (worker.cpp calls it
+// between the hand-off and the next poll), and the present thread never waits
+// for this thread, so the hold cannot deadlock; a missed signal costs the cap.
+static bool g_fp4_last_hold_ok = false;   // bridge thread: the last handed group has in-between frames, off the clock
+void fg_handoff_hold()
+{
+    // LR135 (NG1): hold until the group's LAST in-between frame is out - covers FP4's hold.
+    if (g_ng1_on.load(std::memory_order_relaxed) != 0)
+    {
+        if (!g_fp4_last_hold_ok) { g_ng1_none.fetch_add(1ull, std::memory_order_relaxed); return; }
+        const unsigned long long want = g_fp4_seq.load(std::memory_order_relaxed);
+        void *ev = g_fp4_ev.load(std::memory_order_acquire);
+        if (want == 0ull || ev == nullptr) return;
+        const long long a = fp2_qpc();
+        const double cap = g_ng1_cap_ms;
+        bool timed_out = false;
+        while (g_ng1_done.load(std::memory_order_acquire) < want)
+        {
+            const double left = cap - fp2_ms(a, fp2_qpc());
+            if (left <= 0.0) { timed_out = true; break; }
+            (void)WaitForSingleObject((HANDLE)ev, (DWORD)(left + 1.0));
+        }
+        const double held = fp2_ms(a, fp2_qpc());
+        g_ng1_holds.fetch_add(1ull, std::memory_order_relaxed);
+        g_ng1_hold_us.fetch_add((unsigned long long)(held * 1000.0), std::memory_order_relaxed);
+        if (timed_out) g_ng1_timeouts.fetch_add(1ull, std::memory_order_relaxed);
+        return;
+    }
+    if (g_fp4_on.load(std::memory_order_relaxed) == 0 || !g_fp4_last_hold_ok) return;
+    const unsigned long long want = g_fp4_seq.load(std::memory_order_relaxed);
+    void *ev = g_fp4_ev.load(std::memory_order_acquire);
+    if (want == 0ull || ev == nullptr) return;
+    const long long a = fp2_qpc();
+    const double cap = (double)g_fp4_cap_x10.load(std::memory_order_relaxed) / 10.0;
+    bool timed_out = false;
+    while (g_fp4_done.load(std::memory_order_acquire) < want)
+    {
+        const double left = cap - fp2_ms(a, fp2_qpc());
+        if (left <= 0.0) { timed_out = true; break; }
+        (void)WaitForSingleObject((HANDLE)ev, (DWORD)(left + 1.0));
+    }
+    const double held = fp2_ms(a, fp2_qpc());
+    g_fp4_holds.fetch_add(1ull, std::memory_order_relaxed);
+    g_fp4_hold_us.fetch_add((unsigned long long)(held * 1000.0), std::memory_order_relaxed);
+    if (timed_out) g_fp4_timeouts.fetch_add(1ull, std::memory_order_relaxed);
+}
+
 bool fg_handoff(float r, float g, float b, bool &failed)
 {
     failed = g_fgp_failed.load(std::memory_order_relaxed);
@@ -23295,6 +25557,10 @@ bool fg_handoff(float r, float g, float b, bool &failed)
     }
     job.r = r; job.g = g; job.b = b;
     job.cap_qpc = g_lat_cap_qpc.load(std::memory_order_relaxed);   // BM1
+    job.seen_qpc = g_lat_seen_qpc.load(std::memory_order_relaxed);  // LR156-psc2 (PS2)
+    job.slot = g_lat_slot.load(std::memory_order_relaxed);          // LR156-psc3 (PS2)
+    job.ne_start = g_ne_t0.load(std::memory_order_relaxed);         // LR156-psc4 (PS2)
+    job.ne_rec = g_lat_ne_rec.load(std::memory_order_relaxed);      // LR156-psc4 (PS2)
     if (g_fg_last.QuadPart != 0 && fq.QuadPart != 0)
     {
         const double dt = (double)(now.QuadPart - g_fg_last.QuadPart) * 1000.0 / (double)fq.QuadPart;
@@ -23351,6 +25617,27 @@ bool fg_handoff(float r, float g, float b, bool &failed)
             if (g_fgp_job.genx[e] != nullptr) ++lost;
         g_fgp_dropped_frames.fetch_add(lost, std::memory_order_relaxed);
         fg_job_drop(g_fgp_job);
+    }
+    // LR127 (FP4): number the group; the bridge thread may hold for its first frame.
+    job.fp4_seq = g_fp4_seq.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+    if (g_fp4_ev.load(std::memory_order_relaxed) == nullptr)
+    {
+        HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);   // auto-reset; kept for the process
+        if (ev != nullptr) g_fp4_ev.store((void *)ev, std::memory_order_release);
+    }
+    g_fp4_last_hold_ok = job.gen != nullptr && !job.clock;
+    // LR135 (NG1): the cap - when the last in-between frame is due (as the present thread
+    // spaces them: step = interval / (n + 1)) plus 4 ms for drawing and the Present call,
+    // never more than 25 ms. A hold that reaches it lets the job go as before.
+    if (g_ng1_on.load(std::memory_order_relaxed) != 0 && g_fp4_last_hold_ok)
+    {
+        unsigned n = 1;
+        for (unsigned e = 0; e < stream_state::FG_MAX_EXTRA && job.genx[e] != nullptr; ++e) ++n;
+        const double step = job.half_ms * 2.0 / (double)(n + 1u);
+        double cap = step * (double)(n - 1u) + 4.0;
+        if (!(cap > 4.0)) cap = 4.0;
+        if (cap > 25.0) cap = 25.0;
+        g_ng1_cap_ms = cap;
     }
     g_fgp_job = job;
     g_fgp_has = true;
@@ -23506,6 +25793,8 @@ void fg_present_stop()
         g_fg_set_fence[k].store(0ull);
     }
     if (ID3D12Fence *pf = g_fg_pfence.exchange(nullptr)) pf->Release();
+    g_cad_sub_fv.store(0, std::memory_order_release);   // LR153 (CAD1): its values belonged to that fence
+    g_cad_due.store(0, std::memory_order_release);
     // Shutdown/rearm begins a new drop-count measurement.
     g_dyn_reset_seq.fetch_add(1u, std::memory_order_release);
     g_fgp_dropped_jobs.store(0ull, std::memory_order_relaxed);
@@ -23740,7 +26029,7 @@ int ui_dlssg_state()
 static void fg_mode_set(int mode)
 {
     if (mode < 0) mode = 0;
-    if (mode > 4) mode = 4;
+    if (mode > 5) mode = 5;   // LR138: 5 = NVIDIA VFG
 #ifdef MGPU_PRODUCTION
     if (mode == 2) mode = 1;   // MV1: motion view is a diagnostic-build tool - the built-in generator instead
 #endif
@@ -23761,14 +26050,20 @@ static void fg_mode_set(int mode)
             if (!g_dg.up) g_dg.tried = false;
             s.fsr_frame_id += 2ull;      // and make NVIDIA reset: its previous frame is stale
         }
+        if (mode == 5 && s.fg_on != 5u) { s.fg_prev_valid = false; g_vfg_prev_ok = false; }   // LR138: a fresh pair
+        if (mode != 5 && s.fg_on == 5u && ext_up(s)) s.fsr_frame_id += 2ull;   // AMD/NVIDIA saw nothing meanwhile
         s.fg_on = (unsigned)mode;
         if (mode != 0) s.fg_last_mode = (unsigned)mode;
     }
 }
+// LR138: the panel's VFG line. 0 off, 1 preparing, 2 ready, 3 failed; standing in = the fallback is active.
+int ui_vfg_status() { return (int)mgpu::vfg::state(); }
+bool ui_vfg_standing_in() { return g_vfg_fb_on.load(std::memory_order_relaxed) != 0 && g_vfg_fb_active.load(std::memory_order_relaxed) != 0; }
+int ui_vfg_mult() { return g_vfg_mult.load(std::memory_order_relaxed); }
 void ui_set_frame_gen(int mode)
 {
     if (mode < 0) mode = 0;
-    if (mode > 4) mode = 4;
+    if (mode > 5) mode = 5;   // LR138
     fg_mode_set(mode);
     (void)ui_ini_write("FrameGen", mode);
 }
@@ -24036,9 +26331,38 @@ void stream_request()
             s.ll_on         = (unsigned)ini_read_sr_int("LateLatch", 0, 0, 1);
             s.ll_age        = (unsigned)ini_read_sr_int("LateLatchAge", 2, 0, 4);
             s.stage_on      = (unsigned)ini_read_sr_int("StageCopy", 0, 0, 1);   // OPT5
+            {   // LR122 (PT1): predictive frame transport - fresh estimates every arm
+                g_pt_on.store(ini_read_sr_int("PredictSend", 0, 0, 1), std::memory_order_relaxed);
+                float mm = ini_read_float("PredictMarginMs", 2.0f);   // LR123: 2 ms (was 1)
+                if (!(mm >= 0.0f)) mm = 2.0f;
+                if (mm > 10.0f) mm = 10.0f;
+                s.pt = predict_send::state{};
+                s.pt_p = predict_send::params{};
+                s.pt_p.margin_abs = (double)mm * (double)pt_qpcf() / 1000.0;
+                s.pt_p.max_age = pt_qpcf() / 2;   // 500 ms
+                predict_send::configure(s.pt, s.pt_p);   // LR123: the outlier gate
+                s.pt_sent = s.pt_held = s.pt_waits_after_hold = 0;
+                for (auto &w : s.pt_why) w = 0;
+                for (auto &w : s.pt_w_why) w = 0;
+                for (auto &q : s.slot_produce_qpc) q = 0;
+                for (auto &q : s.slot_produce_f) q = 0;
+                s.pt_last_hold = 0; s.pt_was_idle = false;
+                s.pt_cal_gq = predict_send::clock_map{};
+                s.pt_cal_cq = predict_send::clock_map{};
+                s.pt_clock_jumps = s.pt_w_clock_jumps = 0;
+                s.pt_cal_at = 0; s.pt_report_at = 0;
+                s.pt_w_sent = s.pt_w_held = s.pt_w_waits = 0; s.pt_w_skipped = s.nr_skipped;
+                s.pt_said_reuse = s.pt_said_stride = s.pt_said_nolag = false;
+                char ptl[300];
+                snprintf(ptl, sizeof ptl, "[MGPU][PT1] predictive frame transport %s (PredictSend=%d, margin %.1f ms + 10%% of a "
+                         "game frame, both sides). Live from the panel: Latency And Display > Copy, Queue And Late-Latch.",
+                         g_pt_on.load() ? "ON" : "off", g_pt_on.load(), (double)mm);
+                mgpu::diag::info(ptl);
+            }
             s.rs_on         = (unsigned)ini_read_sr_int("LiveResize", 1, 0, 1); // LR1 (LR97)
             s.rs_room       = (unsigned)ini_read_sr_int("ResizeRoom", 1, 0, 1); // LR1
-            s.fg_on         = (unsigned)ini_read_sr_int("FrameGen", 0, 0, 4);    // FG1: 2 = motion view, 3 = AMD FSR 3, 4 = NVIDIA DLSS FG
+            s.fg_on         = (unsigned)ini_read_sr_int("FrameGen", 0, 0, 5);    // FG1: 2 = motion view, 3 = AMD FSR 3, 4 = NVIDIA DLSS FG, 5 = NVIDIA VFG
+            vfg_read_ini(s.fg_on);                                                // LR138 (VF1/VF2)
 #ifdef MGPU_PRODUCTION
             if (s.fg_on == 2u) s.fg_on = 1u;   // MV1: no motion view in the release build (FrameGen=2 left in an old mgpu.ini)
 #endif
@@ -24059,6 +26383,95 @@ void stream_request()
                 }
             }
             s.hud_mode      = (unsigned)ini_read_sr_int("HudLess", 0, 0, 1);     // HL1
+            g_ht_on.store(ini_read_sr_int("HudTileSkip", 1, 0, 1), std::memory_order_relaxed);   // LR124 (HT1)
+            g_fp1_on.store(ini_read_sr_int("FGFirstOnGrid", 0, 0, 1), std::memory_order_relaxed);   // LR125 (FP1); LR126: default off - its premise was measured false
+            g_fp3_on.store(ini_read_sr_int("FGPreciseWait", 0, 0, 1), std::memory_order_relaxed);   // LR127 (FP3)
+            g_fp4_on.store(ini_read_sr_int("FGHandoffHold", 0, 0, 1), std::memory_order_relaxed);   // LR127 (FP4)
+            g_fp4_cap_x10.store(ini_read_sr_int("FGHandoffHoldMs", 3, 1, 8) * 10, std::memory_order_relaxed);
+            g_ng1_on.store(ini_read_sr_int("NeuralGate", 0, 0, 1), std::memory_order_relaxed);   // LR135 (NG1)
+            if (g_ng1_on.load(std::memory_order_relaxed) != 0)
+                mgpu::diag::info("[MGPU][NG1] neural gate ON (NeuralGate=1, experiment): after each hand-off the bridge "
+                                 "records the next frame only once the group's LAST in-between frame is out (capped at "
+                                 "that frame's slot + 4 ms), so the neural job starts just after it. Overrides "
+                                 "FGHandoffHold.");
+            g_fp5_tuning.store(fp5_pack(
+                (unsigned)ini_read_sr_int("FGScreenTrimMaxUs", 2000, 0, 2000),
+                (unsigned)ini_read_sr_int("FGScreenTrimMaxPct", 30, 0, 30),
+                (unsigned)ini_read_sr_int("FGScreenTrimGainPct", 50, 5, 50)), std::memory_order_relaxed);
+            g_fp5_on.store(ini_read_sr_int("FGScreenTrim", 0, 0, 2), std::memory_order_relaxed);   // LR128 (FP5)
+            if (g_fp5_on.load(std::memory_order_relaxed) != 0)   // LR130: suspended pending measurement validation
+                mgpu::diag::info("[MGPU][FP5] WARNING: FGScreenTrim is experimental and suspended - its screen-time "
+                                 "measurement is not validated (it reads SyncQPCTime, which is not the display time). "
+                                 "Numbers it logs are not reliable; 2 trims on noise. Set FGScreenTrim=0.");
+            g_pd_on.store(ini_read_sr_int("PacingProbe", 0, 0, 2), std::memory_order_relaxed);   // LR131 (PD1); LR151: 2 = + PD2
+            // LR153 (CAD1)
+            g_cad_max_us.store(ini_read_sr_int("CopyAfterDrawMaxUs", 2000, 200, 6000), std::memory_order_relaxed);
+            g_cad_win_us.store(ini_read_sr_int("CopyAfterDrawWindowUs", 1500, 0, 6000), std::memory_order_relaxed);
+            g_cad_on.store(ini_read_sr_int("CopyAfterDraw", 0, 0, 1), std::memory_order_relaxed);
+            g_cad_due.store(0, std::memory_order_relaxed);
+            g_cad_sub_fv.store(0, std::memory_order_relaxed);
+            s_cad = cad_stats{}; s_cad_log_at = 0;
+            if (g_cad_on.load(std::memory_order_relaxed) != 0)
+            {
+                char cl[480];
+                snprintf(cl, sizeof cl, "[MGPU][CAD1] copy after drawing ON (CopyAfterDraw=1, experiment): a new game frame's "
+                         "copy to the neural card waits until the frame-generation drawing that is running, or due within "
+                         "%.2f ms, has finished - at most %.2f ms, less when the frame has less room. No copy is armed "
+                         "before its frame arrives (late-latch and look-ahead copies are off while this is on). A "
+                         "[MGPU][CAD1] line every 30 s.",
+                         (double)g_cad_win_us.load(std::memory_order_relaxed) / 1000.0,
+                         (double)g_cad_max_us.load(std::memory_order_relaxed) / 1000.0);
+                mgpu::diag::info(cl);
+            }
+            g_gl_on.store(ini_read_sr_int("GenLastAdvance", 0, 0, 1), std::memory_order_relaxed);        // LR136 (GL1)
+            g_gl_max_us.store(ini_read_sr_int("GenLastAdvanceMaxUs", 1500, 0, 3000), std::memory_order_relaxed);
+            if (g_gl_on.load(std::memory_order_relaxed) != 0)
+            {
+                if (g_pd_on.load(std::memory_order_relaxed) == 0) g_pd_on.store(1, std::memory_order_relaxed);   // GL1 steers by PD1's GPU timings
+                char gl[320];
+                snprintf(gl, sizeof gl, "[MGPU][GL1] last in-between frame advance ON (GenLastAdvance=1, experiment): sent "
+                         "up to %.2f ms early while the next neural job would start on top of it; relaxes to 0 when it "
+                         "does not. Turns the pacing probe (PD1) on. Off the even clock, 3x and up.",
+                         (double)g_gl_max_us.load(std::memory_order_relaxed) / 1000.0);
+                mgpu::diag::info(gl);
+            }
+            // LR137 (FP6, DR9)
+            g_fp6_on.store(ini_read_sr_int("FGPadding", 0, 0, 1), std::memory_order_relaxed);
+            g_fp6_max_us.store(ini_read_sr_int("FGPaddingMaxUs", 1500, 0, 2000), std::memory_order_relaxed);
+            s_fp6_p.cap_ms = (double)g_fp6_max_us.load(std::memory_order_relaxed) / 1000.0;
+            if (g_fp6_on.load(std::memory_order_relaxed) != 0)
+            {
+                if (g_pd_on.load(std::memory_order_relaxed) == 0) g_pd_on.store(1, std::memory_order_relaxed);   // FP6 steers by PD1's GPU timings
+                char fl[420];
+                snprintf(fl, sizeof fl, "[MGPU][FP6] padding ON (FGPadding=1, experiment): frames that come out early "
+                         "in their group are held back by the measured difference (per-slot medians of GPU-ready "
+                         "times, up to %.2f ms or 30%% of the step); random spikes are ignored. Replaces FGScreenTrim "
+                         "while on. Turns the pacing probe (PD1) on. Off the even clock.", s_fp6_p.cap_ms);
+                mgpu::diag::info(fl);
+            }
+            g_dr9_on.store(ini_read_sr_int("SRDynEvenness", 0, 0, 1), std::memory_order_relaxed);
+            if (g_dr9_on.load(std::memory_order_relaxed) != 0)
+            {
+                if (g_pd_on.load(std::memory_order_relaxed) == 0) g_pd_on.store(1, std::memory_order_relaxed);   // DR9 reads PD1's GPU timings
+                mgpu::diag::info("[MGPU][DR9] evenness-driven NR resolution ON (SRDynEvenness=1, experiment; needs "
+                                 "SRDynamic=1): every 2 s the share of frames ready within 1 ms of the even gap; under "
+                                 "65% twice in a row lowers NR 2 points (not below 60%), whatever the card's busy %. "
+                                 "Steps up need 78% or better 3 times in a row; random spikes are ignored; 3 steps that "
+                                 "do not help restore the scale and hold 5 min. Turns the pacing probe (PD1) on.");
+            }
+            // LR151 (PD2): PacingProbe=2 also times the copy queue and breaks every sampled
+            // drawing's wait down by what was running then.
+            mgpu::gputime::set_copy_timing(g_pd_on.load(std::memory_order_relaxed) >= 2);
+            if (g_pd_on.load(std::memory_order_relaxed) >= 2)
+                mgpu::diag::info("[MGPU][PD2] wait breakdown ON (PacingProbe=2, diagnostic, measure only): the copy queue's "
+                                 "lists are timed too, and every 7th drawing's wait is split by what ran during it - the "
+                                 "neural stage / other 3D work, only the copy queue, or nothing of the mod's - and, for the "
+                                 "last, how long the card had been idle before it. A [MGPU][PD2] line every 30 s.");
+            if (g_pd_on.load(std::memory_order_relaxed) != 0)
+                mgpu::diag::info("[MGPU][PD1] pacing probe ON (PacingProbe=1, diagnostic, measure only): GPU timing of "
+                                 "every frame-generation present on the neural card, a [MGPU][PD1] line every 30 s. "
+                                 "Nothing is moved or reprioritised.");
+            s.ui_ht_write = 0; s.ui_ht_read = 0;
             if (s.hud_mode != 0u && mgpu::dx11producer::on())
             {
                 // The HUD-less copy is recorded on the game's own D3D12 list;
@@ -24105,6 +26518,7 @@ void stream_request()
             s.g0_in_ms = s.g0_mv_ms = s.g0_dma_ms = -1.0;
             s.g0_sampled = 0;
             s.ll_pending    = 0;
+            s.cad_seen      = 0;   // LR153 (CAD1)
             s.ll_list_ms    = 0.0;
             s.ll_copy_ms    = 0.0;
             // HARDEN3: every fork counter starts from zero on each arm, so a
@@ -24633,6 +27047,40 @@ static void g0_ts_sample(stream_state &s, unsigned long long f)
     {
         v = ms(m[4], m[5], s.g0c_ts_freq);
         if (v >= 0.0) { s.g0_dma_sum += v; ++s.g0_dma_n; }
+    }
+
+    // LR122 (PT1): when did frame f become available to GPU 1? The end of its
+    // copy into the shared heap - GPU 0's copy queue with StageCopy=1, the
+    // game's queue without - on that queue's clock, converted to QPC with the
+    // calibration the producer refreshes. A slot's marks from an older lap give
+    // a time before the frame was made and are dropped by lag_sample's range.
+    if (g_pt_on.load(std::memory_order_relaxed) != 0)
+    {
+        UINT64 end = 0;
+        const predict_send::clock_map *cal = nullptr;
+        if (s.stage_on != 0u)
+        {
+            if (s.g0cts != nullptr) { end = m[5]; cal = &s.pt_cal_cq; }
+        }
+        else { end = m[1]; cal = &s.pt_cal_gq; }
+        // LR123: the slot's "made" time must be THIS frame's. At a high frame rate
+        // with a long pipeline the producer can reuse the slot (RING frames on)
+        // before this sample: its time is a newer frame's, the lag comes out too
+        // short - the risky direction. And a calibration pair older than 1 s
+        // (PredictSend paused for frame reuse) is not used: it has drifted.
+        const unsigned long long made = s.slot_produce_qpc[slot];
+        LARGE_INTEGER q{};
+        QueryPerformanceCounter(&q);
+        double arr = 0.0;
+        if (cal != nullptr && made != 0 && s.slot_produce_f[slot] == f &&
+            cal->to_cpu(end, arr, (long long)q.QuadPart, pt_qpcf()))
+            predict_send::lag_sample(s.pt, arr - (double)made, (long long)q.QuadPart, 0.2 * (double)pt_qpcf());
+        else if (!s.pt_said_nolag && s.stage_on != 0u && s.g0cts == nullptr)
+        {
+            s.pt_said_nolag = true;
+            mgpu::diag::warn("[MGPU][PT1] this card's copy queue has no timestamps, so when a frame lands cannot be "
+                             "measured with StageCopy=1 - predictive transport stays in warm-up and sends every frame.");
+        }
     }
 }
 
@@ -25745,7 +28193,7 @@ void ui_bs_end()
     g_dyn_reset_seq.fetch_add(1u, std::memory_order_release);
     g_tf_on.store(ini_read_sr_int("FGAuto", 0, 0, 1)); g_tf_pick.store(0);
     tf_apply_mult((unsigned)ini_read_sr_int("FGMultiplier", 2, 2, 6));
-    fg_mode_set(ini_read_sr_int("FrameGen", 0, 0, 4));
+    fg_mode_set(ini_read_sr_int("FrameGen", 0, 0, 5));
     mgpu::diag::info("[MGPU][BM3] sweep over - the saved settings are back (FrameGen, multipliers, Limiter, target frame rate).");
 }
 
@@ -26025,6 +28473,7 @@ static bool dr_on_window(LONGLONG now, LONGLONG freq, double out, double expct, 
         streak = 0; no_effect = 0; ratio_before = -1.0; sd_before = -1.0; hot = 0;
         cost_start = -1.0; strikes = 0;   // DR7
         late_before = -1.0; dr5_tick(now, freq, true);   // DR5
+        s_dr9.reset();                    // LR137 (DR9): a new situation
         if (g_dr_ineff.exchange(0) != 0)
             mgpu::diag::info("[MGPU][DR3] multiplier or Limiter changed - NR scaling allowed again.");
         ineff_until = 0;
@@ -26042,6 +28491,7 @@ static bool dr_on_window(LONGLONG now, LONGLONG freq, double out, double expct, 
             ratio_before = -1.0; expct_before = -1.0; sd_before = -1.0; hits_before = 0;
             cost_start = -1.0; strikes = 0;
             late_before = -1.0; dr5_tick(now, freq, true);   // DR5
+            s_dr9.reset();                                   // LR137 (DR9)
             g_dr_ineff.store(0);
         }
     }
@@ -26145,6 +28595,61 @@ static bool dr_on_window(LONGLONG now, LONGLONG freq, double out, double expct, 
     // A step up needs a reading that leaves room at the next scale.
     const bool nb_room = mgpu::nb::room_up(cur, 20, nb_avg, nb_n, bud);
 
+    // ---- LR137 (DR9): evenness of GPU-ready times ----
+    //
+    // Readings every 2 s from the present thread (share of ready gaps within 1 ms
+    // of the mean, random spikes ignored). Uneven twice in a row: NR down 2 points
+    // whatever the card's busy % (the uneven state is a long neural job landing on
+    // the in-between frames, at ~50% busy). Delivery shortfalls (DR3) still come
+    // first; a step up needs 3 even readings and respects DR9's ceiling.
+    const bool dr9_on = g_dr9_on.load(std::memory_order_relaxed) != 0;
+    const double now_s = (double)now / (double)freq;
+    const int dr9_w = g_dr9_within_x1000.load(std::memory_order_relaxed);
+    const bool dr9_have = dr9_on && dr9_w >= 0 && now - g_dr9_at.load(std::memory_order_relaxed) < freq * 10;
+    const int dr9_good = g_dr9_good_run.load(std::memory_order_relaxed);
+    if (dr9_have && ratio >= short_at)
+    {
+        static LONGLONG dr9_said = 0;
+        const unsigned sq = g_dr9_seq.load(std::memory_order_acquire);
+        const mgpu::dr9::decision d = s_dr9.on_reading(sq, (double)dr9_w / 1000.0,
+                                                        g_dr9_bad_run.load(std::memory_order_relaxed),
+                                                        cur, lo, now_s, s_dr9_p);
+        char bs9[24] = "unknown";
+        if (busy >= 0.0) snprintf(bs9, sizeof bs9, "%.0f%%", busy * 100.0);
+        if (d.what == mgpu::dr9::act::down || d.what == mgpu::dr9::act::restore)
+        {
+            if (d.what == mgpu::dr9::act::down)
+            {
+                g_dr9_downs.fetch_add(1, std::memory_order_relaxed);
+                snprintf(l, sizeof l, "[MGPU][DR9] neural resolution %.1f%% -> %.1f%% (uneven: %.0f%% of frames ready "
+                         "within 1 ms, under %.0f%% twice in a row; neural card busy %s; %d earlier step(s) of this "
+                         "streak did not help). No step up past %.1f%% for %.0f s.%s",
+                         cur / 10.0, d.next / 10.0, dr9_w / 10.0, s_dr9_p.bad * 100.0, bs9, d.noeff, d.next / 10.0,
+                         s_dr9_p.ceil_s, parts);
+            }
+            else
+            {
+                g_dr9_restores.fetch_add(1, std::memory_order_relaxed);
+                snprintf(l, sizeof l, "[MGPU][DR9] lower NR did not make frames even (%d steps, still %.0f%% within "
+                         "1 ms) - not NR's doing here. Scale restored %.1f%% -> %.1f%%; DR9 holds for %.0f s.%s",
+                         d.noeff, dr9_w / 10.0, cur / 10.0, d.next / 10.0, s_dr9_p.hold_s, parts);
+            }
+            mgpu::diag::info(l);
+            g_dr_pct_x10.store(d.next);
+            last_down = now;
+            up_at = now + freq * 8;
+            dr5_tick(now, freq, true);
+            return true;
+        }
+        if (d.what == mgpu::dr9::act::at_floor && (dr9_said == 0 || now - dr9_said > freq * 60))
+        {
+            dr9_said = now;
+            snprintf(l, sizeof l, "[MGPU][DR9] frames still uneven (%.0f%% within 1 ms) at the lowest scale DR9 uses "
+                     "(%.1f%%) - holding there.", dr9_w / 10.0, cur / 10.0);
+            mgpu::diag::info(l);
+        }
+    }
+
     int next = cur;
     bool reduction = false, by_spacing = false, by_late = false;
     const char *why = "";
@@ -26227,7 +28732,8 @@ static bool dr_on_window(LONGLONG now, LONGLONG freq, double out, double expct, 
             next = cur - step_s; why = "early warning: neural card nearly full"; hot = 0;
         }
         else if (ratio >= up_ratio && (steady || !sp_counts) && now >= up_at && (busy < 0.0 || busy < up_busy) &&
-                 nb_room)   // NB1
+                 nb_room &&   // NB1
+                 (!dr9_on || s_dr9.may_up(cur + 20, dr9_good, dr9_have, now_s, s_dr9_p)))   // LR137 (DR9)
         {
             if (late_ok) next = cur + 20;
             else if (cur < hi && (late_said_at == 0 || now - late_said_at > freq * 60))
@@ -26487,8 +28993,30 @@ static void tf_game_frame()
         const int cap = at_on ? g_at_cap.load(std::memory_order_relaxed)
                       : bs_cap > 0 ? bs_cap : g_tf_cap.load(std::memory_order_relaxed);
         const LONGLONG interval = freq / (cap > 0 ? cap : 1);
+        // LR156-psc2 (PS2): the game's own time since the last release, and how the cap met it.
+        static LONGLONG ps2_rel = 0;
+        if (ps2_rel != 0 && now > ps2_rel)
+        {
+            const unsigned long long work = (unsigned long long)((now - ps2_rel) * 1000000LL / freq);
+            unsigned long long m = g_ps2_cap_work_max_us.load(std::memory_order_relaxed);
+            while (work > m && !g_ps2_cap_work_max_us.compare_exchange_weak(m, work, std::memory_order_relaxed)) {}
+        }
+        const bool ps2_was_late = (next != 0 && now > next + interval);
         if (next == 0 || now > next + interval) next = now;    // first frame, or late: re-anchor, no wait
-        else if (now < next) { tf_wait_until(next, freq); QueryPerformanceCounter(&q); now = q.QuadPart; }
+        else if (now < next)
+        {
+            const LONGLONG w0 = now;
+            tf_wait_until(next, freq); QueryPerformanceCounter(&q); now = q.QuadPart;
+            const unsigned long long w = (unsigned long long)((now - w0) * 1000000LL / freq);   // PS2
+            g_ps2_cap_wait_us.fetch_add(w, std::memory_order_relaxed);
+            unsigned long long m = g_ps2_cap_wait_max_us.load(std::memory_order_relaxed);
+            while (w > m && !g_ps2_cap_wait_max_us.compare_exchange_weak(m, w, std::memory_order_relaxed)) {}
+            if (next - w0 < freq / 1000) g_ps2_cap_tight.fetch_add(1, std::memory_order_relaxed);   // under 1 ms to spare
+        }
+        else g_ps2_cap_tight.fetch_add(1, std::memory_order_relaxed);   // PS2: behind its slot, no wait (kept the schedule)
+        if (ps2_was_late) g_ps2_cap_late.fetch_add(1, std::memory_order_relaxed);   // PS2: over a whole step late
+        g_ps2_cap_n.fetch_add(1, std::memory_order_relaxed);
+        ps2_rel = now;
         next += interval;
     }
     else next = 0;
@@ -26592,6 +29120,8 @@ static void tf_game_frame()
     // window judged against it read "shown 40 of 160" as an overload.
     // DR6: or AMD's (dynamic resolution only - the brake below stays NVIDIA's).
     bool valid_now = (mrun >= 2) && (fgm_now == 4 || (amd_m && g_dr_on.load() != 0));
+    // LR138 (VF2): while VFG stands in, the chosen generator's multiplier says nothing about delivery.
+    if (ui_vfg_standing_in()) valid_now = false;
     {
         HWND fg = GetForegroundWindow();
         DWORD pid = 0;
@@ -27384,7 +29914,9 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
 
-        HRESULT h = gdev->CreateHeap(&hd, IID_PPV_ARGS(&s.gheap));
+        HRESULT h = rs_ring_heap(s, gdev, hd, bd);   // LR156-psc9 (RG1): CreateHeap; RingRecheck 1/2 time every slot first
+        if (SUCCEEDED(h)) rr_apply(gdev, s.gheap, "render (game) card");   // LR156-psc6 (RR1): off unless RingResidency=1
+        (void)cj_on();   // LR156-psc8b (CJ1): read now, so every log states it, on or off
         if (SUCCEEDED(h))
             h = gdev->CreatePlacedResource(s.gheap, 0, &bd, D3D12_RESOURCE_STATE_COMMON,
                                            nullptr, IID_PPV_ARGS(&s.gxfer));
@@ -27425,6 +29957,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         if (SUCCEEDED(h) && ndev != nullptr)
         {
             h = ndev->OpenSharedHandle(s.gshare, IID_PPV_ARGS(&s.nheap));
+            if (SUCCEEDED(h)) rr_apply(ndev, s.nheap, "neural card");   // LR156-psc6 (RR1)
             if (SUCCEEDED(h))
                 h = ndev->CreatePlacedResource(s.nheap, 0, &bd, D3D12_RESOURCE_STATE_COMMON,
                                                nullptr, IID_PPV_ARGS(&s.nxfer));
@@ -27465,6 +29998,43 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
                 h = ndev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, s.na, nullptr,
                                             IID_PPV_ARGS(&s.nl));
             if (SUCCEEDED(h)) h = s.nl->Close();
+            // LR148 (NS1, NRSplit=1, experiment, off by default): a second list for the
+            // frame-generation half of the neural job. Not fatal: without it, one package.
+            s.ns_on = false;
+            s.ns_split = s.ns_single = s.ns_failed = 0;
+            s.ns_reset_fail = 0; s.ns_reset_run = 0;
+            if (SUCCEEDED(h) && ui_ini_read("NRSplit", 0) == 1)
+            {
+                HRESULT nh = ndev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&s.na2));
+                if (SUCCEEDED(nh))
+                    nh = ndev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, s.na2, nullptr, IID_PPV_ARGS(&s.nl2));
+                if (SUCCEEDED(nh)) nh = s.nl2->Close();
+                if (SUCCEEDED(nh))
+                {
+                    s.ns_on = true;
+                    char nl[400];
+                    snprintf(nl, sizeof nl, "[MGPU][NS1] neural job split ON (NRSplit=1, experiment): NR + stabilisation "
+                             "are sent as one package and frame generation as a second, so a drawing waiting on the "
+                             "present queue can run between them. Pair it with PresentQueuePriority=1 so the drawing, "
+                             "not frame generation, takes the gap (the NS1 line every 30 s names the priority).");
+                    mgpu::diag::info(nl);
+                    // LR149: NRQueuePriority=1 puts the neural queue at HIGH too - then both
+                    // queues are equal and the gap is not reserved for the drawing.
+                    if (s.nq_high)
+                        mgpu::diag::warn("[MGPU][NS1] NRQueuePriority=1 is on: the neural queue is at HIGH priority, "
+                                         "so with PresentQueuePriority=1 the two are EQUAL and frame generation can take "
+                                         "the gap before the drawing. For the NS1 test set NRQueuePriority=0.");
+                }
+                else
+                {
+                    if (s.nl2 != nullptr) { s.nl2->Release(); s.nl2 = nullptr; }
+                    if (s.na2 != nullptr) { s.na2->Release(); s.na2 = nullptr; }
+                    char nl[200];
+                    snprintf(nl, sizeof nl, "[MGPU][NS1] NRSplit=1 but the second list could not be made (0x%08X) - "
+                             "the neural job stays one package.", (unsigned)nh);
+                    mgpu::diag::warn(nl);
+                }
+            }
             if (SUCCEEDED(h))
                 h = ndev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&s.nf));
             if (SUCCEEDED(h))
@@ -27559,6 +30129,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
                 }
                 if (SUCCEEDED(ch))
                     ch = ndev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&s.cqf));
+                if (SUCCEEDED(ch)) hc_create(s, ndev);   // LR156-psc9 (HC1): never fails the arm
 
                 // Mode 2 gates the copy on the GAME's fence, opened on GPU 1.
                 // Without it there is nothing to wait on, so fall back to mode
@@ -28042,7 +30613,69 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
     }
 
     ++s.game_frames;
-    if (s.stride_max != 0)
+
+    // ---- LR122 (PT1): PREDICTIVE FRAME TRANSPORT ----
+    //
+    // The same exit as B1's stride below - a held frame is never sealed, never
+    // copied, and `produced` does not advance, so the consumer's sequence stays
+    // contiguous - but WHICH frames are held is decided per frame from measured
+    // timing: only a frame the next one will overtake before GPU 1 is free to
+    // take one (src/predict_send.hpp, tested in a simulation). Off = nothing
+    // below changes what is sent; the clock read and the interval estimate are
+    // the only work done.
+    {
+        LARGE_INTEGER pq{};
+        QueryPerformanceCounter(&pq);
+        s.pt_frame_qpc = (long long)pq.QuadPart;
+        predict_send::on_game_frame(s.pt, s.pt_frame_qpc);
+    }
+    const bool pt_on = g_pt_on.load(std::memory_order_relaxed) != 0;
+    const bool pt_reuse = pt_on && mgpu::nrreuse::interval() > 1;   // NE1's reuse is not modelled: send all
+    if (pt_on && !s.pt_said_reuse && pt_reuse)
+    {
+        s.pt_said_reuse = true;
+        mgpu::diag::info("[MGPU][PT1] paused while NrInterval > 1 (frame reuse uses every frame): every frame is sent.");
+    }
+    if (pt_on && s.stride_max != 0 && !s.pt_said_stride)
+    {
+        s.pt_said_stride = true;
+        mgpu::diag::info("[MGPU][PT1] PredictSend is on, so Stride is not used (one of the two decides what is sent).");
+    }
+    if (pt_on && !pt_reuse)
+    {
+        // GPU clocks -> QPC, every 500 ms, for the arrival lag (the consumer converts
+        // GPU 0's copy-end timestamps with these).
+        if (s.pt_frame_qpc - s.pt_cal_at > pt_qpcf() / 2)
+        {
+            s.pt_cal_at = s.pt_frame_qpc;
+            UINT64 g = 0, c = 0;
+            const double tol = (double)pt_qpcf() / 1000.0;   // 1 ms: drift over 500 ms is ~0.05 ms
+            // LR123: a clock that jumped since the last pair (D3D12 does not promise
+            // continuous timestamps across power states) makes every lag measured
+            // with the old pair suspect: restart that estimate (warm-up = send all).
+            bool jumped = false;
+            if (gq != nullptr && s.g0_ts_freq != 0 && SUCCEEDED(gq->GetClockCalibration(&g, &c)) &&
+                s.pt_cal_gq.update(g, c, s.pt_frame_qpc, (double)pt_qpcf() / (double)s.g0_ts_freq, tol) && s.stage_on == 0u)
+                jumped = true;
+            if (s.g0cq != nullptr && s.g0c_ts_freq != 0 && SUCCEEDED(s.g0cq->GetClockCalibration(&g, &c)) &&
+                s.pt_cal_cq.update(g, c, s.pt_frame_qpc, (double)pt_qpcf() / (double)s.g0c_ts_freq, tol) && s.stage_on != 0u)
+                jumped = true;
+            if (jumped) { s.pt.lag.reset(); ++s.pt_clock_jumps; ++s.pt_w_clock_jumps; }
+        }
+        const predict_send::reason why = predict_send::decide(s.pt, s.pt_p, true, s.pt_frame_qpc);
+        ++s.pt_why[why];
+        ++s.pt_w_why[why];
+        if (why == predict_send::SEND_HOLD)
+        {
+            ++s.pt_held;
+            ++s.pt_w_held;
+            s.pt_last_hold = s.pt_frame_qpc;
+            return;   // nothing sealed, nothing copied, produced unchanged
+        }
+        ++s.pt_sent;
+        ++s.pt_w_sent;
+    }
+    else if (!pt_on && s.stride_max != 0)   // LR122: with PredictSend on, Stride stays out (also while paused)
     {
         // Re-decided once per window, not once per frame. A per-frame decision
         // on a per-frame-noisy signal is how a controller starts oscillating,
@@ -28248,6 +30881,8 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
     // and the metric would quietly under-report the true motion gap. This is
     // the right unit, recorded where the seal is written.
     s.slot_game_frame[slot] = s.game_frames;
+    s.slot_produce_qpc[slot] = (unsigned long long)s.pt_frame_qpc;   // LR122 (PT1): for the arrival lag
+    s.slot_produce_f[slot] = fi;                                         // LR123: ... of THIS frame
 
     // Fault injection. Each of these corrupts exactly one field, so the
     // checker's diagnosis names the field it was given. Absent = none.
@@ -28570,7 +31205,11 @@ static bool stream_cq_submit(stream_state &s, unsigned long long f, unsigned ii)
     // every frame fell back to the inline unpack on the neural queue (~7 ms of
     // PCIe copies there per frame, found by GB5 on Black Myth). The copy's own
     // marks (cq_tsheap, the right type) are unaffected.
-    const int wt_slot = -1;
+    // LR151 (PD2): with PacingProbe=2 the list IS timed - gputime then uses a
+    // COPY_QUEUE_TIMESTAMP heap for copy lists (where the card has one), so the
+    // CQ1 failure cannot come back. Otherwise -1, as since CQ1.
+    const int wt_slot = g_pd_on.load(std::memory_order_relaxed) >= 2 ? mgpu::gputime::begin_aux(s.ndev_b, s.cq, s.cql[ii]) : -1;
+    if (wt_slot >= 0) mgpu::gputime::tag(wt_slot, (1ull << 62) | ((unsigned long long)f & ((1ull << 62) - 1ull)));   // LR156-psc7 (PS4): copy-in of frame f
 
     // Two marks per copy, ping-ponged by parity: a prefetched copy can resolve
     // into this buffer before the previous frame's marks have been read, and a
@@ -28581,6 +31220,11 @@ static bool stream_cq_submit(stream_state &s, unsigned long long f, unsigned ii)
     // HL1: with a HUD-less copy in the slot, IT is the NR input and the frame
     // with the HUD goes to tex_ui. Same footprint, so only the offsets move.
     const bool hud_copied = hl_frame_ok(s, slot, f, ii);
+    // LR156-psc9 (HC1): the HUD frame goes in a second list after the Signal NR waits on -
+    // only when its allocator's last list is finished (non-blocking, like cqa above).
+    const bool hc = hud_copied && s.hc_on && s.cqf_ui != nullptr && s.cqa_ui[ii] != nullptr &&
+                    s.cql_ui[ii] != nullptr && s.cqf_ui->GetCompletedValue() >= s.cqa_ui_value[ii];
+    if (hud_copied && s.hc_on && !hc) ++s.hc_inline;
     D3D12_TEXTURE_COPY_LOCATION us{}, ud{};
     us.pResource = s.nxfer;
     us.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
@@ -28590,7 +31234,7 @@ static bool stream_cq_submit(stream_state &s, unsigned long long f, unsigned ii)
     ud.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     ud.SubresourceIndex = 0;
     s.cql[ii]->CopyTextureRegion(&ud, 0, 0, 0, &us, nullptr);
-    if (hud_copied)
+    if (hud_copied && !hc)   // LR156-psc9 (HC1): with HC1 it goes in the second list, below
     {
         us.PlacedFootprint.Offset = slot_off + SEAL_STRIDE;
         ud.pResource = s.tex_ui[ii];
@@ -28698,11 +31342,66 @@ static bool stream_cq_submit(stream_state &s, unsigned long long f, unsigned ii)
     s.cq->ExecuteCommandLists(1, cls);
     if (FAILED(s.cq->Signal(s.cqf, (UINT64)f))) { mgpu::gputime::submitted(wt_slot, nullptr, 0); return false; }
     mgpu::gputime::submitted(wt_slot, s.cqf, (UINT64)f);   // WT1
+    // LR156-psc9 (HC1): the frame WITH the HUD, after the fence the neural job waits on,
+    // under its own fence. Same queue, so it is behind the gate and the first list.
+    bool hc_ok = false;
+    if (hc)
+    {
+        HRESULT uh = s.cqa_ui[ii]->Reset();
+        if (SUCCEEDED(uh)) uh = s.cql_ui[ii]->Reset(s.cqa_ui[ii], nullptr);
+        if (SUCCEEDED(uh))
+        {
+            D3D12_TEXTURE_COPY_LOCATION hsrc{}, hdst{};
+            hsrc.pResource = s.nxfer;
+            hsrc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            hsrc.PlacedFootprint = s.fp;
+            hsrc.PlacedFootprint.Offset = slot_off + SEAL_STRIDE;
+            hdst.pResource = s.tex_ui[ii];
+            hdst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            hdst.SubresourceIndex = 0;
+            s.cql_ui[ii]->CopyTextureRegion(&hdst, 0, 0, 0, &hsrc, nullptr);
+            uh = s.cql_ui[ii]->Close();
+        }
+        if (SUCCEEDED(uh))
+        {
+            ID3D12CommandList *const uls[1] = { s.cql_ui[ii] };
+            s.cq->ExecuteCommandLists(1, uls);
+            s.cqa_ui_value[ii] = (UINT64)f;   // submitted: this allocator is not reset before cqf_ui reaches f
+            uh = s.cq->Signal(s.cqf_ui, (UINT64)f);
+            const ::mgpu::hcpolicy::copy_signal cs = ::mgpu::hcpolicy::after_copy_signal(SUCCEEDED(uh));
+            if (cs.track) s.cqf_ui_value = (UINT64)f;   // LR158 (HC2): what drains and idle checks wait for
+            else
+            {
+                // LR158 (HC2): executed, but its completion can no longer be read from cqf_ui. Every
+                // check that waits for cqf_ui now waits for good (only a fresh trailing Signal on the
+                // copy queue, as at shutdown, or a removed device ends it), and HC1 stops.
+                // LR158b (HC3): and the stream halts. The inline (neural-queue) unpack would otherwise
+                // write tex_ui with no way to order itself behind this copy (its guard only waits for a
+                // value that has arrived - UINT64_MAX never does). Both REV6 guards return on hc_halt,
+                // so no later neural list is recorded; shutdown's trailing copy-queue Signal drains it.
+                s.cqf_ui_value = UINT64_MAX;
+                if (cs.hc_off) s.hc_on = false;
+                if (cs.halt_stream && !s.hc_halt)
+                {
+                    s.hc_halt = true;
+                    mgpu::gamepresent::stop_session("the neural stream stopped (the HUD copy's fence Signal failed)");
+                }
+                static std::atomic<bool> said_us{false};
+                if (!said_us.exchange(true, std::memory_order_relaxed))
+                    mgpu::diag::error("[MGPU][HC3] the HUD copy list's fence Signal FAILED after it was sent - its "
+                                      "completion cannot be observed, so the stream stops for this session (nothing "
+                                      "may write that HUD frame on the neural queue after it). Said once.");
+            }
+        }
+        hc_ok = SUCCEEDED(uh);
+        if (!hc_ok) ++s.hc_fail;   // the frame then runs without its HUD put back (HL1's no-HUD case)
+    }
     s.cqf_value = (UINT64)f;
     s.cqa_value[ii] = (UINT64)f;
     s.cq_depth_ok[ii] = depth_copied ? 1u : 0u;   // OPT4
     s.cq_mvec_ok[ii]  = mvec_copied  ? 1u : 0u;
-    s.cq_hud_ok[ii]   = hud_copied   ? 1u : 0u;   // HL1
+    s.cq_hud_ok[ii]   = (hud_copied && (!hc || hc_ok)) ? 1u : 0u;   // HL1; LR156-psc9 (HC1): not if its list failed
+    s.cq_hc[ii]       = hc_ok ? 1u : 0u;                              // LR156-psc9 (HC1)
     s.half_frame[ii]  = f;   // FIX6
     return true;
 }
@@ -28946,6 +31645,15 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                 bool sane = true;
                 for (UINT i = 1; i < stream_state::TS_MARKS; ++i)
                     if (tv[i] < tv[i - 1]) sane = false;   // a wrapped or unwritten mark
+                if (sane && s.ts_freq != 0 && s.ts_slot_was >= 0 && s.ts_slot_was < PS3_SLOTS)   // LR156-psc6 (PS3)
+                {
+                    const double ku = 1000000.0 / (double)s.ts_freq;
+                    const int sl = s.ts_slot_was;
+                    for (int st_i = 0; st_i < 4; ++st_i)
+                        g_ps3_us[sl][st_i].fetch_add((unsigned long long)((double)(tv[st_i + 1] - tv[st_i]) * ku),
+                                                     std::memory_order_relaxed);
+                    g_ps3_n[sl].fetch_add(1, std::memory_order_relaxed);
+                }
                 if (sane && s.gb_heap != nullptr)   // GB1: this list's stages, for the budget line
                 {
                     const double k = 1000.0 / (double)s.ts_freq;
@@ -29948,6 +32656,9 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                 if (s.lat_n == 0) s.first_lat = lat;
                 s.lat_sum += lat; ++s.lat_n;
                 s.cur_cap_qpc = got.qpc_submit;   // BM1
+                s.cur_seen_qpc = s.seen_fence_at;   // LR156-psc2 (PS2)
+                s.cur_slot = (got.frame_index > 0ull) ? (int)((got.frame_index - 1ull) % stream_state::RING) : -1;   // psc3
+                s.cur_fi = got.frame_index;   // LR156-psc7 (PS4)
 
                 // L2: from the fence sighting, not from the record.
                 if (s.seen_fence_at != 0 && s.freq.QuadPart > 0)
@@ -30085,6 +32796,8 @@ static void ll_latch(stream_state &s, unsigned long long f)
 {
     if (s.nfence == nullptr || s.cq == nullptr) return;
     if (s.rs_hold) return;   // LR1 (LR97): nothing ahead while a change waits for GPU 1 to be idle
+    // LR153 (CAD1): every copy starts from stream_poll, after the hold there.
+    if (g_cad_on.load(std::memory_order_relaxed) != 0) return;
     const unsigned long long arrived = (unsigned long long)s.nfence->GetCompletedValue();
 
     // FIX6: the newest arrival, whatever its parity - the copy goes into the
@@ -30114,6 +32827,31 @@ static void ll_latch(stream_state &s, unsigned long long f)
 static DWORD ll_wait_and_latch(stream_state &s, std::unique_lock<std::mutex> &lk,
                                unsigned long long f)
 {
+    // LR156-psc8b (CJ1): with CopyAfterJob=1 the next frame's copy is queued only once this
+    // neural job has FINISHED. psc8 held only the "copy ahead" copy, which LateLatch=1 never
+    // uses: R13 (psc8) logged latched=7201 of 7201, latched-after-NR=0. With the lead at 0
+    // (copy ~9.4 ms > job ~8.2 ms) the latch went out right after the job and the card still ran
+    // it first - every job waited ~8 ms. After the job, the copy still ends ~6 ms before the next
+    // job needs it. latched-after-NR in the [OPT] line counts these.
+    if (cj_on())
+    {
+        const HANDLE cev = s.nev;
+        lk.unlock();
+        const DWORD cwr = WaitForSingleObject(cev, 5000);
+        lk.lock();
+        // REV1: the stream may have been released while we waited unlocked.
+        if (!s.armed) return WAIT_FAILED;
+        if (cwr == WAIT_OBJECT_0)
+        {
+            const unsigned long long before = s.ll_issued;
+            g_cj_held.fetch_add(1, std::memory_order_relaxed);
+            ++s.ll_early;
+            ll_latch(s, f);
+            if (s.ll_issued != before) g_cj_sent.fetch_add(1, std::memory_order_relaxed);
+            else g_cj_dropped.fetch_add(1, std::memory_order_relaxed);
+        }
+        return cwr;
+    }
     const double margin_ms = 1.5;
     double lead = s.ll_list_ms - s.ll_copy_ms - margin_ms;
     if (lead < 0.0) lead = 0.0;
@@ -30345,7 +33083,8 @@ static bool rs_poll(stream_state &s, std::unique_lock<std::mutex> &lk)
             return true;
         }
     }
-    const bool cq_idle = s.cq == nullptr || s.cqf == nullptr || s.cqf->GetCompletedValue() >= s.cqf_value;
+    const bool cq_idle = (s.cq == nullptr || s.cqf == nullptr || s.cqf->GetCompletedValue() >= s.cqf_value) &&
+                         (s.cqf_ui == nullptr || s.cqf_ui->GetCompletedValue() >= s.cqf_ui_value);   // LR158 (HC2)
     const bool nq_idle = s.nf == nullptr || s.nf->GetCompletedValue() >= s.nf_value;
     if (!cq_idle || !nq_idle)
     {
@@ -30532,6 +33271,215 @@ static bool rs_poll(stream_state &s, std::unique_lock<std::mutex> &lk)
     return true;
 }
 
+// LR138 (VF1): this frame's VFG work, once its neural list has completed. Records,
+// submits and waits for the small list that copies VFG's frames into the set, the
+// same way the neural list is waited for. False: the stream was shut down while
+// this ran unlocked - the caller returns.
+static bool vfg_copy_out(stream_state &s, std::unique_lock<std::mutex> &lk, ID3D12Resource *const *dst, unsigned n,
+                         unsigned prev_slot, unsigned cur_slot, unsigned long long frame)
+{
+    // LR150: before any return - a copy that never ran must not read as the last one's success.
+    g_vfg_copied = false;
+    // LR149/LR150: the HUD-keep history counts only an observation confirmed to have run;
+    // any exit without one (early return, plain copies) is a missed observation.
+    struct hud_confirm { ~hud_confirm() { mgpu::vfg_hud::confirm(g_vfg_copied); } } hud_confirm_on_exit;
+    if (g_vfg_cl_stuck || s.ndev_b == nullptr || s.nq == nullptr || s.nf == nullptr || s.nev == nullptr) return true;
+    if (g_vfg_cl != nullptr && g_vfg_cl_dev != s.ndev_b)   // a new device: new list
+    {
+        g_vfg_cl->Release(); g_vfg_cl = nullptr;
+        if (g_vfg_ca != nullptr) { g_vfg_ca->Release(); g_vfg_ca = nullptr; }
+    }
+    if (g_vfg_cl == nullptr)
+    {
+        const D3D12_COMMAND_LIST_TYPE t = s.nq->GetDesc().Type;
+        if (FAILED(s.ndev_b->CreateCommandAllocator(t, IID_PPV_ARGS(&g_vfg_ca)))) { g_vfg_ca = nullptr; return true; }
+        if (FAILED(s.ndev_b->CreateCommandList(0, t, g_vfg_ca, nullptr, IID_PPV_ARGS(&g_vfg_cl))))
+        { g_vfg_cl = nullptr; g_vfg_ca->Release(); g_vfg_ca = nullptr; return true; }
+        g_vfg_cl->Close();
+        g_vfg_cl_dev = s.ndev_b;
+    }
+    if (FAILED(g_vfg_ca->Reset()) || FAILED(g_vfg_cl->Reset(g_vfg_ca, nullptr))) return true;
+    // LR144 (VF6): VFGHudKeep - the HUD-keep mask composes the frames (else plain copies)
+    const bool rec = mgpu::vfg::record_outputs(g_vfg_cl, dst, n, g_vfg_hud.load(std::memory_order_relaxed), prev_slot,
+                                               cur_slot, frame);
+    if (FAILED(g_vfg_cl->Close()) || !rec) return true;
+    ID3D12CommandList *const ls[1] = { g_vfg_cl };
+    s.nq->ExecuteCommandLists(1, ls);
+    ++s.nf_value;
+    // LR139 (VF3): a copy whose completion cannot be established keeps VFG's buffers
+    // (abandon: out of service, never freed or reused) and never resets the allocator.
+    if (FAILED(s.nq->Signal(s.nf, s.nf_value)))
+    {
+        g_vfg_cl_stuck = true;
+        mgpu::vfg::abandon("the Signal after the copy of VFG's frames failed");
+        return true;
+    }
+    if (FAILED(s.nf->SetEventOnCompletion(s.nf_value, s.nev)))
+    {
+        g_vfg_cl_stuck = true;
+        mgpu::vfg::abandon("SetEventOnCompletion after the copy of VFG's frames failed");
+        return true;
+    }
+    lk.unlock();
+    const DWORD wr = WaitForSingleObject(s.nev, 5000);
+    lk.lock();
+    if (!s.armed) return false;
+    if (wr != WAIT_OBJECT_0 || fence_device_removed(s.nf))   // LR139 (VF3): removal is not completion
+    {
+        g_vfg_cl_stuck = true;   // still running (or the device is gone): its allocator must never be reset
+        mgpu::vfg::abandon(wr != WAIT_OBJECT_0 ? "the copy of VFG's frames did not complete in 5 s"
+                                               : "the neural card's device was removed during the copy of VFG's frames");
+        return true;
+    }
+    g_vfg_copied = true;
+    return true;
+}
+
+static void vfg_read_ini(unsigned fg_on)
+{
+    g_vfg_fb_on.store(ini_read_sr_int("VFGFallback", 0, 0, 1), std::memory_order_relaxed);
+    g_vfg_mult.store(ini_read_sr_int("VFGMultiplier", 2, 2, 4), std::memory_order_relaxed);
+    g_vfg_hud.store(ini_read_sr_int("VFGHudKeep", 0, 0, 2), std::memory_order_relaxed);   // LR144 (VF6)
+    const int q = ini_read_sr_int("VFGQuality", 0, 0, 2);
+    char p8[MAX_PATH * 2] = {};
+    ini_read_text("VFGPath", p8, sizeof p8);
+    wchar_t pw[MAX_PATH * 2] = {}, dir[MAX_PATH * 2] = {};
+    if (p8[0] != '\0') MultiByteToWideChar(CP_UTF8, 0, p8, -1, pw, MAX_PATH * 2);
+    if (!addon_dir_w(dir, MAX_PATH * 2)) dir[0] = L'\0';
+    mgpu::vfg::configure(q, pw, dir, ini_read_sr_int("VFGDllDirectory", 0, 0, 1) != 0);   // LR139 (VF3)
+    g_vfg_fb.reset(); g_vfg_fb_last = -1.0; g_vfg_fb_active.store(0, std::memory_order_relaxed);
+    if (fg_on == 5u || g_vfg_fb_on.load(std::memory_order_relaxed) != 0)
+    {
+        char l[600];
+        snprintf(l, sizeof l, "[MGPU][VFG] NVIDIA Video Frame Generation %s: %dx, quality %s (VFGQuality=%d), runtime %s. "
+                 "Makes in-between frames from the finished pictures alone (no motion vectors); runs in CUDA on the "
+                 "neural card (RTX 40/50). Padding (FGPadding) applies as to every generator.",
+                 fg_on == 5u ? "ON (FrameGen=5)" : "as FALLBACK (VFGFallback=1: stands in after 2 s without motion "
+                 "vectors, hands back after 5 s with them)",
+                 g_vfg_mult.load(std::memory_order_relaxed), q == 0 ? "low" : (q == 1 ? "medium" : "high"), q,
+                 p8[0] != '\0' ? p8 : "searched in mgpu\\vfg, %LOCALAPPDATA%\\Atomic MGPU\\vfg (the installer's), NV_VIDEO_EFFECTS_PATH, Program Files");
+        mgpu::diag::info(l);
+    }
+}
+
+static bool vfg_finish(stream_state &s, std::unique_lock<std::mutex> &lk)
+{
+    if (!g_vfgp.on) return true;
+    const vfg_pend p = g_vfgp;
+    g_vfgp.on = false;
+    if (!p.input) { g_vfg_prev_ok = false; return true; }
+    g_vfg_prev_ok = true;               // this frame is now in buffer p.cur ...
+    g_vfg_slot = p.cur ^ 1u;            // ... and the next one goes to the other
+    if (!p.gen || p.n == 0u || p.k >= stream_state::FG_SETS) return true;
+    ID3D12Resource *dst[3] = {};
+    bool have = s.fg_out[p.k] != nullptr;
+    dst[0] = s.fg_out[p.k];
+    for (unsigned e = 0; e + 1u < p.n && e < 2u && have; ++e)
+    {
+        dst[e + 1u] = s.fg_outx[p.k][e];
+        have = dst[e + 1u] != nullptr;
+    }
+    bool ok = false;
+    if (have && !g_vfg_cl_stuck)
+    {
+        for (unsigned i = 0; i < p.n; ++i) dst[i]->AddRef();   // ours while the stream lock is released
+        lk.unlock();
+        double ms = 0.0;
+        ok = mgpu::vfg::generate(p.prev, p.cur, p.n, &ms);
+        lk.lock();
+        bool alive = s.armed;
+        if (ok && alive)
+        {
+            alive = vfg_copy_out(s, lk, dst, p.n, p.prev, p.cur, p.f);
+            ok = alive && g_vfg_copied;
+        }
+        for (unsigned i = 0; i < p.n; ++i) dst[i]->Release();
+        if (!alive) return false;
+    }
+    if (!ok && s.fg_ready == p.f) { s.fg_ready_gen = false; s.fg_ready_n = 0; }   // shown without in-between frames
+    return true;
+}
+
+// ---- LR153 (CAD1): HOLD A NEW FRAME'S COPY UNTIL THE DRAWING HAS FINISHED ----
+//
+// Bridge thread only, stream lock NOT held. See copy_after_draw.hpp. Spins (with
+// SwitchToThread) for at most `allowed_ms`; the counters (s_cad) are this thread's only.
+
+static long long cad_now()
+{
+    LARGE_INTEGER q{};
+    QueryPerformanceCounter(&q);
+    return q.QuadPart;
+}
+
+static void cad_hold(double allowed_ms)
+{
+    namespace cad = mgpu::copy_after_draw;
+    ++s_cad.frames;
+    LARGE_INTEGER fq{};
+    QueryPerformanceFrequency(&fq);
+    ID3D12Fence *const pf = g_fg_pfence.load(std::memory_order_acquire);   // this thread's, AddRef'd
+    if (pf == nullptr || fq.QuadPart <= 0) { ++s_cad.nofence; return; }
+    if (allowed_ms < 0.2) { ++s_cad.noroom; return; }
+    const double per_ms = (double)fq.QuadPart / 1000.0;
+    const long long t0 = cad_now();
+    const long long end = t0 + (long long)(allowed_ms * per_ms);
+    const long long win = (long long)((double)g_cad_win_us.load(std::memory_order_relaxed) / 1000.0 * per_ms);
+    unsigned long long target = g_cad_sub_fv.load(std::memory_order_acquire);
+    const UINT64 done0 = pf->GetCompletedValue();
+    if (done0 == UINT64_MAX) { ++s_cad.nofence; return; }   // removed device
+    const cad::start how = cad::decide(target, done0, g_cad_due.load(std::memory_order_acquire), t0, end, win);
+    if (how == cad::start::now) { ++s_cad.none; return; }
+
+    bool timed_out = false;
+    if (how == cad::start::after_next)
+    {
+        // Wait for it to be sent. A cleared plan with no new drawing means the
+        // present did not reach the GPU: nothing to wait for.
+        const unsigned long long before = target;
+        for (;;)
+        {
+            target = g_cad_sub_fv.load(std::memory_order_acquire);
+            if (target > before) break;
+            if (g_cad_due.load(std::memory_order_acquire) == 0 &&
+                g_cad_sub_fv.load(std::memory_order_acquire) == before) { target = 0; break; }
+            if (cad_now() >= end) { timed_out = true; break; }
+            SwitchToThread();
+        }
+    }
+    if (!timed_out && target != 0ull)
+    {
+        for (;;)
+        {
+            if (pf->GetCompletedValue() >= target) break;   // UINT64_MAX (removed) ends it too
+            if (cad_now() >= end) { timed_out = true; break; }
+            SwitchToThread();
+        }
+    }
+    const double held = (double)(cad_now() - t0) / per_ms;
+    if (how == cad::start::after_running) ++s_cad.run; else ++s_cad.next;
+    if (timed_out) ++s_cad.timeout;
+    ++s_cad.held;
+    s_cad.sum_ms += held;
+    if (held > s_cad.max_ms) s_cad.max_ms = held;
+}
+
+static void cad_log_maybe()
+{
+    const ULONGLONG now = GetTickCount64();
+    if (s_cad_log_at == 0) { s_cad_log_at = now; return; }
+    if (now - s_cad_log_at < 30000ull) return;
+    s_cad_log_at = now;
+    char l[700];
+    snprintf(l, sizeof l, "[MGPU][CAD1] last 30 s: %llu new frames; copy held after a running drawing %llu, "
+             "held for the next drawing %llu, not needed %llu, no room %llu, gave up at the limit %llu, "
+             "no present fence %llu; held %.3f ms on average, longest %.3f ms.",
+             s_cad.frames, s_cad.run, s_cad.next, s_cad.none, s_cad.noroom, s_cad.timeout, s_cad.nofence,
+             s_cad.held ? s_cad.sum_ms / (double)s_cad.held : 0.0, s_cad.max_ms);
+    mgpu::diag::info(l);
+    s_cad = cad_stats{};
+}
+
 void stream_poll()
 {
     LARGE_INTEGER ne_t0q{};   // LR116: when the bridge started on this frame (the NE2 hold's deadline counts from here)
@@ -30636,6 +33584,38 @@ void stream_poll()
     // question: is the bridge holding s.cs long enough to stall the GAME.
     sfdiag::hold_timer r168_poll(sfdiag::SITE_POLL);
     if (!s.armed || s.summarised) return;
+
+    // LR153 (CAD1): a frame has arrived and its copy is not on the queue yet -
+    // hold it (lock released, DEFECT E's rule) until the drawing that is
+    // running or about to be sent has finished. Once per arrival.
+    if (g_cad_on.load(std::memory_order_relaxed) != 0)
+    {
+        if (!s.copy_queue || s.cq == nullptr)
+        {
+            static bool said = false;
+            if (!said)
+            {
+                said = true;
+                mgpu::diag::info("[MGPU][CAD1] CopyAfterDraw=1 does nothing without the copy queue (CopyQueue=1 or 2).");
+            }
+        }
+        else if (s.nfence != nullptr && s.fg_on != 0u && s.fg_built && !s.rs_hold)
+        {
+            const unsigned long long arr = (unsigned long long)s.nfence->GetCompletedValue();
+            if (arr != ~0ull && arr > s.consumed && arr > s.cq_issued && arr != s.cad_seen)
+            {
+                s.cad_seen = arr;
+                const double allowed = mgpu::copy_after_draw::allowed_ms(
+                    (double)g_cad_max_us.load(std::memory_order_relaxed) / 1000.0,
+                    g_fg_ema_ms.load(std::memory_order_relaxed), s.ll_copy_ms, s.ll_list_ms);
+                lk.unlock();
+                cad_hold(allowed);
+                cad_log_maybe();
+                lk.lock();
+                if (!s.armed || s.summarised) return;   // REV1: released while we waited unlocked
+            }
+        }
+    }
 
     // ---- V28: THE INNER LOOP. Decide, then fall through to the commit. ----
     //
@@ -30788,6 +33768,9 @@ void stream_poll()
                 else
                     (void)fence_poll_wait(s.cqf, s.cqf_value, 2000);   // HARDEN1
             }
+            // LR158 (HC2): the HUD frame's copy list signals its own fence, after cqf.
+            if (s.cqf_ui != nullptr && s.cqf_ui->GetCompletedValue() < s.cqf_ui_value)
+                (void)fence_poll_wait(s.cqf_ui, s.cqf_ui_value, 2000);
             s.ll_pending = 0;
 
             mgpu::diag::info("[MGPU][C2-SR] rebuild step 3: releasing - IF THIS IS THE LAST "
@@ -30867,6 +33850,30 @@ void stream_poll()
     const unsigned long long completed_raw =
         (s.nfence != nullptr) ? (unsigned long long)s.nfence->GetCompletedValue() : 0;
 
+    // LR122 (PT1): the bridge is ready for a frame now (the poll's start - the
+    // previous frame's GPU work was waited for in the previous poll). It takes
+    // one if any arrived, else it is idle. Kept up to date whether PredictSend
+    // is on or not, so turning it on has estimates at once.
+    {
+        const long long pt_now = (long long)ne_t0q.QuadPart;
+        predict_send::on_ready(s.pt, pt_now);
+        if (completed_raw > s.consumed)
+        {
+            predict_send::on_take(s.pt, pt_now);
+            s.pt_was_idle = false;
+        }
+        else
+        {
+            predict_send::on_idle(s.pt, pt_now);
+            // A hold that left GPU 1 waiting: it found nothing within one of its
+            // cycles of a hold. Counted once per wait - the price of a wrong guess.
+            if (!s.pt_was_idle && s.pt_last_hold != 0 && s.pt.cycle.n != 0 &&
+                (double)(pt_now - s.pt_last_hold) < s.pt.cycle.v)
+            { ++s.pt_waits_after_hold; ++s.pt_w_waits; }
+            s.pt_was_idle = true;
+        }
+    }
+
     // L2: the instant this poll first saw the fence move. Every frame the
     // advance exposed became READY at or before now, and this is the earliest
     // moment we could possibly have known.
@@ -30919,7 +33926,13 @@ void stream_poll()
     // consumable. Not at arm time - the geometry is only trustworthy once a
     // seal has carried it across, and CreateFeature costs ~180 ms that would
     // otherwise be spent before we knew the stream worked at all.
-    if (s.neural && !s.nr_tried && s.consumed < completed_raw)
+    // LR134: brought up whether or not NR is on. Neural=0 used to skip this, and
+    // everything hangs off it - scaling (SR), foveation, the bridge window's size
+    // and frame generation (run_nr below is the pass-through that feeds it) - so a
+    // run started with Neural=0 showed only the game's own frames, unscaled, with
+    // no generated frames. The panel's switch never had that problem: it keeps the
+    // stage up and turns only NR off (NO1). Now Neural=0 at start does the same.
+    if (!s.nr_tried && s.consumed < completed_raw)
     {
         // V29. Only latched once the attempt actually reached NGX. A stale
         // session clears the latch below and comes back in ~120 frames.
@@ -30931,6 +33944,10 @@ void stream_poll()
             ndev = st().device;
         }
         s.nr_ok = (ndev != nullptr) && stream_nr_create(s, ndev);
+        if (s.nr_ok && !s.neural)   // LR134
+            mgpu::diag::info("[MGPU][P6.4] neural stage up with neural rendering OFF (Neural=0): the game's frames "
+                             "pass through - scaling and frame generation run as usual. The panel switch turns NR "
+                             "back on without a restart.");
 
         // V31. No retry, no stale-session special case. If CreateFeature
         // fails it fails the way it always has, and if it kills the process
@@ -31093,8 +34110,10 @@ void stream_poll()
         // REV6: never reset the allocator under a list that may still run (a
         // previous wait timed out). Try again on the next poll.
         if (s.nf != nullptr && s.nf->GetCompletedValue() < s.nf_value) return;
+        if (s.hc_halt) return;   // LR158 (HC2): stopped after a withheld second package
         HRESULT bh = s.na->Reset();
         if (SUCCEEDED(bh)) bh = s.nl->Reset(s.na, nullptr);
+        s.ui_tiles_valid = false; s.ui_tiles_cl = nullptr;   // LR124 (HT1): the tile map is per list
         if (SUCCEEDED(bh))
         {
             for (unsigned long long bf = s.consumed + 1;
@@ -31284,8 +34303,11 @@ void stream_poll()
             // idle (rs_hold), nothing is copied ahead of the frame evaluated
             // now - its copy is finished when the evaluate is, so the next poll
             // starts idle. A few frames without the overlap, once per change.
-            const bool spec_ok = s.cq_gated && s.ll_on == 0u && poll_backlog <= 1ull && !s.rs_hold;
-            if (s.cq_gated && s.ll_on == 0u && !spec_ok && s.cq_issued < f + 1) ++s.cq_spec_suppressed;
+            // LR153 (CAD1): no copy armed before its frame has arrived - the hold
+            // in stream_poll decides when it starts.
+            const bool cad = g_cad_on.load(std::memory_order_relaxed) != 0;
+            const bool spec_ok = s.cq_gated && s.ll_on == 0u && poll_backlog <= 1ull && !s.rs_hold && !cad;
+            if (s.cq_gated && s.ll_on == 0u && !cad && !spec_ok && s.cq_issued < f + 1) ++s.cq_spec_suppressed;
             const unsigned long long want = (!s.rs_hold && (spec_ok || completed > f)) ? (f + 1) : f;
             // FIX6: copy f itself if no half holds it, then (when wanted) f+1
             // into the OTHER half. Frames between are never evaluated
@@ -31297,7 +34319,13 @@ void stream_poll()
                 ok = stream_cq_submit(s, f, ii);
                 if (ok && f > s.cq_issued) s.cq_issued = f;
             }
-            if (ok && want > f && cq_half_of(s, f + 1) == 2u &&
+            s.cj_f = 0;   // LR156-psc8 (CJ1): nothing held from an earlier poll
+            if (ok && want > f && cq_half_of(s, f + 1) == 2u && cj_on())
+            {
+                s.cj_f = f + 1; s.cj_half = 1u - ii;   // CJ1: sent right after this frame's neural job
+                g_cj_held.fetch_add(1, std::memory_order_relaxed);
+            }
+            else if (ok && want > f && cq_half_of(s, f + 1) == 2u &&
                 stream_cq_submit(s, f + 1, 1u - ii))
             {
                 if (f + 1 > s.cq_issued) s.cq_issued = f + 1;
@@ -31332,9 +34360,15 @@ void stream_poll()
         const bool fr_hud   = use_cq ? (s.cq_hud_ok[ii] != 0u)
                                      : hl_frame_ok(s, slot, f, ii);   // HL1
         if (fr_hud) s.hud_src_ii[ii] = s.hud_slot_src[slot].load(std::memory_order_relaxed);   // HLD2
+        // LR156-psc9 (HC1): this frame's HUD copy is behind cqf_ui, not cqf - nothing before
+        // the split below may touch tex_ui[ii].
+        // LR158 (HC2): decided by how THIS frame's HUD copy went (cq_hc), not by whether HC1 is still on -
+        // a frame copied by the second list keeps its cqf_ui wait even if HC1 stopped since.
+        const bool hc_frame = use_cq && fr_hud && s.cq_hc[ii] != 0u && s.cqf_ui != nullptr;
 
         // REV6: see the bulk path - not while the previous list may still run.
         if (s.nf != nullptr && s.nf->GetCompletedValue() < s.nf_value) return;
+        if (s.hc_halt) return;   // LR158 (HC2): stopped after a withheld second package
         {   // BW1: bytes this frame reads from system memory onto the neural card
             unsigned long long b = s.payload_bytes;
             if (fr_depth) b += s.depth_bytes;
@@ -31345,6 +34379,15 @@ void stream_poll()
         const bool hl3 = hl3_frame(s, fr_hud);   // HL3: game's own frame, no NR / generation
         const bool nr_on = s.neural && !hl3;
         const long long cp_nr_t0 = mgpu::cpuprof::on() ? mgpu::cpuprof::qpc() : 0;   // CP1: NR record
+        // LR149: what the present thread may show, as it was before this frame was
+        // recorded - put back if the frame's GPU work is never produced.
+        const unsigned long long pub_ready = s.fg_ready;
+        const unsigned pub_k = s.fg_ready_k;
+        const bool pub_gen = s.fg_ready_gen;
+        const unsigned pub_n = s.fg_ready_n;
+        const unsigned pub_show = s.fg_ready_show;
+        s.ns_rf_now = false;   // LR149 (NS1)
+        s.hc_wait = false; s.hc_first = false;   // LR156-psc9 (HC1)
         HRESULT h = s.na->Reset();
         if (SUCCEEDED(h)) h = s.nl->Reset(s.na, nullptr);
         int gt_slot = -1;   // GT1
@@ -31355,6 +34398,7 @@ void stream_poll()
             s.ac_ts_mask = 0; s.ac_ts_resolved = false;   // AC3: a fresh list carries no AMD marks yet
             s.gb_sr_marked = false; s.gb_u_marked = 0; s.gb_x_marked = 0; s.nb_rec_scale = -1;   // GB1 / GB4 / NB1 / NB3
             s.fv_marked = false;   // LR112
+            s.ui_tiles_valid = false; s.ui_tiles_cl = nullptr;   // LR124 (HT1): the tile map is per list
             if (s.ts_ok) s.nl->EndQuery(s.tsheap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
 
             s.nl->CopyBufferRegion(s.nseal, (UINT64)slot * SEAL_STRIDE,
@@ -31406,7 +34450,7 @@ void stream_poll()
                         use_cq ? D3D12_RESOURCE_STATE_COMMON
                                : D3D12_RESOURCE_STATE_COPY_DEST,
                         D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-                if (fr_hud)   // HL1: same lifecycle as tex_in
+                if (fr_hud && !hc_frame)   // HL1: same lifecycle as tex_in; LR156-psc9 (HC1): at the split instead
                     barrier(s.nl, s.tex_ui[ii],
                             use_cq ? D3D12_RESOURCE_STATE_COMMON
                                    : D3D12_RESOURCE_STATE_COPY_DEST,
@@ -32011,6 +35055,7 @@ void stream_poll()
                 const int ne_n = mgpu::nrreuse::interval();
                 bool ne_reuse = false;
                 float mv_el_nr = mv_el;
+                unsigned long long ne_age = 1;   // LR124: game frames back to the kept frame (warp / probe)
                 ID3D12Resource *const ne_target = s.sr_ready ? s.tex_out
                                                              : ((s.passes % 2u == 1u) ? s.tex_out : s.tex_pong);
                 const bool ne_mv = s.mvec_mode == 3 && s.tex_mvec_r[ii] != nullptr && s.mvec_bytes2 != 0 && fr_mvec;
@@ -32026,12 +35071,20 @@ void stream_poll()
                     // LR108: the GPU copy must be the frame the controller accepted.
                     ci.hist_ok = s.ne.kept_fi != 0ull && mgpu::nrreuse::kept_frame() == s.ne.kept_fi &&
                                  mgpu::nrreuse::ready(ne_target);
+                    // LR124: the previous list has completed (REV6 above), so its
+                    // warp / probe counts are read now - a cut it saw makes THIS
+                    // frame neural (through LR123 they were read inside the next
+                    // warp, one decision too late), and NA1's guard is current.
+                    mgpu::nrreuse::poll(s.nf);
                     const bool tf = mgpu::nrreuse::take_fresh();   // always taken: one request, one fresh frame
                     ci.fresh = s.ne.fresh || s.nr_first || tf;
                     ci.reused_since_nr = s.ne.reused;
                     ci.age = s.ne.age(gnow);
+                    ci.unsettled = mgpu::nrreuse::unsettled();   // LR124 (NA1): false unless NrAdapt=1
                     const mgpu::nr_interval::why nw = mgpu::nr_interval::decide(ci);
+                    mgpu::nrreuse::adapt_step();
                     ne_reuse = nw == mgpu::nr_interval::why::reuse;
+                    ne_age = ci.age != 0ull ? ci.age : 1ull;
                     if (ne_reuse) mv_el_nr = (float)ci.age;   // the warp spans back to the kept frame
                     mgpu::nrreuse::note(nw);
                 }
@@ -32632,6 +35685,7 @@ void stream_poll()
                     wi.mv = s.tex_mvec_r[ii]; wi.mv_fmt = (DXGI_FORMAT)s.mvec_format;
                     wi.mv_w = s.mvec_w; wi.mv_h = s.mvec_h;
                     wi.mv_sx = sgn * s.mvec_scale_x * mv_el_nr; wi.mv_sy = sgn * s.mvec_scale_y * mv_el_nr;
+                    wi.span = ne_age;   // LR124
                     if (s.depth_mode != 0 && s.tex_depth[ii] != nullptr && fr_depth)
                     {
                         wi.depth = s.tex_depth[ii];
@@ -33205,6 +36259,12 @@ void stream_poll()
                     // for P6.4 backlog frames that were consumed without NR.
                     g_hud_nr_ok_count.fetch_add(1, std::memory_order_relaxed);
                     g_lat_cap_qpc.store(s.cur_cap_qpc, std::memory_order_relaxed);   // BM1
+                    g_lat_seen_qpc.store(s.cur_seen_qpc, std::memory_order_relaxed);   // LR156-psc2 (PS2)
+                    g_lat_slot.store(s.cur_slot, std::memory_order_relaxed);           // LR156-psc3 (PS2)
+                    {
+                        LARGE_INTEGER rq{}; QueryPerformanceCounter(&rq);
+                        g_lat_ne_rec.store((unsigned long long)rq.QuadPart, std::memory_order_relaxed);   // LR156-psc4
+                    }
                     g_ne_kind.store(ne_n > 1 ? (ne_reuse ? 2 : 1) : 0, std::memory_order_relaxed);   // LR109 NE2
                     g_ne_t0.store((unsigned long long)ne_t0q.QuadPart, std::memory_order_relaxed);    // LR116
                     // C2-SR writes the display-extent result into tex_out
@@ -33218,6 +36278,28 @@ void stream_poll()
                     // shown frame gets once.
                     if (ne_n > 1 && nr_run && !ne_stage_fail && !s.profile && s.present_mode == 0)
                     {
+                        // LR124 (NA1, NrAdapt=1 only): before keep() replaces the kept
+                        // frame, measure how well it would have predicted this one.
+                        // Reads the vectors and depth (still NON_PIXEL_SHADER_RESOURCE
+                        // here) and the kept copies; writes only its counts.
+                        if (ne_mv && s.ne.kept_fi != 0ull && mgpu::nrreuse::kept_frame() == s.ne.kept_fi &&
+                            mgpu::nrreuse::adapt())
+                        {
+                            const unsigned long long pa = s.ne.age(gnow) != 0ull ? s.ne.age(gnow) : 1ull;
+                            const float sgn = s.fg_invert ? -1.0f : 1.0f;
+                            mgpu::nrreuse::warp_in pi;
+                            pi.dev = s.ndev_b; pi.cl = s.nl; pi.q = s.nq;
+                            pi.fence = s.nf; pi.fence_value = s.nf_value + 1ull;   // the Signal after this list
+                            pi.parity = ii;
+                            pi.out = s.nr_final;
+                            pi.mv = s.tex_mvec_r[ii]; pi.mv_fmt = (DXGI_FORMAT)s.mvec_format;
+                            pi.mv_w = s.mvec_w; pi.mv_h = s.mvec_h;
+                            pi.mv_sx = sgn * s.mvec_scale_x * (float)pa; pi.mv_sy = sgn * s.mvec_scale_y * (float)pa;
+                            pi.span = pa;
+                            if (s.depth_mode != 0 && s.tex_depth[ii] != nullptr && fr_depth)
+                            { pi.depth = s.tex_depth[ii]; pi.d_inverted = s.depth_inverted; }
+                            (void)mgpu::nrreuse::probe(pi);
+                        }
                         mgpu::nrreuse::keep_in ki;
                         ki.dev = s.ndev_b; ki.cl = s.nl; ki.out = s.nr_final;
                         if (s.depth_mode != 0 && s.tex_depth[ii] != nullptr && fr_depth) ki.depth = s.tex_depth[ii];
@@ -33335,10 +36417,76 @@ void stream_poll()
                               mv_el, f);
                 // FG1: the in-between frame, while this frame's vectors and
                 // depth are still readable. Only when the final pass wrote.
+                // LR156-psc9 (HC1): end the first package here - everything that reads tex_ui
+                // (the HUD put-back, frame generation's composition, the barriers back) is in the
+                // second, which is sent after a queue Wait on cqf_ui. NS1's split below sees
+                // nl_a set and does not split again. If the second list cannot be reset, the
+                // frame goes out as one package that waits on cqf_ui first (as before HC1).
+                if (hc_frame)
+                {
+                    bool hc_split_now = false;
+                    if (s.nl_a == nullptr && s.nl2 != nullptr && s.na2 != nullptr)
+                    {
+                        HRESULT hh = s.na2->Reset();
+                        if (SUCCEEDED(hh)) hh = s.nl2->Reset(s.na2, nullptr);
+                        if (SUCCEEDED(hh))
+                        {
+                            s.ns_close_fail = s.nl->Close();   // fails only on a bad recording
+                            s.nl_a = s.nl;
+                            s.nl = s.nl2;
+                            hc_split_now = true;
+                        }
+                    }
+                    if (hc_split_now) s.hc_wait = true; else s.hc_first = true;
+                    barrier(s.nl, s.tex_ui[ii], D3D12_RESOURCE_STATE_COMMON,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                }
                 bool ui_done = false;   // HL1
                 if (s.fg_on != 0u && !s.fg_failed && final_pass_ok && !s.profile &&
                     s.present_mode == 0 && !hl3)
                 {
+                    // LR148 (NS1, NRSplit=1): end the first package here (NR + stabilisation)
+                    // and record frame generation onwards into the second list. Both are sent
+                    // at the end, as two submissions, in order, on the same queue.
+                    if (s.ns_on && s.nl2 != nullptr && s.na2 != nullptr && s.nl_a == nullptr)
+                    {
+                        // The previous frame's second list finished: the stream waits for the
+                        // fence signalled after it before recording again (REV6).
+                        HRESULT nh = s.na2->Reset();
+                        if (SUCCEEDED(nh)) nh = s.nl2->Reset(s.na2, nullptr);
+                        if (SUCCEEDED(nh))
+                        {
+                            s.ns_close_fail = s.nl->Close();   // fails only on a bad recording
+                            s.nl_a = s.nl;
+                            s.nl = s.nl2;
+                            s.ns_reset_run = 0;
+                        }
+                        else
+                        {
+                            // LR149: counted apart from ordinary one-package frames; the frame
+                            // goes out as one package. Three in a row turn NS1 off for the run.
+                            ++s.ns_reset_fail;
+                            s.ns_rf_now = true;
+                            static std::atomic<bool> said_rf{ false };   // LR150: the first one, with its code
+                            if (!said_rf.exchange(true, std::memory_order_relaxed))
+                            {
+                                char wl[220];
+                                snprintf(wl, sizeof wl, "[MGPU][NS1] the second list could not be reset (0x%08X) - this "
+                                         "frame goes out as one package. Said once; NS1 turns off after 3 in a row.",
+                                         (unsigned)nh);
+                                mgpu::diag::warn(wl);
+                            }
+                            if (++s.ns_reset_run >= 3u)
+                            {
+                                s.ns_on = false;
+                                char wl[260];
+                                snprintf(wl, sizeof wl, "[MGPU][NS1] the second list could not be reset 3 frames in a "
+                                         "row (last 0x%08X) - NS1 is OFF for the rest of this run; the neural job goes "
+                                         "out as one package.", (unsigned)nh);
+                                mgpu::diag::warn(wl);
+                            }
+                        }
+                    }
                     // NB1: the frame generation stage, whichever generator - for
                     // NVIDIA this is its own evaluate(s) plus the composition.
                     if (s.gb_heap != nullptr) { s.nl->EndQuery(s.gb_heap, D3D12_QUERY_TYPE_TIMESTAMP, 6); s.gb_x_marked |= 2u; }
@@ -33441,9 +36589,21 @@ void stream_poll()
             s.gb_u_was = s.gb_u_marked;
             s.gb_x_was = (s.ts_ok && run_nr) ? s.gb_x_marked : 0u;
             s.nb_scale_was = s.nb_rec_scale;   // NB3
+            s.ts_slot_was = (s.ts_ok && run_nr) ? s.cur_slot : -1;   // LR156-psc6 (PS3)
 
             mgpu::gputime::end(s.nl, gt_slot);   // GT1
             h = s.nl->Close();
+        }
+        // LR148 (NS1): put the first list back in s.nl; the second goes out after it.
+        ID3D12GraphicsCommandList *ns_b = nullptr;
+        if (s.nl_a != nullptr)
+        {
+            ns_b = s.nl;
+            s.nl = s.nl_a;
+            s.nl_a = nullptr;
+            if (SUCCEEDED(h) && FAILED(s.ns_close_fail)) h = s.ns_close_fail;   // the first package is unusable
+            if (FAILED(h)) { ns_b = nullptr; ++s.ns_failed; }
+            s.ns_close_fail = S_OK;
         }
         if (FAILED(h)) { mgpu::gputime::cancel(gt_slot); gt_slot = -1; }   // GT4: never executed
         if (SUCCEEDED(h))
@@ -33463,6 +36623,26 @@ void stream_poll()
             else if (s.copy_queue && s.cqf != nullptr && s.cqf_value != 0 &&
                      s.cqf_value <= (UINT64)completed_raw)
                 qwh = s.nq->Wait(s.cqf, s.cqf_value);
+            // LR158 (HC2): the inline unpack writes tex_ui[ii] on THIS queue too. A HUD-frame copy from
+            // the copy queue's second list signals cqf_ui, not cqf, so the wait above does not cover it:
+            // wait for that as well, with the same guard (only once its frame has arrived - never on a
+            // gated copy).
+            // LR158b (HC3): an unobservable copy (its Signal failed) halts the stream before this point;
+            // if this were ever reached with one, the frame is not submitted (SF1's drop below) rather
+            // than written unordered against it.
+            if (SUCCEEDED(qwh) && !use_cq && s.copy_queue && s.cqf_ui != nullptr)
+            {
+                const int g = ::mgpu::hcpolicy::inline_hud_guard(s.cqf_ui_value, (UINT64)completed_raw,
+                                                                  s.cqf_ui->GetCompletedValue());
+                if (g == 1) qwh = s.nq->Wait(s.cqf_ui, s.cqf_ui_value);
+                else if (g == 2) qwh = E_FAIL;
+            }
+            // LR156-psc9 (HC1): no split this frame - the only package waits for the HUD copy too.
+            if (SUCCEEDED(qwh) && s.hc_first && s.cqf_ui != nullptr)
+            {
+                qwh = s.nq->Wait(s.cqf_ui, (UINT64)f);
+                ++s.hc_single;
+            }
             if (mgpu::gpusafe::gated_submit((int)qwh) == mgpu::gpusafe::submit::drop_frame)
             {
                 // SF1 (rule 1): the list reads what the copy queue writes; without
@@ -33485,16 +36665,141 @@ void stream_poll()
             }
             if (SUCCEEDED(h))   // SF1
             {
+            // LR133 (PD1): the neural list, its CPU submit time carried in the cookie (top bit = neural).
+            if (gt_slot >= 0 && g_pd_on.load(std::memory_order_relaxed) != 0)
+            {
+                const unsigned long long sq = (unsigned long long)fp2_qpc() & ~(1ull << 63);
+                mgpu::gputime::tag(gt_slot, (1ull << 63) | sq);
+                ps4_submit(sq, s.cur_slot, s.cur_fi);   // LR156-psc7 (PS4)
+            }
             ID3D12CommandList *const ls[1] = { s.nl };
             s.nq->ExecuteCommandLists(1, ls);
+            bool hc_partial = false;   // LR158 (HC2): package 1 ran, package 2 was withheld
+            if (ns_b != nullptr)
+            {
+                // LR148 (NS1): a separate submission, so the GPU may run a waiting
+                // drawing from the present queue between the two packages.
+                ID3D12CommandList *const lb[1] = { ns_b };
+                // LR156-psc9 (HC1): the second package reads tex_ui - not before its copy is done.
+                // LR158 (HC2): if the queue Wait cannot be enqueued, a bounded CPU wait for the copy
+                // fence stands in for it (the copy then cannot race package 2); only if that fails too
+                // is package 2 withheld - and then the frame is failed and the stream stopped (below).
+                bool hc_send = true;
+                if (s.hc_wait && s.cqf_ui != nullptr)
+                {
+                    const bool qok = SUCCEEDED(s.nq->Wait(s.cqf_ui, (UINT64)f));
+                    int cpu = 0;
+                    if (!qok)
+                    {
+                        // Error path only: polled with the stream mutex held (bounded), so nothing
+                        // this frame recorded can be released while it waits.
+                        const DWORD w2 = fence_poll_wait(s.cqf_ui, (UINT64)f, 1000);
+                        cpu = (w2 == WAIT_OBJECT_0) ? 0 : (w2 == WAIT_FAILED ? 2 : 1);
+                    }
+                    const ::mgpu::hcpolicy::pkg2 d2 = ::mgpu::hcpolicy::second_package(qok, cpu);
+                    if (d2 == ::mgpu::hcpolicy::pkg2::withhold)
+                    {
+                        hc_send = false;   // SF1: never unordered against the copy queue
+                        hc_partial = true;
+                        ++s.hc_fail;
+                        // Package 1 left resources in its working states and package 2 (which puts
+                        // them back) will never run: no later list may be recorded against the
+                        // states it assumes. The stream stops; the game's own frames go back on.
+                        s.hc_halt = true;
+                        mgpu::gamepresent::stop_session("the neural stream stopped (a frame's second package "
+                                                        "could not be ordered behind the HUD copy)");
+                        static std::atomic<bool> said_hc{false};
+                        if (!said_hc.exchange(true, std::memory_order_relaxed))
+                            mgpu::diag::error("[MGPU][HC2] the neural queue's Wait on the HUD copy fence FAILED and the "
+                                              "copy did not finish within 1 s - the frame's second package is withheld, "
+                                              "the frame is failed and the stream stops for this session. Said once.");
+                    }
+                    else if (d2 == ::mgpu::hcpolicy::pkg2::send_after_cpu_wait)
+                    {
+                        ++s.hc_cpu_wait;
+                        static std::atomic<bool> said_cw{false};
+                        if (!said_cw.exchange(true, std::memory_order_relaxed))
+                            mgpu::diag::warn("[MGPU][HC2] the neural queue's Wait on the HUD copy fence FAILED; the CPU "
+                                             "saw the copy finish, so the second package was sent after it. Said once.");
+                    }
+                    else ++s.hc_split;
+                }
+                if (hc_send) s.nq->ExecuteCommandLists(1, lb);
+                ++s.ns_split;
+            }
+            else if (s.ns_on && !s.ns_rf_now) ++s.ns_single;
+            if (s.na2 != nullptr && !s.hc_nl2)   // LR149: also the last line after NS1 turned itself off; not HC1's list
+            {
+                static long long ns_at = 0;
+                const long long now = fp2_qpc();
+                if (ns_at == 0) ns_at = now;
+                if (now - ns_at >= pt_qpcf() * 30)
+                {
+                    ns_at = now;
+                    char nl[400];
+                    const bool pq = g_pq_high.load(std::memory_order_relaxed) != 0;
+                    snprintf(nl, sizeof nl, "[MGPU][NS1] %s, last 30 s: %llu neural job(s) sent as two packages, %llu "
+                             "as one (no frame generation that frame), %llu as one because the second list could not "
+                             "be reset, %llu not sent (a package failed to close) | present queue %s, neural queue %s%s. "
+                             "Compare PD1's waits and ready gaps with NRSplit=0.",
+                             s.ns_on ? "ON" : "OFF (turned itself off)", s.ns_split, s.ns_single, s.ns_reset_fail,
+                             s.ns_failed, pq ? "HIGH" : "normal", s.nq_high ? "HIGH" : "normal",
+                             (pq && s.nq_high) ? " - EQUAL: set NRQueuePriority=0 for this test" : "");
+                    mgpu::diag::info(nl);
+                    s.ns_split = s.ns_single = s.ns_failed = s.ns_reset_fail = 0;
+                }
+            }
+            if (s.hc_on)   // LR156-psc9 (HC1): every 30 s
+            {
+                static long long hc_at = 0;
+                const long long now = fp2_qpc();
+                if (hc_at == 0) hc_at = now;
+                if (now - hc_at >= pt_qpcf() * 30)
+                {
+                    hc_at = now;
+                    char hl[420];
+                    snprintf(hl, sizeof hl, "[MGPU][HC1] HudCopyLast=1, last 30 s: %llu frame(s) with the HUD frame copied "
+                             "last and the neural job in two packages, %llu in one package (waited for the HUD copy "
+                             "first), %llu copied the old way (its list still busy), %llu failed (that frame without its "
+                             "HUD put back). PS4's copy-in is now the first list only; compare its queue wait with "
+                             "HudCopyLast=0.", s.hc_split, s.hc_single, s.hc_inline, s.hc_fail);
+                    mgpu::diag::info(hl);
+                    s.hc_split = s.hc_single = s.hc_inline = s.hc_fail = 0;
+                }
+            }
+            if (g_vfgp.on) g_vfgp.executed = true;   // LR139 (VF3): the GPU may now write VFG's input buffer
+            g_fp2_nr_sub.store(fp2_qpc(), std::memory_order_relaxed);   // LR126 (FP2)
             if (cp_nr_t0 != 0)   // CP1
             {
                 mgpu::cpuprof::add(mgpu::cpuprof::NR_RECORD, mgpu::cpuprof::qpc() - cp_nr_t0);
                 mgpu::cpuprof::tick();
             }
             ++s.nf_value;
-            h = s.nq->Signal(s.nf, s.nf_value);
-            mgpu::gputime::submitted(gt_slot, SUCCEEDED(h) ? s.nf : nullptr, s.nf_value);   // GT1
+            h = s.nq->Signal(s.nf, s.nf_value);   // also after a withheld package 2: package 1 must drain
+            // LR158 (HC2): the frame's outcome is kept apart from this Signal's result.
+            const ::mgpu::hcpolicy::frame_result hc_r = ::mgpu::hcpolicy::finish(hc_partial, SUCCEEDED(h), true);
+            if (hc_r.timing_discard)   // its end mark and resolve were in package 2
+                mgpu::gputime::discard(gt_slot, SUCCEEDED(h) ? s.nf : nullptr, s.nf_value);
+            else
+                mgpu::gputime::submitted(gt_slot, SUCCEEDED(h) ? s.nf : nullptr, s.nf_value);   // GT1
+            if (hc_r.drop_view)
+            {
+                s.tex_ui_show = nullptr;   // the view must not read this frame's tex_ui (its copy may still run)
+                s.ac_ts_mask = 0; s.ac_ts_resolved = false;   // AC marks resolved in package 2: none
+            }
+            if (s.cj_f != 0)   // LR156-psc8 (CJ1): the held copy, now that the neural job is queued ahead of it
+            {
+                const unsigned long long f1 = s.cj_f;
+                s.cj_f = 0;
+                if (f1 > s.cq_issued && cq_half_of(s, f1) == 2u && stream_cq_submit(s, f1, s.cj_half))
+                {
+                    s.cq_issued = f1;
+                    ++s.cq_ahead;
+                    if (f1 > completed_raw) ++s.cq_spec;
+                    g_cj_sent.fetch_add(1, std::memory_order_relaxed);
+                }
+                else g_cj_dropped.fetch_add(1, std::memory_order_relaxed);   // the next poll copies it as usual
+            }
             // AC3: the AMD marks of this list are readable once the fence passes this value.
             if (SUCCEEDED(h) && s.ac_ts_resolved)   // AC4: into the slot this list resolved into
             { s.ac_ts_pend_mask[s.ac_ts_res_slot] = s.ac_ts_mask; s.ac_ts_pend_fv[s.ac_ts_res_slot] = s.nf_value; }
@@ -33537,10 +36842,15 @@ void stream_poll()
                     wr = WaitForSingleObject(s.nev, 5000);
                     lk.lock();
                 }
+                g_fp2_nr_done.store(fp2_qpc(), std::memory_order_relaxed);   // LR126 (FP2): the wait returned
                 // REV1: stream_shutdown on another thread may have released
                 // every object this loop uses while it waited unlocked.
                 if (!s.armed) return;
                 if (wr != WAIT_OBJECT_0 || fence_device_removed(s.nf)) h = E_FAIL;
+                // LR158 (HC2): package 1 has drained; with package 2 withheld the frame was not produced.
+                if (hc_partial) h = E_FAIL;
+                // LR138 (VF1): VFG's in-between frames for this frame, now that its list is done.
+                if (SUCCEEDED(h) && g_vfgp.on && !vfg_finish(s, lk)) return;
             }
             else if (mgpu::gpusafe::on_signal((int)h) == mgpu::gpusafe::after_signal::hold)
             {
@@ -33562,6 +36872,26 @@ void stream_poll()
         }
         if (FAILED(h))
         {
+            // LR138 (VF1): this frame's VFG input never arrived. LR139 (VF3): and the list that
+            // writes VFG's input buffer may still be running - VFG's buffers are not reused.
+            if (g_vfgp.on && g_vfgp.input && g_vfgp.executed)
+                mgpu::vfg::abandon("the neural list that writes VFG's input did not complete");
+            g_vfgp.on = false; g_vfg_prev_ok = false;
+            // LR149: the frame was recorded but never produced - unpublish it, so the
+            // present thread does not take it as ready once consumed moves to f, and
+            // break the generators' history (the next frame has no valid previous).
+            if (s.fg_ready == f)
+            {
+                s.fg_ready = pub_ready; s.fg_ready_k = pub_k; s.fg_ready_gen = pub_gen;
+                s.fg_ready_n = pub_n; s.fg_ready_show = pub_show;
+            }
+            if (s.fg_on != 0u)
+            {
+                s.fg_prev_valid = false;
+                if (ext_up(s)) s.fsr_frame_id += 2ull;
+                g_fd2_break = FD2_BROKEN_NOT_RUN;
+            }
+            mgpu::vfg_hud::reset_history();
             ++s.nr_lost; s.consumed = f;   // OPT3: was uncounted
             // REV6: a timed-out wait leaves the list possibly still running.
             // Resetting its allocator for the next frame would be undefined
@@ -33582,6 +36912,35 @@ void stream_poll()
     {
         g0_ts_sample(s, s.consumed);
         s.g0_sampled = s.consumed;
+    }
+
+    // LR122 (PT1): every 10 s while PredictSend is on (and once after it was).
+    {
+        const long long now = (long long)ne_t0q.QuadPart;
+        if (s.pt_report_at == 0) s.pt_report_at = now;
+        const bool on = g_pt_on.load(std::memory_order_relaxed) != 0;
+        if (now - s.pt_report_at >= pt_qpcf() * 10 && (on || s.pt_w_held != 0 || s.pt_w_sent != 0))
+        {
+            const unsigned long long tot = s.pt_w_sent + s.pt_w_held;
+            const double pct = tot ? 100.0 * (double)s.pt_w_held / (double)tot : 0.0;
+            const double mb = (double)s.pt_w_held * (double)rs_stage_bytes(s) / (1024.0 * 1024.0);
+            const double tick_ms = 1000.0 / (double)pt_qpcf();
+            const unsigned long long unused = s.nr_skipped - s.pt_w_skipped;
+            char pl[900];
+            int n = snprintf(pl, sizeof pl,
+                "[MGPU][PT1] predictive transport %s, last 10 s: sent %llu, held back %llu (%.1f%%) = %.0f MB not sent | "
+                "sent but not used by GPU 1: %llu | GPU 1 waited soon after a hold: %llu | GPU clock jumps: %llu | "
+                "estimates: game frame %.2f ms, GPU 1 cycle %.2f ms, frame lands %.2f ms after the game finishes it | why sent:",
+                on ? "ON" : "off", s.pt_w_sent, s.pt_w_held, pct, mb, unused, s.pt_w_waits, s.pt_w_clock_jumps,
+                s.pt.interval.v * tick_ms, s.pt.cycle.v * tick_ms, s.pt.lag.v * tick_ms);
+            for (unsigned r = 1; r < predict_send::REASONS && n > 0 && n < (int)sizeof pl - 40; ++r)
+                if (s.pt_w_why[r] != 0) n += snprintf(pl + n, sizeof pl - (size_t)n, " %s %llu,", predict_send::reason_name(r), s.pt_w_why[r]);
+            mgpu::diag::info(pl);
+            s.pt_report_at = now;
+            s.pt_w_sent = s.pt_w_held = s.pt_w_waits = s.pt_w_clock_jumps = 0;
+            s.pt_w_skipped = s.nr_skipped;
+            for (auto &w : s.pt_w_why) w = 0;
+        }
     }
 
     // ---- OPT: periodic accounting. Frames=0 runs never print a summary, so
@@ -33626,6 +36985,13 @@ void stream_poll()
                  s.consumed, s.hud_copies.load(), s.hud_sealed.load(), s.hud_missing.load(),
                  s.hud_rejects.load(), s.hud_lock_skips.load(), s.hud_eval, s.hud_plain,
                  s.ui_failed ? "FAILED (off)" : (s.ui_built ? "ready" : "not built yet"));
+        mgpu::diag::info(line);
+        // LR124 (HT1): how many HUD passes wrote the tile map and how many skipped by it.
+        snprintf(line, sizeof line,
+                 "[MGPU][HT1] HUD tile skip %s: %llu pass(es) wrote the tile map, %llu skipped the tiles with no HUD "
+                 "(they read only the HUD tiles of the two full-size frames)%s.",
+                 g_ht_on.load(std::memory_order_relaxed) != 0 ? "ON" : "OFF", s.ui_ht_write, s.ui_ht_read,
+                 (s.ui_built && s.ui_tiles == nullptr) ? " - no tile map on this run" : "");
         mgpu::diag::info(line);
     }
 

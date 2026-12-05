@@ -38,6 +38,7 @@ void attach(IUnknown *game_swapchain);   // the game's native D3D12 swap chain, 
 void detach(IUnknown *game_swapchain);   // the same chain, at destroy (and before a resize)
 void bridge_presented();                 // the bridge thread, after each S_OK Present
 bool on();                               // GamePresentSkip=1 (read once)
+void stop_session(const char *why);      // LR158: skipping off for the rest of the session (the stream stopped)
 
 } // namespace gamepresent
 } // namespace mgpu

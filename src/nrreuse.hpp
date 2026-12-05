@@ -81,12 +81,31 @@ struct warp_in
     float           mv_sx = 0.0f, mv_sy = 0.0f; // MV -> MV-texture pixels, sign and elapsed frames applied
     ID3D12Resource *depth = nullptr;            // NON_PIXEL_SHADER_RESOURCE, or null
     bool            d_inverted = false;
+    unsigned long long span = 1;                // LR124: game frames the vectors were scaled by (motion per frame)
 };
 // false: nothing was written (the caller falls back). Also false - never a
 // wait - if the descriptor set of this parity may still be read by an earlier
 // list (nr_interval::set_free); the neural stage's one-list-in-flight rule
 // makes that impossible, and the log says so once if it ever happens.
 bool warp(const warp_in &in);
+
+// ---- LR124 (NA1): the motion guard (NrAdapt=1, off by default) ----
+// poll(): read every finished warp / probe count NOW - call it before the
+// decision (the previous list has completed by then), so a cut or a fast turn
+// seen by the last warp makes THIS frame neural. Runs whether or not NrAdapt
+// is on (it is what makes the LR108 cut rule act in time).
+void poll(ID3D12Fence *fence);
+// NrAdapt (mgpu.ini, NrAdaptRej / NrAdaptMotion set the limits), live for the sweep.
+bool adapt();
+void set_adapt(bool on);
+// true: the guard wants this frame neural (adapt() and recent motion / disocclusion).
+bool unsettled();
+// Once per real frame after the decision (counts the calm frames down).
+void adapt_step();
+// On a NEURAL frame with adapt() on, before keep(): measure how well the kept
+// frame would have predicted this one (same inputs as warp(); `out` is only
+// bound, never written). false = nothing recorded.
+bool probe(const warp_in &in);
 
 // Bookkeeping for the log: one call per real frame the stage processed.
 void note(mgpu::nr_interval::why w);

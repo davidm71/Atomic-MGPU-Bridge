@@ -1,8 +1,11 @@
 name: build
 
 on:
+  # CI1 (IN51 review): every working branch, and pull requests into them.
   push:
-    branches: [main]
+    branches: [main, master, fps-hud]
+  pull_request:
+    branches: [main, master, fps-hud]
   workflow_dispatch:
 
 concurrency:
@@ -35,7 +38,7 @@ jobs:
       #   moved by P1.5  reshade_finish_effects
       #   moved by P2.0  FENCE_FLAG_SHARED
       #   moved by P2.1  COMMAND_LIST_TYPE_COPY
-      #   still guarded  GetClockCalibration               -> P2.2
+      #   landed in P2.2 GetClockCalibration (src/gputime.cpp) - check retired (TL2)
       #
       # P2.0 bought the ordered handoff: a cross-adapter shared fence in place
       # of P1.5's frames-elapsed inference. P2.1 spends it - dedicated COPY
@@ -50,23 +53,9 @@ jobs:
       # GetClockCalibration moves in P2.2, nothing here is a performance figure
       # and the logs say so at every site that prints a duration. Widening this
       # pattern to make a build pass deletes the guard rather than moving it.
-      - name: Containment check
-        shell: bash
-        run: |
-          PATTERN='GetClockCalibration'
-          FOUND=0
-          for DIR in src assets; do
-            [ -d "$DIR" ] || continue
-            if grep -rnE "$PATTERN" "$DIR"; then FOUND=1; fi
-          done
-          if [ "$FOUND" -ne 0 ]; then
-            echo "::error::Out-of-scope symbol: GetClockCalibration is still guarded (P2.2)"
-            exit 1
-          fi
-
-      # Headers land FLATTENED at ext/reshade/reshade.hpp — that is the
-      # path CMakeLists.txt adds as an include directory. Downloads stay
-      # in the workspace; MSYS path translation makes /tmp unreliable here.
+      # TL2: the GetClockCalibration containment check is retired - P2.2 landed
+      # it (src/gputime.cpp reads both adapters against a common clock), so the
+      # guard now failed every build on correct source.
       - name: Fetch ReShade headers at pinned SHA
         shell: bash
         run: |
@@ -125,10 +114,15 @@ jobs:
           }
 
       - name: Configure
-        run: cmake -B build -A x64
+        # CI1: the CPU-only tests (adapter selection, Steam overlay guard, FG
+        # clock, AMD FSR chain) are built and run on every push.
+        run: cmake -B build -A x64 -DMGPU_BUILD_TESTS=ON
 
       - name: Build
         run: cmake --build build --config Release
+
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure
 
       # Multi-config generators may append a per-config subdirectory, so
       # locate by name rather than assuming a path. The extension must
@@ -306,6 +300,7 @@ jobs:
           echo "--- mgpu.ini keys as shipped ---"
           grep -vE '^\s*(;|$)' _deploy/mgpu.ini || true
 
+
       # The artifact is seven files. Stated as a number so that a file added to
       # assets/ without a decision cannot reach a user's game folder unnoticed.
       #
@@ -313,7 +308,7 @@ jobs:
       # that file is in a subdirectory, so `ls -1 _deploy` would see one entry
       # named reshade-shaders and count a directory as a file - it would pass
       # at seven whether the shader was inside it or not.
-      - name: Verify the artifact is exactly the seven-file set
+      - name: Verify the artifact is exactly the release set
         shell: bash
         run: |
           COUNT=$(find _deploy -type f | wc -l)
@@ -325,6 +320,6 @@ jobs:
 
       - uses: actions/upload-artifact@v4
         with:
-          name: mgpu_bridge
+          name: atomic_mgpu_bridge
           path: _deploy/
           if-no-files-found: error

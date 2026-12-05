@@ -558,6 +558,25 @@ void ui_read(ui_state &out);
 // OPT2: late-latch, live from the next frame. Also written to mgpu.ini by the
 // panel so the next launch starts the same way. Age is clamped to 0..4.
 void ui_set_late_latch(bool on);
+// LR122 (PT1): predictive frame transport (PredictSend), live
+void ui_set_predict_send(bool on);
+bool ui_predict_send();
+// LR124 (HT1): HUD pass tile skip (HudTileSkip), live; the sweep's +t0 / +t1
+void ui_set_hud_tile_skip(bool on);
+bool ui_hud_tile_skip();
+// LR125 (FP1): the first in-between frame on the timetable (FGFirstOnGrid), live; the sweep's +f0 / +f1
+void ui_set_fg_first_on_grid(bool on);
+bool ui_fg_first_on_grid();
+// LR127 (FP3/FP4): precise frame waits (FGPreciseWait), first-frame hold (FGHandoffHold); live; sweep +p / +h
+void ui_set_fg_precise_wait(bool on);
+bool ui_fg_precise_wait();
+void ui_set_fg_handoff_hold(bool on);
+bool ui_fg_handoff_hold();
+// LR128 (FP5): per-slot screen trim (FGScreenTrim 0 off / 1 measure / 2 trim); live; sweep +s0 / +s1 / +s2
+void ui_set_fg_screen_trim(int mode);
+int ui_fg_screen_trim();
+// LR127 (FP4): call on the bridge thread right after fg_handoff returned true (no lock held).
+void fg_handoff_hold();
 // FG1/FG2: frame generation prototype. Mode 0 off, 1 on, 2 motion view.
 // FG2: the bridge thread hands each finished NR frame (and its in-between
 // frame) to a present thread, which paces them; true means handed over and
@@ -570,6 +589,9 @@ void ui_set_frame_gen(int mode);   // 0 off, 1 ours, 2 motion view, 3 AMD FSR 3
 int  ui_frame_gen_last();          // FSR1: the mode CTRL+ALT+G turns back on
 int  ui_fsr_state();               // FSR1: 0 not tried, 1 up, -1 failed
 int  ui_dlssg_state();             // DLSSG1: 0 not tried, 1 up, -1 failed
+int  ui_vfg_status();              // LR138: NVIDIA VFG - 0 off, 1 preparing, 2 ready, 3 failed
+bool ui_vfg_standing_in();         // LR138: VFGFallback=1 and VFG is standing in right now
+int  ui_vfg_mult();                // LR138: VFGMultiplier
 int  ui_fg_mult();                 // DLSSG2: 2..6, what FGMultiplier asks for
 int  ui_fg_mult_running();         // MFG6: what NVIDIA FG is producing now, 0 = not generating
 // DMF1: dynamic multiplier (NVIDIA FG): per-pair count toward a target fps.
@@ -706,6 +728,9 @@ void bw_set_aside(bool on);
 bool bw_mouse(HWND self, UINT msg, WPARAM wp, LPARAM lp, LRESULT *res);
 bool bw_on_top();
 bool bw_panel();            // BT5: the ReShade panel is open on the picture's runtime
+// LR156-psc6 (MB1): both cards' memory against Windows' budget, every 30 s while PacingProbe or
+// RingResidency is on. Bridge thread only, holding no lock (DXGI calls - DEFECT E).
+void mem_report_tick();
 void bw_set_panel(bool up);
 void sc_cover_mouse(int x, int y, unsigned btn, int wheel);
 bool sc_cover_mouse_get(float *u, float *v, unsigned *btn, int *wheel);   // false: no message yet / panel not up

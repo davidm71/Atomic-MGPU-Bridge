@@ -28,6 +28,10 @@ namespace hookprobe
 void init(IUnknown *d3d12_queue);    // once, a D3D12 direct queue (the bridge's); makes and drops the probe chain
 void tick();                         // bridge thread, often: re-reads every 10 s, logs a change
 void last(char *out, unsigned n);    // the last chain seen ("" before init) - for the crash reports
+// LR154 (GP4): does a call to fn leave Windows' own dxgi.dll? True when fn itself,
+// or any of up to six jumps at the start of its code, lands outside it - another
+// program's hook. who = where it goes (module+offset). Any thread; reads memory only.
+bool foreign(const void *fn, char *who, unsigned n);
 
 } // namespace hookprobe
 } // namespace mgpu
