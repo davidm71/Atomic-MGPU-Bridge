@@ -143,6 +143,10 @@ All of them can be changed in the panel's hotkey section: Ctrl and/or Alt with A
 
 Since 3.157 the bridge skips the game's own Present while its picture covers the game window (`GamePresentSkip=2`). If a game freezes or stutters, or an in-game frame counter or overlay stops updating, set `GamePresentSkip=0` in mgpu.ini. Games whose swap chain uses a frame-latency waitable object are left alone automatically.
 
+**The panel key (Home) also does something in the game.** The panel opens on ReShade's overlay key, and the game still receives that key - in The Witcher 3, Home hides the HUD, so opening the panel also hid the dialogue. Rebind that action in the game's key bindings, or move the panel to a key the game does not use: in the game's `ReShade.ini` and `ReShade2.ini`, under `[INPUT]`, set `KeyOverlay=35,0,0,0` (35 = End; the numbers are key code, Ctrl, Shift, Alt). Shift + that key still opens ReShade's own menu.
+
+**Driver reset (the picture disappears and the game is back in its own window).** If Event Viewer shows `nvlddmkm` events 13 / 153 for the neural card, set `GpuCrashInfo=1` to have the log name the GPU work that failed, and `RestartAfterReset=1` to have the bridge start again by itself a few seconds later (both off by default).
+
 ## Reporting a problem
 
 Set `DetailedLog=1` in `mgpu.ini` (or tick "Detailed log" in the panel), reproduce the

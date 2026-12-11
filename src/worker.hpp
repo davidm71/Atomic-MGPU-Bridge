@@ -30,4 +30,8 @@ namespace mgpu::worker
     // the game session - a later swapchain event does not start it again.
     // The game keeps running on its own card. Signal-only, any thread.
     void user_exit();
+    // RR1 (LR175): true once, when a restart after a driver reset is due. The
+    // caller (the game's Present) then starts the bridge as a new game
+    // swapchain would: ensure_started() + adapter::on_swapchain.
+    bool restart_due();
 }

@@ -2479,14 +2479,15 @@ static void draw_mgpu_overlay_body(reshade::api::effect_runtime *)
             static int lp1 = -1;
             if (lp1 < 0) lp1 = mgpu::gpu1::ui_ini_read("PresentLatency1", 0) == 1 ? 1 : 0;
             bool on = lp1 != 0;
-            if (ui_tip(ImGui::Checkbox("Low-latency present##lp1", &on), "At most one finished frame waits in Windows' queue before the screen,\ninstead of up to three: a few ms less delay. Best with G-SYNC.\nRestart to apply.") &&
+            if (ui_tip(ImGui::Checkbox("Low-latency present##lp1", &on), "At most one finished frame waits in Windows' queue before the screen,\ninstead of up to three: a few ms less delay. Best with G-SYNC.\nONLY WITHOUT FRAME GENERATION - it is ignored while frame generation is on.\nRestart to apply.") &&
                 mgpu::gpu1::ui_ini_write("PresentLatency1", on ? 1 : 0))
                 lp1 = on ? 1 : 0;
             ImGui::SameLine();
             ImGui::TextDisabled("(restart)");
             if (ImGui::IsItemHovered() || ImGui::IsItemActive())
                 ImGui::SetTooltip("At most one finished frame waits in Windows' queue before the screen,\n"
-                                  "instead of up to three: a few ms less delay. Best with G-SYNC.");
+                                  "instead of up to three: a few ms less delay. Best with G-SYNC.\n"
+                                  "Only without frame generation - ignored while frame generation is on.");
         }
 
         // PB2: the bridge window's buffers (needs a restart: the chain is made with them).
@@ -4250,7 +4251,7 @@ static void draw_mgpu_overlay_body(reshade::api::effect_runtime *)
     ImGui::TextDisabled("Atomic MGPU Bridge %s (davidm71) | build %s, %s | %s %s",
                         MGPU_VERSION_STR, MGPU_SOURCE_TAG, MGPU_FLAVOUR, __DATE__, __TIME__);
     ImGui::TextDisabled("Something wrong? Send ReShade.log from the game's exe folder to:");
-    ImGui::TextDisabled("github.com/davidm71/Neural-coprocessor");
+    ImGui::TextDisabled("github.com/davidm71/Atomic-MGPU-Bridge");
 
     // UI6: Expand all / Collapse all lasts one frame; the open set is saved once.
     g_ui_force = -1;
@@ -5065,6 +5066,17 @@ static void on_present(reshade::api::command_queue *queue,
     // flushes are ahead of it on the game's queue. Inert while the effect
     // event feeds the bridge (HookPoint=0) or always (HookPoint=1).
     hp_present_feed(queue, swapchain);
+    // RR1 (LR175): after a driver reset took the neural card's device, the bridge
+    // starts again from the game's own chain - the same two calls as
+    // on_init_swapchain makes for a new chain (RestartAfterReset=1 only).
+    if (swapchain != nullptr)
+        if (reshade::api::device *rd = swapchain->get_device())
+            if ((rd->get_api() == reshade::api::device_api::d3d11 || hp_is_game_chain(swapchain)) &&
+                mgpu::worker::restart_due())
+            {
+                mgpu::worker::ensure_started();
+                mgpu::adapter::on_swapchain(swapchain, false);
+            }
     // HD2: follow the game's own HDR setting. The bridge's chain is always on the
     // second card's D3D12 device, so a D3D11 chain or a D3D12 chain on the game's
     // card is the game's. ReShade tracks the colour space the game sets.
@@ -5262,7 +5274,7 @@ static void on_present(reshade::api::command_queue *queue,
                          ? "ERROR 204 - THE GAME'S EFFECT RUNTIME HAS NEVER RUN, AND THAT IS "
                            "THE FAULT. Same code as the bridge window is showing. [R138] above "
                            "states it once with what to check, and "
-                           "github.com/davidm71/Neural-coprocessor/issues if that does not "
+                           "github.com/davidm71/Atomic-MGPU-Bridge/issues if that does not "
                            "resolve it."
                          : ((tap == 0ull)
                                 ? "The effect pass runs; ReShade has no depth bound yet."
@@ -5289,7 +5301,7 @@ static void on_present(reshade::api::command_queue *queue,
              "many - a BRIDGE line reading '0 of N' with no GAME line means all N went to the "
              "bridge. Measured on 007 First Light, 2026-09-15: 14 effects compiled, all of "
              "them enumerated by the BRIDGE runtime, none by the game's. IF THAT DOES NOT "
-             "RESOLVE IT: github.com/davidm71/Neural-coprocessor/issues - attach this file.",
+             "RESOLVE IT: github.com/davidm71/Atomic-MGPU-Bridge/issues - attach this file.",
              n);
     mgpu::diag::error(l138);
 }

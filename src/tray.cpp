@@ -98,7 +98,7 @@ void show_about_box()
              "generation and the display on a second one.\n"
              "\n"
              "By davidm71 - a fork of MGPU Bridge by Marcelo Guibout.\n"
-             "github.com/davidm71/Neural-coprocessor\n"
+             "github.com/davidm71/Atomic-MGPU-Bridge\n"
              "\n"
              "MIT licence. NVIDIA DLSS files are not included and are not redistributed.",
              mgpu::about_version(), mgpu::about_build());

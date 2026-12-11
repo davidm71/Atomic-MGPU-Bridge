@@ -100,6 +100,16 @@ namespace mgpu { HMODULE module_handle(); }
 
 namespace mgpu::worker
 {
+// RR1 (LR175): restart after a driver reset (RestartAfterReset=1, off by default).
+// When the bridge thread tore down because its device was REMOVED, a restart is
+// asked for a few seconds later; the game's own Present starts it (dllmain:
+// restart_due), exactly as a new game swapchain would. At most 3 per session.
+namespace
+{
+    std::atomic<unsigned long long> g_rr_at{0};   // tick the restart is due at, 0 = none
+    std::atomic<unsigned> g_rr_count{0};
+}
+bool g_user_exit_peek();
 namespace
 {
     struct state
@@ -1841,6 +1851,12 @@ namespace
         // the GPU before releasing the chain, and is a no-op for the chain
         // when none was created (the no-window path is unaffected).
         (void)hotkey_ok;   // HK1: nothing registered, nothing to unregister
+        // RR1: was this exit a device loss? Read before the device is released.
+        bool rr_lost = false;
+        {
+            HRESULT rr_reason = S_OK;
+            rr_lost = mgpu::gpu1::device_removed_reason(rr_reason) && rr_reason != S_OK;
+        }
         mgpu::capture::shutdown();   // VR1/BM1: finish a recording or benchmark in progress
         mgpu::framewarp::shutdown(); // FW1: stop the mouse hook
 
@@ -1927,11 +1943,41 @@ namespace
         }
 
         rearm();
+        // RR1: ask for a restart once the driver has had time to recover.
+        if (rr_lost && !g_user_exit_peek() && mgpu::gpu1::ui_ini_read("RestartAfterReset", 0) == 1)
+        {
+            const unsigned n = g_rr_count.fetch_add(1) + 1;
+            char l[260];
+            if (n <= 3)
+            {
+                g_rr_at.store(GetTickCount64() + 5000ull);
+                snprintf(l, sizeof l, "[MGPU][RR1] the neural card's device was lost (driver reset): the bridge "
+                         "restarts in about 5 s, on the game's next frame (restart %u of 3 this session).", n);
+                mgpu::diag::warn(l);
+            }
+            else
+            {
+                snprintf(l, sizeof l, "[MGPU][RR1] the neural card's device was lost again - already restarted 3 "
+                         "times this session, so the bridge stays off. Restart the game.");
+                mgpu::diag::error(l);
+            }
+        }
         return 0;
     }
 }
 
 namespace { std::atomic<bool> g_user_exit{false}; }   // TR4
+bool g_user_exit_peek() { return g_user_exit.load(); }   // RR1
+
+bool restart_due()
+{
+    const unsigned long long at = g_rr_at.load(std::memory_order_relaxed);
+    if (at == 0 || GetTickCount64() < at || g_user_exit.load()) return false;
+    unsigned long long expect = at;
+    if (!g_rr_at.compare_exchange_strong(expect, 0ull)) return false;   // one caller wins
+    mgpu::diag::warn("[MGPU][RR1] restarting the bridge after the driver reset.");
+    return true;
+}
 
 void user_exit()
 {

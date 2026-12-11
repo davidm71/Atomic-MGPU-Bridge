@@ -73,6 +73,9 @@ const char *const kRelease[] = {
     "[MGPU][HK13]",                        // HK13: a fixed hotkey put back
     "[MGPU][HK14]",                        // HK14: the keyboard hook missed a key / its thread is stuck
     "[MGPU][HK15]",                        // HK15: a hotkey moved off an earlier default
+    "[MGPU][LP2]",                         // LP2 (LR175): low-latency present set aside / paused for frame generation
+    "[MGPU][GC1]",                         // GC1 (LR175): crash recorder on (GpuCrashInfo=1) and its report
+    "[MGPU][RR1]",                         // RR1 (LR175): restart after a driver reset (RestartAfterReset=1)
     "[MGPU][AS1]",                         // AS1: NR architecture answer (RTX 20/30/40)
 };
 bool release_line(const char *line)

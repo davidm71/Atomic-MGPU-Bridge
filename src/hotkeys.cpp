@@ -308,6 +308,12 @@ std::atomic<DWORD> g_kb_tid{0};
 std::atomic<unsigned> g_arrow[3];   // KS3: LEFT, RIGHT (no CTRL/ALT), any arrow
 std::atomic<unsigned long long> g_esc_until{0};   // PO3: the panel was drawn - Esc is ours until then
 std::atomic<unsigned long long> g_hk_any_t[256];  // HK14: last key-down the hook saw (injected too)
+// HK16 (LR175): when the hook was last called for ANY key, and its slowest call
+// (microseconds). A miss with no call at all for seconds = Windows is not
+// calling the hook (dropped or skipped); with recent calls = that one key went
+// past it. The slowest call says whether Windows had reason to skip it.
+std::atomic<unsigned long long> g_kb_last_call{0};
+std::atomic<unsigned long long> g_kb_max_us{0};
 bool g_kb_started = false;   // TL2: the pinned hook thread was started
 binding g_guard[A_COUNT] = {};        // copy of the bindings the hook reads
 std::atomic<unsigned> g_guard_n{0};
@@ -322,7 +328,22 @@ unsigned char hook_mods()
     return m;
 }
 
+static LRESULT kb_proc_body(int code, WPARAM wp, LPARAM lp);
 LRESULT CALLBACK kb_proc(int code, WPARAM wp, LPARAM lp)
+{
+    // HK16: time every call (two QPC reads), never more.
+    LARGE_INTEGER a, b, f;
+    QueryPerformanceCounter(&a);
+    g_kb_last_call.store(GetTickCount64(), std::memory_order_relaxed);
+    const LRESULT r = kb_proc_body(code, wp, lp);
+    QueryPerformanceCounter(&b);
+    QueryPerformanceFrequency(&f);
+    const unsigned long long us = f.QuadPart > 0 ? (unsigned long long)((b.QuadPart - a.QuadPart) * 1000000LL / f.QuadPart) : 0ull;
+    unsigned long long m = g_kb_max_us.load(std::memory_order_relaxed);
+    while (us > m && !g_kb_max_us.compare_exchange_weak(m, us, std::memory_order_relaxed)) {}
+    return r;
+}
+static LRESULT kb_proc_body(int code, WPARAM wp, LPARAM lp)
 {
     if (code == HC_ACTION)
     {
@@ -866,12 +887,14 @@ static void hook_watch()
             if (said < 8)
             {
                 ++said;
-                char nm[32], l[300];
+                char nm[32], l[420];
                 key_name(vk, nm, sizeof nm);
+                const unsigned long long lc = g_kb_last_call.load(std::memory_order_relaxed);
                 snprintf(l, sizeof l, "[MGPU][HK14] the keyboard hook MISSED %s (Windows saw it go down, the hook did not; "
-                         "%u so far) - MGPU panel up: %s, hook thread last answered %llu ms ago. Re-installing the hook.",
+                         "%u so far) - MGPU panel up: %s | HK16: hook last called %llu ms ago (any key), slowest call "
+                         "%llu us | its thread answered the last 2 s ping %llu ms ago. Re-installing the hook.",
                          nm, misses, now < g_esc_until.load(std::memory_order_relaxed) + 500 ? "yes" : "no",
-                         pong ? now - pong : 0ull);
+                         lc ? now - lc : ~0ull, g_kb_max_us.load(std::memory_order_relaxed), pong ? now - pong : 0ull);
                 mgpu::diag::warn(l);
             }
             if (tid != 0 && now - last_rehook >= 1000)

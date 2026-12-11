@@ -27,6 +27,7 @@ add_library(mgpu_bridge SHARED
     ${MGPU_RC_SOURCES}
     src/dllmain.cpp
     src/diag.cpp
+    src/dred.cpp
     src/adapter.cpp
     src/adapter_selection.cpp
     src/worker.cpp

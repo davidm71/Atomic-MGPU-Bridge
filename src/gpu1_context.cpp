@@ -1,5 +1,6 @@
 // MGPU Bridge - the private D3D12 device on the selected adapter (T3;
 // the device-removal poll accessor arrives with T4)
+#include "dred.hpp"   // GC1 (LR175)
 #include "ring_lab_d3d12.hpp"
 #include "adaptive_ring_policy.hpp"
 #include <windows.h>
@@ -288,6 +289,8 @@ bool create_device(const adapter::selection_result &sel)
              sel.game_luid_known ? "known, see [MGPU][T2] final line" : "unknown");
     mgpu::diag::info(line);
 
+    // GC1 (LR175): the crash recorder must be on before the device is made.
+    mgpu::dred::enable_if_asked(ui_ini_read("GpuCrashInfo", 0) == 1);
     ID3D12Device *dev = nullptr;
     HRESULT hr = D3D12CreateDevice(static_cast<IUnknown *>(sel.selected_adapter),
                                    D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev));
@@ -586,6 +589,9 @@ static std::atomic<int> g_dr_ineff{0};          // 1 = lowering NR did not help:
 static std::atomic<int> g_nr_backlog{0};
 static std::atomic<unsigned long long> g_nr_backlog_ms{0};   // when it was last written (stale = ignored)
 static std::atomic<int> g_qd_on{-1};            // QueueGuard: -1 not read yet, 0 off, 1 on
+// LP2 (LR175): the frame generation mode as fg_mode_set last set it, read without
+// the stream lock by the present thread (-1 = not set yet: the ini decides).
+static std::atomic<int> g_fg_mirror{-1};
 static std::atomic<unsigned long long> g_qd_holds{0}, g_qd_hold_us{0};
 static std::atomic<const char *> g_dr_skip{nullptr};
 static std::atomic<unsigned long long> g_dr_skip_ms{0};
@@ -2482,6 +2488,21 @@ bool create_present_chain(HWND hwnd)
         // frame waits in Windows' present queue (see present_frame). Read when
         // the chain is made: changing it needs a restart.
         lp1 = ui_ini_read("PresentLatency1", 0) == 1;
+        // LP2 (LR175): one frame of queue cannot carry generated frames - at
+        // 4x the present thread waited on every refresh, threw away more than
+        // half the in-between frames and stalled Presents for 50-120 ms (user
+        // log 2026-12-11). With frame generation on, the chain is made as before.
+        if (lp1)
+        {
+            const int fgm = g_fg_mirror.load(std::memory_order_relaxed);
+            if ((fgm >= 0 ? fgm : ui_ini_read("FrameGen", 0)) != 0)
+            {
+                lp1 = false;
+                mgpu::diag::info("[MGPU][LP2] PresentLatency1=1 ignored: frame generation is on, and a one-frame "
+                                 "queue cannot carry its frames (it drops in-between frames and stalls). "
+                                 "It applies only without frame generation.");
+            }
+        }
         scd.Flags = lp1 ? (UINT)DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0u;
         chain_flags = scd.Flags;
 
@@ -2827,6 +2848,7 @@ bool create_present_chain(HWND hwnd)
         const HRESULT clr = dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
                                                    allocator[i], nullptr,
                                                    IID_PPV_ARGS(&cl[i]));
+        if (SUCCEEDED(clr)) mgpu::dred::name(cl[i], L"MGPU present");   // GC1
         if (FAILED(clr))
             return fail("CreateCommandList", clr);
         // CreateCommandList returns the list in the RECORDING state. The
@@ -3152,6 +3174,24 @@ bool present_frame(float r, float g, float b)
     // never hangs the present thread (it then presents as before).
     t_pf_lat_ms = t_pf_slot_ms = t_pf_call_ms = 0.0;   // LR126 (FP2)
     t_pf_pc = t_pf_st_pc = 0; t_pf_st_kind = 0; t_pf_st_qpc = 0;   // LR128 (FP5)
+    // LP2 (LR175): frame generation switched on after a low-latency chain was
+    // made - give the queue its usual depth back and stop waiting; switched off
+    // again - one frame of queue once more.
+    if (lat_wait != nullptr)
+    {
+        static bool lp2_paused = false;
+        const bool fg_now = g_fg_mirror.load(std::memory_order_relaxed) > 0;
+        if (fg_now != lp2_paused)
+        {
+            const HRESULT lh = sc->SetMaximumFrameLatency(fg_now ? 3u : 1u);
+            lp2_paused = fg_now;
+            char ll[200];
+            snprintf(ll, sizeof ll, "[MGPU][LP2] low-latency present %s (0x%08X): frame generation is %s.",
+                     fg_now ? "paused, queue back to 3" : "back on, queue 1", (unsigned)lh, fg_now ? "on" : "off");
+            mgpu::diag::info(ll);
+        }
+        if (lp2_paused) lat_wait = nullptr;
+    }
     if (lat_wait != nullptr)
     {
         cp_pf.pause();   // CP1
@@ -3187,6 +3227,7 @@ bool present_frame(float r, float g, float b)
                      "GetDeviceRemovedReason=0x%08X - the loop stops presenting",
                      step, hr, (unsigned)reason);
             mgpu::diag::error(line);
+            if (FAILED(reason)) mgpu::dred::report(dev, "the neural card (present)");   // GC1
         }
         return false;
     };
@@ -26696,6 +26737,7 @@ static void fg_mode_set(int mode)
 #ifdef MGPU_PRODUCTION
     if (mode == 2) mode = 1;   // MV1: motion view is a diagnostic-build tool - the built-in generator instead
 #endif
+    g_fg_mirror.store(mode, std::memory_order_relaxed);   // LP2
     {
         stream_state &s = str();
         std::lock_guard<std::mutex> lk(s.cs);
@@ -30775,6 +30817,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
             if (SUCCEEDED(h))
                 h = ndev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, s.na, nullptr,
                                             IID_PPV_ARGS(&s.nl));
+            if (SUCCEEDED(h)) mgpu::dred::name(s.nl, L"MGPU neural (NR, SR, frame generation)");   // GC1
             if (SUCCEEDED(h)) h = s.nl->Close();
             // LR148 (NS1, NRSplit=1, experiment, off by default): a second list for the
             // frame-generation half of the neural job. Not fatal: without it, one package.
@@ -30786,6 +30829,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
                 HRESULT nh = ndev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&s.na2));
                 if (SUCCEEDED(nh))
                     nh = ndev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, s.na2, nullptr, IID_PPV_ARGS(&s.nl2));
+                if (SUCCEEDED(nh)) mgpu::dred::name(s.nl2, L"MGPU neural, second list");   // GC1
                 if (SUCCEEDED(nh)) nh = s.nl2->Close();
                 if (SUCCEEDED(nh))
                 {
@@ -30903,6 +30947,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
                         ch = ndev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY,
                                                      s.cqa[i], nullptr,
                                                      IID_PPV_ARGS(&s.cql[i]));
+                    if (SUCCEEDED(ch)) mgpu::dred::name(s.cql[i], L"MGPU ring copy-in");   // GC1
                     if (SUCCEEDED(ch)) ch = s.cql[i]->Close();
                 }
                 if (SUCCEEDED(ch))
@@ -34167,6 +34212,7 @@ static bool vfg_copy_out(stream_state &s, std::unique_lock<std::mutex> &lk, ID3D
         if (FAILED(s.ndev_b->CreateCommandAllocator(t, IID_PPV_ARGS(&g_vfg_ca)))) { g_vfg_ca = nullptr; return true; }
         if (FAILED(s.ndev_b->CreateCommandList(0, t, g_vfg_ca, nullptr, IID_PPV_ARGS(&g_vfg_cl))))
         { g_vfg_cl = nullptr; g_vfg_ca->Release(); g_vfg_ca = nullptr; return true; }
+        mgpu::dred::name(g_vfg_cl, L"MGPU VFG");   // GC1
         g_vfg_cl->Close();
         g_vfg_cl_dev = s.ndev_b;
     }
