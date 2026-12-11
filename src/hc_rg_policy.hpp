@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cmath>
 
 namespace mgpu
 {
@@ -148,6 +149,7 @@ struct measured
     bool ok;          // every copy completed; spread is valid
     copy_end end;     // how the measurement ended (done when ok)
     double spread;    // % (slowest - fastest) / fastest, when ok
+    double score = 0.0; // LR161: absolute cost, zero = legacy selection
 };
 
 const unsigned MAX_RINGS = 8;
@@ -162,6 +164,7 @@ struct plan
     bool release[MAX_RINGS];      // free these
     bool measured_ok[MAX_RINGS];
     double spread[MAX_RINGS];
+    double score[MAX_RINGS];
 };
 
 // The ring check. mode 1 = measure only, 2 = replace an uneven ring (up to 3 new),
@@ -172,6 +175,11 @@ struct plan
 //     else one new ring is made and used unmeasured, else the arm fails;
 //   - a removed device fails the arm (every ring may then be released);
 //   - a measurement that failed before any copy ran leaves its ring usable, unmeasured.
+// LR169: make(i) may also say the device was removed - never an ordinary "could not make" (which keeps the
+// best ring so far): a removed device ends the check like a removed measurement, every ring is freed.
+enum class made { ok, failed, removed };
+inline made as_made(bool b) { return b ? made::ok : made::failed; }
+inline made as_made(made m) { return m; }
 template <class Make, class Measure>
 plan check_rings(int mode, double pct, Make make, Measure measure)
 {
@@ -181,7 +189,9 @@ plan check_rings(int mode, double pct, Make make, Measure measure)
     bool need_spare = false;
     for (unsigned t = 0; t < tries && p.made < MAX_RINGS; ++t)
     {
-        if (!make(p.made)) break;
+        const made r = as_made(make(p.made));
+        if (r == made::removed) { p.removed = true; p.abort = true; break; }
+        if (r != made::ok) break;
         const unsigned i = p.made++;
         const bool last = (t + 1u == tries);
         const bool force = (mode == 3 && t == 0);
@@ -190,6 +200,7 @@ plan check_rings(int mode, double pct, Make make, Measure measure)
         if (quarantine(m.end)) { p.quarantined[i] = true; need_spare = true; break; }
         p.measured_ok[i] = m.ok;
         p.spread[i] = m.ok ? m.spread : 1e30;
+        p.score[i] = m.ok && std::isfinite(m.score) && m.score > 0.0 ? m.score : 0.0;
         if (!m.ok) break;                                  // measuring is not possible here: stop
         const bool even = m.spread <= pct;
         if ((even && !force) || mode == 1 || last) break;
@@ -199,13 +210,26 @@ plan check_rings(int mode, double pct, Make make, Measure measure)
         for (unsigned i = 0; i < p.made; ++i)
         {
             if (p.quarantined[i]) continue;
-            if (p.chosen < 0 || p.spread[i] < p.spread[(unsigned)p.chosen]) p.chosen = (int)i;
+            if (p.chosen < 0) { p.chosen = (int)i; continue; }
+            const unsigned c = (unsigned)p.chosen;
+            // Prefer valid measurements, then absolute transfer cost when both have it.
+            // Preserve the legacy spread policy for old callers / unavailable scores.
+            if (p.measured_ok[i] != p.measured_ok[c]) {
+                if (p.measured_ok[i]) p.chosen = (int)i;
+            } else if (p.score[i] > 0.0 && p.score[c] > 0.0) {
+                if (p.score[i] < p.score[c] || (p.score[i] == p.score[c] && p.spread[i] < p.spread[c])) p.chosen = (int)i;
+            } else if (p.spread[i] < p.spread[c]) p.chosen = (int)i;
         }
-        if (p.chosen < 0 && need_spare && p.made < MAX_RINGS && make(p.made))
+        if (p.chosen < 0 && need_spare && p.made < MAX_RINGS)
         {
-            p.chosen = (int)p.made;   // made after a quarantine: used unmeasured
-            p.spread[p.made] = 1e30;
-            ++p.made;
+            const made r = as_made(make(p.made));
+            if (r == made::removed) { p.removed = true; p.abort = true; }
+            else if (r == made::ok)
+            {
+                p.chosen = (int)p.made;   // made after a quarantine: used unmeasured
+                p.spread[p.made] = 1e30;
+                ++p.made;
+            }
         }
         if (p.chosen < 0) p.abort = true;
     }

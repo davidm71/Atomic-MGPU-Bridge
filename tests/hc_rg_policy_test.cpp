@@ -32,6 +32,33 @@ static rgpolicy::plan run(int mode, double pct, script &s)
 static rgpolicy::measured ok(double spread) { return { true, rgpolicy::copy_end::done, spread }; }
 static rgpolicy::measured bad(rgpolicy::copy_end e) { return { false, e, 0.0 }; }
 
+// LR169: candidate 0 made and measured uneven, candidate 1 reports a removed device.
+static void rg_removed_on_make_tests()
+{
+    using namespace mgpu;
+    for (int mode : {2, 3}) {
+        std::vector<int> made_list;
+        const rgpolicy::plan p = rgpolicy::check_rings(mode, 3.0,
+            [&](unsigned i) { if (i == 1) return rgpolicy::made::removed; made_list.push_back((int)i); return rgpolicy::made::ok; },
+            [&](unsigned, bool, bool) { return rgpolicy::measured{ true, rgpolicy::copy_end::done, 20.0 }; });
+        CHECK(p.removed && p.abort);
+        CHECK(p.made == 1 && made_list.size() == 1);
+        CHECK(p.release[0] && !p.quarantined[0]);       // ring 0 is freed, not used
+    }
+    {   // a plain failure on candidate 1 still keeps candidate 0
+        const rgpolicy::plan p = rgpolicy::check_rings(2, 3.0,
+            [&](unsigned i) { return i == 1 ? rgpolicy::made::failed : rgpolicy::made::ok; },
+            [&](unsigned, bool, bool) { return rgpolicy::measured{ true, rgpolicy::copy_end::done, 20.0 }; });
+        CHECK(!p.removed && !p.abort && p.chosen == 0 && p.made == 1 && !p.release[0]);
+    }
+    {   // removed while making the spare after a quarantine: nothing is used, everything freed
+        const rgpolicy::plan p = rgpolicy::check_rings(2, 3.0,
+            [&](unsigned i) { return i == 1 ? rgpolicy::made::removed : rgpolicy::made::ok; },
+            [&](unsigned, bool, bool) { return rgpolicy::measured{ false, rgpolicy::copy_end::timed_out, 0.0 }; });
+        CHECK(p.removed && p.abort && p.made == 1 && p.release[0] && !p.quarantined[0]);
+    }
+}
+
 static void hc_tests()
 {
     using namespace hcpolicy;
@@ -111,6 +138,16 @@ static void ring_tests()
         script s; s.m = { ok(9.0) };
         plan p = run(1, 3.0, s);
         CHECK(p.made == 1 && p.chosen == 0 && !p.abort);
+    }
+    { // LR161: faster but slightly less uniform candidate wins over a uniformly slow one.
+        script s; s.m = {{true,copy_end::done,1.0,13.0},{true,copy_end::done,2.0,11.0}};
+        plan p=run(3,3.0,s);
+        CHECK(p.chosen==1 && p.made==2 && p.release[0]);
+    }
+    { // LR161: do not retry solely on high absolute cost (no hardware-independent target).
+        script s; s.m = {{true,copy_end::done,1.0,30.0}};
+        plan p=run(2,3.0,s);
+        CHECK(p.chosen==0 && p.made==1);
     }
     { // INJECTED: the first ring's test copy times out -> quarantined; a spare ring is made and used.
         script s; s.m = { bad(copy_end::timed_out) };
@@ -209,6 +246,7 @@ static void hc3_gp6_tests()
 
 int main()
 {
+    rg_removed_on_make_tests();
     hc_tests();
     hc3_gp6_tests();
     classify_tests();

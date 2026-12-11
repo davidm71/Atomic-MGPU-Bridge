@@ -231,6 +231,7 @@ target_link_libraries(mgpu_bridge PRIVATE
 target_compile_options(mgpu_bridge PRIVATE /W3)
 
 
+
 option(MGPU_BUILD_TESTS "Build CPU-only adapter policy tests" OFF)
 if(MGPU_BUILD_TESTS)
     enable_testing()
@@ -348,6 +349,9 @@ if(MGPU_BUILD_TESTS)
     add_executable(mgpu_hc_rg_policy_test tests/hc_rg_policy_test.cpp)
     target_include_directories(mgpu_hc_rg_policy_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     add_test(NAME mgpu_hc_rg_policy_test COMMAND mgpu_hc_rg_policy_test)
+    add_executable(mgpu_lp_policy_test tests/lp_policy_test.cpp)   # LR168: RingLargePages decisions
+    target_include_directories(mgpu_lp_policy_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_lp_policy_test COMMAND mgpu_lp_policy_test)
     # LR139 (VF3): vfg_abi.hpp against NVIDIA's own headers (not in this repository).
     # cmake -DMGPU_VFG_ABI_CUDA_INCLUDE=<CUDA include> -DMGPU_VFG_ABI_SDK_INCLUDE=<VFX SDK nvvfx\include>
     #       [-DMGPU_VFG_ABI_FEATURE_INCLUDE=<features\nvvfxvideoframegeneration\include>]
@@ -375,4 +379,18 @@ if(MGPU_BUILD_TESTS)
         add_test(NAME mgpu_mvec_sync_itest COMMAND mgpu_mvec_sync_itest)
         set_tests_properties(mgpu_mvec_sync_itest PROPERTIES TIMEOUT 120)   # a blocking wait fails, never stalls
     endif()
+endif()
+
+# RG4: isolated experimental ring-transfer benchmark, not shipped by default.
+option(MGPU_BUILD_RING_LAB "Build standalone RingLab diagnostic" OFF)
+if(MGPU_BUILD_RING_LAB AND WIN32)
+    add_subdirectory(tools/ring_lab)
+endif()
+if(MGPU_BUILD_TESTS)
+    add_executable(mgpu_ring_lab_layout_test tests/ring_lab_layout_test.cpp)
+    target_include_directories(mgpu_ring_lab_layout_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_ring_lab_layout_test COMMAND mgpu_ring_lab_layout_test)
+    add_executable(mgpu_adaptive_ring_policy_test tests/adaptive_ring_policy_test.cpp)
+    target_include_directories(mgpu_adaptive_ring_policy_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_adaptive_ring_policy_test COMMAND mgpu_adaptive_ring_policy_test)
 endif()

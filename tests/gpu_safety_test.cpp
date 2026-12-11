@@ -82,6 +82,15 @@ int main()
                       TIMED_OUT{ true, false, false }, NOT_WAITED{ false, false, false },
                       REMOVED{ true, false, true };
 
+    // LR164: staged-only speculative gate cancellation is NOT producer release.
+    CHECK(staged_gate_cancellable(DONE,true,false,6019,6019));
+    CHECK(!staged_gate_cancellable(DONE,false,false,6019,6019));
+    CHECK(!staged_gate_cancellable(DONE,true,true,6019,6019));
+    CHECK(!staged_gate_cancellable(DONE,true,false,6020,6019));
+    CHECK(!staged_gate_cancellable(TIMED_OUT,true,false,6019,6019));
+    CHECK(!staged_gate_cancellable(REMOVED,true,false,6019,6019));
+    CHECK(!proven(producer_coverage(DONE,6020,6019,false)));
+
     // ---- repeated shutdown timeouts: the drain stays on, every launch waits (bounded) and keeps
     {
         bool drain = true;
@@ -145,6 +154,31 @@ int main()
     CHECK(fence_now(0, 0, false) == fence_read::reached);
     // the verdict still frees in both cases - only the label differs
     CHECK(may_free(group::g0_transfer, queue_state{ false, false, true }, DONE, DONE, DONE));
+
+    // LR162-audit1: a successful old fence never proves newly recorded work.
+    CHECK(proven(producer_coverage(DONE, 6, 6, false)));
+    CHECK(!proven(producer_coverage(DONE, 7, 6, false)));
+    CHECK(!proven(producer_coverage(DONE, 1, 0, false)));
+    CHECK(!proven(producer_coverage(DONE, 6, 6, true)));
+    CHECK(!proven(producer_coverage(TIMED_OUT, 6, 6, false)));
+    CHECK(proven(producer_coverage(REMOVED, 7, 6, true)));
+    CHECK(may_release_arrival_gate(producer_coverage(DONE, 6, 6, false)));
+    CHECK(!may_release_arrival_gate(producer_coverage(DONE, 7, 6, false)));
+    CHECK(!may_release_arrival_gate(producer_coverage(DONE, 6, 6, true)));
+    CHECK(may_release_arrival_gate(REMOVED));
+    // Failed speculative copy Signal: keep the actual enqueued frame high-water.
+    CHECK(highest_submitted(12, 13) == 13);
+    CHECK(highest_submitted(13, 12) == 13);
+    CHECK(trailing_copy_target(12, 13) == 14);
+    CHECK(trailing_copy_target(13, 12) == 14);
+    CHECK(trailing_copy_target(0, 0) == 1);
+    CHECK(trailing_copy_target(~0ull-1, 0) == 0);
+    CHECK(trailing_copy_target(~0ull, 0) == 0);
+    // A completed old value must not satisfy the fresh trailing drain.
+    { sim_fence f; f.completed=12; f.target=14; f.done_at_ms=15;
+      CHECK(sim_drain(f, trailing_copy_target(12,13), 10, 10).what == teardown::free_all); }
+    { sim_fence f; f.completed=13; f.target=13; f.done_at_ms=0;
+      CHECK(sim_drain(f, trailing_copy_target(12,13), 10, 10).what == teardown::keep_all); }
 
     std::printf("gpu_safety_test: %d/%d passed\n", g_n - g_fail, g_n);
     return g_fail == 0 ? 0 : 1;

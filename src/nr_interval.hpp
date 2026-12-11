@@ -197,6 +197,52 @@ inline bool cut(unsigned long long px, unsigned long long rejected)
     return px > 0ull && rejected * 100ull > px * 60ull;
 }
 
+// ---- LR171 (NE3): the HUD on reused frames when it is part of the picture ----
+// With HUD-less mode off, or on but no HUD-less texture found (Cyberpunk, Black
+// Myth, Halo), the HUD is inside the picture NR worked on, so the warp would
+// move it with the scene: it jumps on every reused frame and back on the next
+// neural one (seen as HUD flicker at NrInterval=2). A pixel that kept its
+// colour at the SAME screen position from the kept game frame to this one,
+// while the scene under it moved, is a still overlay (HUD, crosshair,
+// subtitles): it shows the kept neural frame unmoved there. The test compares
+// GAME frames with GAME frames (the kept frame's input and this frame's), never
+// the neural look with the raw one. Mirrored by the warp kernel in
+// nrreuse.cpp, which gets these numbers as constants.
+struct hud_params
+{
+    float still = 0.03f;          // colour change (0..1, largest channel) that still counts as "the same"
+    float margin = 0.04f;         // the moved scene must differ by at least 2 x that + this
+    float min_motion_px = 0.5f;   // below this the warp barely moves the pixel: nothing to keep still
+    unsigned neighbours = 3;      // a pixel with this many still neighbours (of 8) is held too: HUD edges
+};
+// Values compared on 0..1; HDR float values are compressed x / (1 + x) first.
+inline float hud_value(float x, bool is_float)
+{
+    if (x < 0.0f) x = 0.0f;
+    return is_float ? x / (1.0f + x) : x;
+}
+inline float hud_diff(const float a[3], const float b[3], bool is_float)
+{
+    float m = 0.0f;
+    for (int i = 0; i < 3; ++i)
+    {
+        float d = hud_value(a[i], is_float) - hud_value(b[i], is_float);
+        if (d < 0.0f) d = -d;
+        if (d > m) m = d;
+    }
+    return m;
+}
+// ds: this frame vs the kept game frame at the same position; dw: this frame
+// vs the kept game frame where the motion vectors say the pixel came from.
+inline bool hud_still_pixel(float ds, float dw, float motion_px, const hud_params &p)
+{
+    return motion_px >= p.min_motion_px && ds <= p.still && dw >= 2.0f * ds + p.margin;
+}
+inline bool hud_hold(bool centre, unsigned still_neighbours, const hud_params &p)
+{
+    return centre || still_neighbours >= p.neighbours;
+}
+
 // ---- LR124 (NA1): the motion guard, NrAdapt=1 ----
 // NrInterval still sets the most frames in a row that may be reused; the
 // guard only ever turns a reuse into a neural frame. It reads one measurement

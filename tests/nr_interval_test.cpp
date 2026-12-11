@@ -435,6 +435,40 @@ static void test_level()
     CHECK(lv.n == 0 && lv.hold(1.0, 20.0) == 0.0);
 }
 
+// LR171 (NE3): still overlays on reused frames when the HUD is in the picture
+static void test_hud_hold()
+{
+    using namespace mgpu::nr_interval;
+    const hud_params p;
+    // a HUD pixel: same colour where it was, the moved scene under it differs a lot
+    CHECK(hud_still_pixel(0.0f, 0.30f, 6.0f, p));
+    CHECK(hud_still_pixel(0.03f, 0.10f, 6.0f, p));        // 2*0.03 + 0.04 = 0.10: on the line
+    CHECK(!hud_still_pixel(0.03f, 0.0999f, 6.0f, p));
+    // the scene itself: it changed where it was, the warp found it again
+    CHECK(!hud_still_pixel(0.25f, 0.01f, 6.0f, p));
+    // a flat area (sky, a wall): unchanged in both places - nothing to hold, warp as usual
+    CHECK(!hud_still_pixel(0.0f, 0.0f, 6.0f, p));
+    CHECK(!hud_still_pixel(0.01f, 0.03f, 6.0f, p));
+    // a HUD element that changed (a counter ticking): not still, moves with the scene
+    CHECK(!hud_still_pixel(0.20f, 0.30f, 6.0f, p));
+    // no real motion: the warp barely moves the pixel, so nothing to hold
+    CHECK(!hud_still_pixel(0.0f, 0.30f, 0.49f, p));
+    CHECK(hud_still_pixel(0.0f, 0.30f, 0.5f, p));
+    // edges: held by the centre, or by 3 of 8 still neighbours
+    CHECK(hud_hold(true, 0, p));
+    CHECK(hud_hold(false, 3, p));
+    CHECK(!hud_hold(false, 2, p));
+    // colour difference: largest channel, 0..1; HDR float values compressed first
+    { const float a[3] = {0.5f, 0.5f, 0.5f}, b[3] = {0.5f, 0.6f, 0.45f};
+      CHECK(std::fabs(hud_diff(a, b, false) - 0.1f) < 1e-5f); }
+    { const float a[3] = {4.0f, 0.0f, 0.0f}, b[3] = {8.0f, 0.0f, 0.0f};   // 0.8 vs 0.889
+      CHECK(std::fabs(hud_diff(a, b, true) - (8.0f / 9.0f - 0.8f)) < 1e-5f);
+      CHECK(hud_diff(a, b, true) < hud_diff(a, b, false)); }
+    { const float a[3] = {-1.0f, 0.0f, 0.0f}, b[3] = {0.0f, 0.0f, 0.0f};  // negatives clamp to 0
+      CHECK(hud_diff(a, b, false) == 0.0f); }
+    CHECK(hud_value(1e9f, true) <= 1.0f);
+}
+
 int main()
 {
     // NrInterval 1 is exactly the old behaviour: never reuse
@@ -488,6 +522,7 @@ int main()
     test_motion();
     test_level();
     test_deep_pipeline();
+    test_hud_hold();
 
     std::printf("nr_interval_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

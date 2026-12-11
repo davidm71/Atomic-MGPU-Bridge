@@ -1040,7 +1040,7 @@ void start()
     const char *v = mgpu::config::find(buf, strlen(buf), "HudProbe");
     const char *hv = mgpu::config::find(buf, strlen(buf), "HudLess");
     const bool probe_on = v != nullptr && atoi(v) == 1;
-    const bool hl_on = hv != nullptr && atoi(hv) == 1;
+    const bool hl_on = hv == nullptr || atoi(hv) == 1;   // LR171: HudLess is on unless the ini says 0
     const char *fv = mgpu::config::find(buf, strlen(buf), "HudFollow");   // HL5
     g_hl_follow = !(fv != nullptr && atoi(fv) == 0);
     const char *nv = mgpu::config::find(buf, strlen(buf), "HudNewCopy");   // HL8

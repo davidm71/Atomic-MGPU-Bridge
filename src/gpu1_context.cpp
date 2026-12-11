@@ -1,5 +1,7 @@
 // MGPU Bridge - the private D3D12 device on the selected adapter (T3;
 // the device-removal poll accessor arrives with T4)
+#include "ring_lab_d3d12.hpp"
+#include "adaptive_ring_policy.hpp"
 #include <windows.h>
 // ---- V49..V53: THE GHOST MODE ----
 // DirectComposition, and a D3D11 device used ONLY to name an adapter to it.
@@ -51,6 +53,7 @@
 #pragma comment(lib, "version.lib")
 #include "calibrator.hpp"   // R104: jitter compensation
 #include "mgpu_ini_parser.hpp"
+#include "lp_policy.hpp"   // LR168: RingLargePages decisions
 #include "tray.hpp"     // TR1
 #include "screen.hpp"   // R108: the idle screen. Compiled since R108, called since V26.
 #include "live_panel.hpp"   // SV1: no screen saver while the panel is open
@@ -10641,7 +10644,24 @@ namespace
         // took away. THE ACTUAL FIX IS TO STOP PACING THE CONSUMER WITH THE
         // PRESENTER - see the note in stream_poll.
         // (LR156-psc5-ring7, a test-only tag, had 7 here: RoboCop's 6-frame stumble - ring or timing?)
-        static const unsigned RING = 6;
+        static const unsigned RING = 6; // logical depth: never expanded by ARSM
+        static const unsigned PHYSICAL_MAX = mgpu::adaptive_ring::capacity;
+        unsigned physical_slots = RING;
+        bool arsm_enabled = false, arsm_switch = false, arsm_recovery = true, arsm_halt = false;
+        bool lp_want = false, lp_off = false;   // LR167 (LP1): RingLargePages asked / given up for this launch
+        unsigned lp_rings = 0;                  // rings made from large pages this launch
+        mgpu::adaptive_ring::pool arsm;
+        mgpu::adaptive_ring::ledger arsm_frames;
+        unsigned long long arsm_changes = 0, arsm_trials = 0, arsm_rollbacks = 0, arsm_recovered = 0, arsm_unverified = 0;
+        std::array<mgpu::adaptive_ring::slot_reads,mgpu::adaptive_ring::capacity> arsm_reads{};
+        unsigned long long arsm_last_sample = 0, arsm_window_start = 0, arsm_last_sample_ms = 0;
+        bool arsm_missing_said = false;
+        // LR166: why ARSM windows stop completing (Cyberpunk, LR165: five windows, then none).
+        unsigned long long arsm_taken = 0, arsm_note_windows = 0, arsm_note_ms = 0;
+        // LR162-audit1: producer work can be recorded before a seal exists.
+        // Do not free GPU0 objects on a fence that covers only an older frame.
+        std::atomic<unsigned long long> g0_recorded_f{0};
+        bool g0_unobservable = false;
 
         // The bound. See the header comment. Overridable with Frames= in
         // mgpu.ini so the window can be watched for longer than fifteen
@@ -10745,7 +10765,7 @@ namespace
         // number into the slot it is about to seal; the consumer reads it back.
         // Process-local memory, written and read under s.cs, so it needs none
         // of the seal's cross-adapter machinery.
-        unsigned long long slot_game_frame[RING] = {};
+        unsigned long long slot_game_frame[PHYSICAL_MAX] = {};
 
         // LR122 (PT1): predictive frame transport (PredictSend). The rule and
         // its estimates are src/predict_send.hpp; read and written under s.cs
@@ -10753,8 +10773,8 @@ namespace
         // take, idle, arrival lag from GPU 0's timestamps).
         predict_send::state pt;
         predict_send::params pt_p;
-        unsigned long long slot_produce_qpc[RING] = {};  // when the game finished the frame sealed in each slot
-        unsigned long long slot_produce_f[RING] = {};    // LR123: ... and which frame that was (a lag sample must match)
+        unsigned long long slot_produce_qpc[PHYSICAL_MAX] = {};  // when the game finished the frame sealed in each slot
+        unsigned long long slot_produce_f[PHYSICAL_MAX] = {};    // LR123: ... and which frame that was (a lag sample must match)
         long long pt_frame_qpc = 0;                      // the current game frame's
         unsigned long long pt_sent = 0, pt_held = 0, pt_why[predict_send::REASONS] = {};
         unsigned long long pt_waits_after_hold = 0;      // GPU 1 found nothing within a cycle of a hold
@@ -11027,7 +11047,7 @@ namespace
         ID3D12Resource *gstage = nullptr;            // DEFAULT heap, game device
         ID3D12CommandQueue *g0cq = nullptr;          // COPY queue, game device
         ID3D12CommandAllocator *g0ca = nullptr;
-        ID3D12GraphicsCommandList *g0cl[RING] = {};
+        ID3D12GraphicsCommandList *g0cl[PHYSICAL_MAX] = {};
         ID3D12Fence *g0sf = nullptr;                 // game queue -> g0cq hand-off
         unsigned long long stage_last = 0;           // last frame handed to g0cq
         unsigned long long stage_submits = 0, stage_fail = 0;
@@ -11230,6 +11250,7 @@ namespace
         // blocking under it costs.
         UINT64 cqa_value[2] = {};
         unsigned long long cq_issued = 0;      // highest frame whose copy is submitted
+        unsigned long long cq_gate_high = 0;  // LR162-audit1: highest successfully enqueued arrival Wait
         unsigned long long cj_f = 0;           // LR156-psc8 (CJ1): next frame's copy held until the neural job is sent
         unsigned cj_half = 0;                  // CJ1: the tex_in half it goes into
         // FIX6. Which frame each tex_in half holds, and which half the current
@@ -11434,7 +11455,8 @@ namespace
         unsigned long long cur_seen_qpc = 0;   // LR156-psc2 (PS2): seen_fence_at for that frame
         int cur_slot = -1;                     // LR156-psc3 (PS2): its ring slot, (frame_index - 1) % RING as written
         int ts_slot_was = -1;                  // LR156-psc6 (PS3): the slot of the list whose timestamps are read next
-        unsigned long long cur_fi = 0;         // LR156-psc7 (PS4): the frame being consumed (its seal's frame_index)
+        unsigned long long cur_fi = 0;         // the last validated seal frame
+        unsigned long long ps_ne_f = 0;        // LR164: actual frame for the recorded-job diagnostics
         void *fsr_ctx = nullptr;               // ffxContext
         // FD1: depth resampled to the vectors' size for AMD frame generation, which
         // needs both at one size (RE Requiem: depth 2560x1440, vectors 1708x960).
@@ -11743,7 +11765,7 @@ namespace
         // sample stride was 60 and the ring is 3. All 600 frames were checked
         // across all three slots, but nothing in the log said so. The histogram
         // says so, and the stride below is now coprime with the depth.
-        unsigned long long slot_hits[RING] = {};
+        unsigned long long slot_hits[PHYSICAL_MAX] = {};
 
         LARGE_INTEGER freq{};
         double lat_min = 1e30, lat_max = 0.0, lat_sum = 0.0;
@@ -12091,7 +12113,7 @@ namespace
         // These are the only things stream_mvec_copy shared with the consumer.
         // Made atomic, they need no lock at all, and the small mutex below is
         // left with exactly one job.
-        std::atomic<unsigned char> mvec_slot_valid[RING] = {};
+        std::atomic<unsigned char> mvec_slot_valid[PHYSICAL_MAX] = {};
         // FIX5. The frame whose vectors each slot holds, decided when the seal
         // is written (0 = none). mvec_slot_valid is ARMED AT ZERO for the next
         // frame one frame before the slot is rewritten, so a consumer that is
@@ -12101,13 +12123,13 @@ namespace
         // only changes when the slot is sealed for a NEW frame, which also
         // overwrites the colour, so "tag == f" means exactly "frame f's
         // vectors are in this slot".
-        std::atomic<unsigned long long> mvec_slot_frame[RING] = {};
+        std::atomic<unsigned long long> mvec_slot_frame[PHYSICAL_MAX] = {};
         // HL1: the same pair for the HUD-less region.
-        std::atomic<unsigned char> hud_slot_valid[RING] = {};
-        std::atomic<unsigned long long> hud_slot_frame[RING] = {};
+        std::atomic<unsigned char> hud_slot_valid[PHYSICAL_MAX] = {};
+        std::atomic<unsigned long long> hud_slot_frame[PHYSICAL_MAX] = {};
         // HLD2: which game texture each slot's HUD-less copy came from, carried
         // to the menu check so a mismatch names its source.
-        std::atomic<unsigned long long> hud_slot_src[RING] = {};
+        std::atomic<unsigned long long> hud_slot_src[PHYSICAL_MAX] = {};
         unsigned long long hud_src_ii[2] = {};
         unsigned long long ui_cnt_src = 0;
         unsigned hld2_lines = 0, hld2_ok_lines = 0;
@@ -12308,7 +12330,7 @@ namespace
         // remains the authority - it is what crosses the adapter - and the
         // verifier cross-checks the two, so a disagreement is counted rather
         // than silently resolved in favour of whichever was read first.
-        unsigned char depth_slot_valid[RING] = {};
+        unsigned char depth_slot_valid[PHYSICAL_MAX] = {};
 
         unsigned long long depth_unpacks = 0;
         unsigned long long depth_bound = 0, depth_skipped = 0;
@@ -12510,6 +12532,90 @@ namespace
         return s;
     }
 
+
+    // LR162: all future-frame assignments are made once, before publication.
+    // An old GPU submission keeps its physical offset even if its logical
+    // successor later moves. No mutable-map lookup for an already bound frame.
+    static unsigned ring_slot(const stream_state &s, unsigned long long f)
+    {
+        if (!f) return mgpu::adaptive_ring::invalid;
+        if (s.physical_slots == stream_state::RING) return unsigned((f-1)%stream_state::RING);
+        const unsigned k=s.arsm_frames.lookup(f);
+        return k<s.physical_slots?k:mgpu::adaptive_ring::invalid;
+    }
+    static void arsm_event(stream_state &s, const mgpu::adaptive_ring::event &e, unsigned long long f)
+    {
+        using mgpu::adaptive_ring::kind;
+        const char *name=nullptr;
+        switch(e.type){
+            case kind::replace: ++s.arsm_changes; name="replace"; break;
+            case kind::trial: ++s.arsm_trials; name=e.ranked?"ranked reserve trial":"recovery trial"; break;
+            case kind::rollback: ++s.arsm_rollbacks; name=e.ranked?"ranked reserve rejected":"recovery rejected"; break;
+            case kind::unverified: ++s.arsm_unverified; name="trial ended unverified - backup quarantined"; break;
+            case kind::accepted: ++s.arsm_recovered; name=e.ranked?"ranked reserve accepted":"recovery accepted"; break;
+            default: return;
+        }
+        char l[340];snprintf(l,sizeof l,"[MGPU][ARSM] %s f=%llu logical=%u physical %u -> %u slow=%.3f peer=%.3f ms (six active)%s%s",name,f,e.logical,e.old,e.next,e.slow,e.peer,
+            e.reason!=mgpu::adaptive_ring::why::none?" - reason: ":"",mgpu::adaptive_ring::why_name(e.reason));
+        mgpu::diag::info(l);
+    }
+    static bool arsm_fence_done(ID3D12Fence *f, unsigned long long value)
+    {
+        if (!f) return value==0;
+        const auto v=f->GetCompletedValue();
+        return v!=UINT64_MAX && value!=UINT64_MAX && v>=value;
+    }
+    // Stream mutex is held. Early lane hooks use the atomic latches and
+    // their own mutex; teardown takes that mutex before checking coverage.
+    static void halt_ring_stream(stream_state &s,const char *why,bool producer_unobservable=false)
+    {
+        s.arsm_halt=true;
+        s.hc_halt=true;
+        if(producer_unobservable)s.g0_unobservable=true;
+        s.mvec_live.store(false,std::memory_order_release);
+        s.hud_live.store(false,std::memory_order_release);
+        mgpu::gamepresent::stop_session(why);
+    }
+    static void note_g0_record(stream_state &s,unsigned long long f)
+    {
+        auto old=s.g0_recorded_f.load(std::memory_order_relaxed);
+        while(old<f && !s.g0_recorded_f.compare_exchange_weak(old,f,std::memory_order_release,std::memory_order_relaxed)) {}
+    }
+    static unsigned arsm_prepare(stream_state &s,unsigned long long f)
+    {
+        const unsigned logical=unsigned((f-1)%stream_state::RING);
+        if(s.physical_slots==stream_state::RING)return logical;
+        const unsigned existing=s.arsm_frames.lookup(f);
+        if(existing<s.physical_slots)return existing; // never change an assignment already visible to prefetch
+        const auto now=GetTickCount64();
+        // A stale measurement window must not initiate a replacement after
+        // a pause, menu, resize, or prolonged absence of comparable samples.
+        if(s.arsm.expire(now,s.arsm_last_sample_ms))s.arsm_window_start=0;
+        if(s.arsm_enabled&&s.arsm_switch&&!s.arsm_halt&&!s.hc_halt&&!s.stage_fail&&!s.rs_hold&&!s.rs_pending.load(std::memory_order_acquire)&&s.arsm.wants_change(logical,now,s.arsm_recovery)){
+            std::array<bool,mgpu::adaptive_ring::capacity> ready{};
+            // LR164: wait only for the retired slot's own last references.
+            // A future speculative copy can keep the whole queue non-idle.
+            const auto arrival=s.gfence?s.gfence->GetCompletedValue():0ull;
+            const auto copy=s.cqf?s.cqf->GetCompletedValue():0ull;
+            const auto hud=s.cqf_ui?s.cqf_ui->GetCompletedValue():0ull;
+            const auto neural=s.nf?s.nf->GetCompletedValue():0ull;
+            for(unsigned k=0;k<s.physical_slots;++k){
+                if(s.arsm.is_active(k))continue;
+                const auto last=s.arsm.last[k];
+                ready[k]=mgpu::adaptive_ring::reusable(last,s.consumed,arrival,s.arsm_reads[k],copy,hud,neural);
+            }
+            arsm_event(s,s.arsm.prepare(logical,now,ready,s.arsm_recovery),f);
+        }
+        const unsigned k=s.arsm.map[logical];
+        if(!s.arsm_frames.bind(f,k))return mgpu::adaptive_ring::invalid;
+        s.arsm.note_assignment(f,k);
+        return k;
+    }
+    static void arsm_missing(stream_state &s,unsigned long long f)
+    {
+        halt_ring_stream(s,"ARSM immutable frame assignment unavailable");
+        if(!s.arsm_missing_said){s.arsm_missing_said=true;char l[180];snprintf(l,sizeof l,"[MGPU][ARSM] missing immutable frame assignment f=%llu; refusing that transfer",f);mgpu::diag::error(l);}
+    }
 
     // FPS HUD sampler. present_frame is above stream_state in this file, so it
     // reaches the counters through this small bridge. Query the counters only
@@ -15673,6 +15779,15 @@ bool ext_record(stream_state &s, ID3D12GraphicsCommandList *cl, unsigned ii, ID3
 // finishing is not enough.
 static bool g0_stage_release(stream_state &s, bool game_q_done)
 {
+    // Direct transfer still records GPU0 queries into g0tsrb. There is no
+    // staging queue to drain in that configuration; GPU0 owns their lifetime.
+    if (s.g0cq == nullptr && !game_q_done)
+    {
+        if (s.g0tsrb != nullptr) s.g0tsrb->Unmap(0, nullptr);
+        s.g0tsrb = nullptr; s.g0tsrb_cpu = nullptr; s.g0ts = nullptr;
+        mgpu::diag::warn("[MGPU][GS2] GPU0 direct-copy timing objects KEPT: producer completion unproven.");
+        return false;
+    }
     if (s.g0cq != nullptr)
     {
         ID3D12Fence *df = nullptr;
@@ -15717,13 +15832,13 @@ static bool g0_stage_release(stream_state &s, bool game_q_done)
                 : "[MGPU][GS1] teardown: the GPU 0 staging copy queue did not finish within 2 s - it and "
                   "the buffers it reads and writes are KEPT (not freed).");
             s.g0cq = nullptr; s.gstage = nullptr; s.g0ca = nullptr; s.g0sf = nullptr; s.g0cts = nullptr;
-            for (unsigned k = 0; k < stream_state::RING; ++k) s.g0cl[k] = nullptr;
+            for (unsigned k = 0; k < s.physical_slots; ++k) s.g0cl[k] = nullptr;
             if (s.g0tsrb != nullptr) s.g0tsrb->Unmap(0, nullptr);
             s.g0tsrb = nullptr; s.g0tsrb_cpu = nullptr; s.g0ts = nullptr;
             return false;
         }
     }
-    for (unsigned k = 0; k < stream_state::RING; ++k)
+    for (unsigned k = 0; k < s.physical_slots; ++k)
         if (s.g0cl[k] != nullptr) { s.g0cl[k]->Release(); s.g0cl[k] = nullptr; }
     if (s.g0cts != nullptr) { s.g0cts->Release(); s.g0cts = nullptr; }
     if (s.g0sf != nullptr) { s.g0sf->Release(); s.g0sf = nullptr; }
@@ -15829,10 +15944,31 @@ static bool g0_stage_release(stream_state &s, bool game_q_done)
             }
         }
 
-        if (s.cq_gated && s.nfence != nullptr && s.cq_issued > 0 &&
-            s.nfence->GetCompletedValue() < (UINT64)s.cq_issued)
+        // A fence cannot cover a recorded but unsealed/unsignalled frame,
+        // or prove a staging submission whose Signal failed. Keep GPU0's
+        // referenced objects unless the device is actually gone.
+        if (s.gdev != nullptr && FAILED(s.gdev->GetDeviceRemovedReason()))
+            sf_g0q = mgpu::gpusafe::queue_state{sf_g0q.waited,false,true};
+        const auto sf_g0_recorded=s.g0_recorded_f.load(std::memory_order_acquire);
+        const bool staged_gate_safe=mgpu::gpusafe::staged_gate_cancellable(sf_g0q,
+            s.stage_on!=0 && s.gstage!=nullptr && s.g0cq!=nullptr && s.gfence!=nullptr,
+            s.g0_unobservable,s.stage_last,sf_g0_to);
+        sf_g0q=mgpu::gpusafe::producer_coverage(sf_g0q,sf_g0_recorded,sf_g0_to,s.g0_unobservable);
+        if (!mgpu::gpusafe::proven(sf_g0q) && (sf_g0_recorded>sf_g0_to || s.g0_unobservable))
+            mgpu::diag::warn("[MGPU][GS2] GPU0 recorded work is not fully covered by the arrival fence; keeping producer objects.");
+
+        bool gate_blocked=false;
+        if (s.cq_gated && s.nfence != nullptr && s.cq_gate_high > 0 &&
+            s.nfence->GetCompletedValue() < (UINT64)s.cq_gate_high)
         {
-            (void)s.nfence->Signal((UINT64)s.cq_issued);
+            if (mgpu::gpusafe::may_release_arrival_gate(sf_g0q) || staged_gate_safe) {
+                gate_blocked=FAILED(s.nfence->Signal((UINT64)s.cq_gate_high));
+                if(staged_gate_safe && !mgpu::gpusafe::proven(sf_g0q) && !gate_blocked)
+                    mgpu::diag::info("[MGPU][GS3] cancelled terminal speculative arrival gate: staging DMA fully drained; unsealed game writes target private staging only. Producer resources still retained.");
+            } else {
+                gate_blocked=true;
+                mgpu::diag::warn("[MGPU][GS2] speculative copy gate left intact: GPU0 completion unproven; GPU1 queue will be retained if it cannot be drained.");
+            }
         }
 
         // A TRAILING SIGNAL, not a wait on the last per-frame value. A queue
@@ -15846,16 +15982,16 @@ static bool g0_stage_release(stream_state &s, bool game_q_done)
         bool sf_cq_ok = true, sf_nq_ok = true, sf_removed = false;
         if (s.cq != nullptr && s.cqf != nullptr)
         {
-            const UINT64 fin = s.cqf_value + 1;
-            if (SUCCEEDED(s.cq->Signal(s.cqf, fin)))
+            const UINT64 fin = mgpu::gpusafe::trailing_copy_target(s.cqf_value,s.cq_issued);
+            if (!gate_blocked && fin != 0 && SUCCEEDED(s.cq->Signal(s.cqf, fin)))
             {
                 const sf_drain_r d = sf_drain_fence(s.cqf, fin, 5000, 5000, s.ndev_b);
                 sf_cq_ok = d.drained; sf_removed |= d.removed;
             }
             else
             {
-                // No trailing signal: completion cannot be observed. Free only
-                // if the device is gone.
+                // No trailing signal (or an intentionally unreleased gate):
+                // completion cannot be observed. Free only if device is gone.
                 sf_cq_ok = false;
                 sf_removed |= (s.ndev_b != nullptr && FAILED(s.ndev_b->GetDeviceRemovedReason()));
             }
@@ -15868,16 +16004,17 @@ static bool g0_stage_release(stream_state &s, bool game_q_done)
         // SF1: a TRAILING signal, as for the copy queue - it drains the queue
         // even after a failed per-frame Signal (rule 2), which a wait on
         // nf_value alone never could.
-        if (s.nq != nullptr && s.nf != nullptr && s.nf->GetCompletedValue() < s.nf_value)
+        if (s.nq != nullptr && s.nf != nullptr && (!loader_lock || s.nf->GetCompletedValue() < s.nf_value))
         {
-            const UINT64 fin = s.nf_value + 1;
+            // Do not add a new wait to the DllMain path when it was already idle.
+            const UINT64 fin = mgpu::gpusafe::trailing_copy_target(s.nf_value,s.nf_value);
             sf_drain_r d{ false, false };
-            if (SUCCEEDED(s.nq->Signal(s.nf, fin))) { s.nf_value = fin; d = sf_drain_fence(s.nf, fin, 5000, 5000, s.ndev_b); }
+            if (fin!=0 && SUCCEEDED(s.nq->Signal(s.nf, fin))) { s.nf_value = fin; d = sf_drain_fence(s.nf, fin, 5000, 5000, s.ndev_b); }
             else d.removed = (s.ndev_b != nullptr && FAILED(s.ndev_b->GetDeviceRemovedReason()));
             sf_nq_ok = d.drained; sf_removed |= d.removed;
             char fl[260];
             snprintf(fl, sizeof fl,
-                     "[MGPU][FIX8] release: the NR queue still had work in flight - waited, %s.",
+                     "[MGPU][FIX8] release: NR trailing fence: %s.",
                      d.drained ? "it finished" : d.removed ? "the device is gone (removed)" : "it did NOT finish within 10 s");
             mgpu::diag::warn(fl);
         }
@@ -15889,7 +16026,7 @@ static bool g0_stage_release(stream_state &s, bool game_q_done)
         const bool sf_keep = mgpu::gpusafe::verdict(sf_cq_ok && sf_nq_ok, sf_removed) == mgpu::gpusafe::teardown::keep_all;
         s.sf_kept = s.sf_kept || sf_keep;
         if (sf_keep)
-            mgpu::diag::error("[MGPU][GS1] teardown: the neural card's queues did not finish within 10 s and the device "
+            mgpu::diag::error("[MGPU][GS1] teardown: completion of the neural card's queues could not be established and the device "
                               "is not removed - its NGX features, buffers and queues are KEPT (not freed) so nothing the "
                               "GPU may still use is destroyed. Restart the game before arming again.");
 
@@ -16029,6 +16166,7 @@ static bool g0_stage_release(stream_state &s, bool game_q_done)
         }
         if (s.cq  != nullptr) { mgpu::gputime::forget(s.cq); if (!sf_keep) s.cq->Release();  s.cq = nullptr; }   // WT1
         s.cqf_value = 0;
+        s.cq_gate_high = 0;
         s.cq_gated = false;
         s.cqa_value[0] = 0;
         s.cqa_value[1] = 0;
@@ -16109,7 +16247,9 @@ static bool g0_stage_release(stream_state &s, bool game_q_done)
         bool sf_keep0 = !mgpu::gpusafe::proven(sf_g0q);
         {
             char dl[600];
-            if (sf_g0_to == 0 || s.gfence == nullptr)
+            if (!mgpu::gpusafe::proven(sf_g0q) && (sf_g0_recorded>sf_g0_to || s.g0_unobservable))
+                snprintf(dl, sizeof dl, "[MGPU][GS2] teardown: GPU 0 recorded through %llu, signalled through %llu, unobservable=%u; producer resources KEPT.", sf_g0_recorded,sf_g0_to,s.g0_unobservable?1u:0u);
+            else if (sf_g0_to == 0 || s.gfence == nullptr)
                 snprintf(dl, sizeof dl, "[MGPU][R275] teardown: GPU 0 drain - nothing was ever signalled, nothing to wait for.");
             else if (!sf_g0q.waited && sf_g0q.drained)
                 snprintf(dl, sizeof dl, "[MGPU][R275] teardown: GPU 0 drain needed no wait (the game's queue had passed %llu).", sf_g0_to);
@@ -16131,7 +16271,8 @@ static bool g0_stage_release(stream_state &s, bool game_q_done)
         if (s.gfence_share != nullptr) { CloseHandle(s.gfence_share); s.gfence_share = nullptr; }
         if (s.nxfer != nullptr) { if (!sf_keep) s.nxfer->Release(); s.nxfer = nullptr; }       // SF1: GPU 1 reads it
         if (s.nheap != nullptr) { if (!sf_keep) s.nheap->Release(); s.nheap = nullptr; }
-        if (s.gup   != nullptr) { if (!sf_keep) s.gup->Release();   s.gup = nullptr; }
+        // The seal upload is read by the GAME queue, not GPU1.
+        if (s.gup   != nullptr) { if (!sf_keep0) s.gup->Release();   s.gup = nullptr; }
         // ---- R88: STOP THE GAME THREAD FIRST, THEN FREE ----
         // (SF2: done at the top of stream_release now, before GPU 0's drain;
         // repeated here, harmlessly, so this block stays self-contained.)
@@ -16159,8 +16300,8 @@ static bool g0_stage_release(stream_state &s, bool game_q_done)
                      mgpu::gpusafe::proven(sf_g0q) ? (sf_g0q.removed ? "device removed" : "finished") : "NOT finished",
                      sf_g0stage_ok ? "freed (or not used)" : "KEPT",
                      !sf_keep ? (sf_removed ? "device removed" : "finished") : "NOT finished",
-                     sf_keep0 ? (sf_g0stage_ok ? "GPU 0 transfer buffer, heap, shared fence"
-                                               : "GPU 0 transfer buffer, heap, shared fence, staging") : "",
+                     sf_keep0 ? (sf_g0stage_ok ? "GPU 0 transfer buffer, heap, shared fence, seal upload"
+                                               : "GPU 0 transfer buffer, heap, shared fence, seal upload, staging/timing objects") : "",
                      sf_keep ? (sf_keep0 ? "; GPU 1 queues, buffers, NGX features" : "GPU 1 queues, buffers, NGX features")
                              : (sf_keep0 ? "" : "nothing"));
             if (sf_keep0 || sf_keep || !sf_g0stage_ok) mgpu::diag::warn(sl); else mgpu::diag::info(sl);
@@ -21293,7 +21434,8 @@ void stream_shutdown(unsigned lock_timeout_ms)
     mgpu::diag::info("[MGPU][T5] entering the ordered release - IF THIS IS THE LAST LINE, "
                      "IT DIED IN NGX ReleaseFeature OR IN A RESOURCE RELEASE UNDER IT");
     stream_release(loader_lock);
-    mgpu::diag::info("[MGPU][T5] NGX features released.");
+    if(s.sf_kept) mgpu::diag::warn("[MGPU][T5] NGX features retained (queue completion unproven).");
+    else mgpu::diag::info("[MGPU][T5] NGX feature release attempted.");
 
     // ---- V40: DESTROY THE PARAMETER BLOCKS. NEVER DONE BEFORE. ----
     //
@@ -21388,8 +21530,8 @@ void stream_shutdown(unsigned lock_timeout_ms)
     mgpu::diag::info("[MGPU][T5] NGX session left open on purpose - Shutdown1 is NOT called. It "
                      "crashed on a clean teardown (Dawnwalker, 2026-09-13) and after a caught "
                      "fault (V44), and the second-launch crash it was added to fix turned out to "
-                     "be nvngx_dlssnr.dll sitting beside the executable. Features and parameter "
-                     "blocks above ARE released; only the session is left to the process.");
+                     "be nvngx_dlssnr.dll sitting beside the executable. See preceding feature and parameter "
+                     "release/retention diagnostics for their disposition.");
 }
 
 // ===== V41: THE PANEL ARMS, AND HOLDS AUTOARM WHILE IT IS OPEN =====
@@ -22894,7 +23036,7 @@ void ui_read(ui_state &out)
     if (s.lat_n   > 0) out.lat_submit_ms = s.lat_sum   / (double)s.lat_n;
     if (s.q_n     > 0) out.backlog_mean  = (double)s.q_sum / (double)s.q_n;
     out.backlog_max  = s.q_max;
-    out.ring_depth   = stream_state::RING;
+    out.ring_depth   = s.physical_slots;
     out.ring_window  = (s.rw_on != 0u) ? s.rw : 0u;
     out.ring_skipped = s.rw_skipped;
     out.ll_on        = (s.ll_on != 0u);          // OPT2
@@ -23350,7 +23492,11 @@ struct fg_job
     unsigned long long cap_qpc = 0;   // BM1: hand-over time of the real frame
     unsigned long long seen_qpc = 0;  // LR156-psc2 (PS2): when the bridge saw it land on the neural card
     int slot = -1;                    // LR156-psc3 (PS2): its hand-over ring slot
-    unsigned long long ne_start = 0, ne_rec = 0;   // LR156-psc4 (PS2): the bridge started on it / recorded its job
+    unsigned long long ne_start = 0, ne_rec = 0;   // legacy presentation stamps
+    // Diagnostic-only, copied under the stream lock after the matching seal
+    // is validated. Never change the existing Frame Warp/clock inputs here.
+    unsigned long long ps_cap = 0, ps_seen = 0, ps_start = 0, ps_rec = 0;
+    int ps_slot = -1;
     float frac[1u + stream_state::FG_MAX_EXTRA] = {};   // DMF5: where each shown in-between frame sits (0 = even)
     bool clock = false;                // FC1: every generated frame is here; the present thread picks per tick
     unsigned long long fp4_seq = 0;    // LR127 (FP4): this group's hand-off number
@@ -23595,6 +23741,257 @@ static void fp5_after(unsigned slot, const LARGE_INTEGER &t0, double planned)
     s_fp5.note_stats(k, t_pf_st_pc, t_pf_st_qpc, fp5_qpc_per_ms(), s_fp5_p, fp5_now_ms());
 }
 
+// ---- LR167 (LP1): RingLargePages - the ring in the add-on's own 2 MB large-page memory ----
+// The shared cross-adapter heap Windows makes for the ring can land on memory in scattered 4 KB pages,
+// and GPU writes into those parts run slower: the slow ring slots (RingLab V2.5/V2.6, 2026-12-09: the
+// shared heap uneven in 5 of 10 rounds, up to 38%, also when free memory was chopped up on purpose;
+// 2 MB large pages even in 10 of 10, about 1.5% slower at best). With RingLargePages=1 the add-on
+// allocates the ring itself from large pages (VirtualAlloc MEM_LARGE_PAGES) and opens that same memory
+// as a heap on BOTH cards (OpenExistingHeapFromAddress - path A' of the 0.2.0 probe). Everything placed
+// in it - buffer, offsets, copies, fences - is unchanged. It needs the Windows right "Lock pages in
+// memory"; without it, or when no large pages can be had, the ring is the shared heap as before.
+// Lifetime: the memory belongs to a small COM object attached to every heap made on it
+// (SetPrivateDataInterface), so it is freed only when the last of those heaps is destroyed - and the
+// teardown rules already decide when a heap may be released (a kept heap keeps its memory).
+namespace lp {   // inside mgpu::gpu1
+using ::mgpu::lp_policy::fault;
+// {6D1F3C2A-8B4E-4F6A-9C31-2E7A5510C48D}
+static const GUID kHostBlock = {0x6d1f3c2a, 0x8b4e, 0x4f6a, {0x9c, 0x31, 0x2e, 0x7a, 0x55, 0x10, 0xc4, 0x8d}};
+// LR168: large-page bytes alive now (rings in use, startup-check candidates, set-aside rings) and the peak.
+static std::atomic<unsigned long long> g_live{0}, g_peak{0};
+// LR170: memory whose VirtualFree failed when its last heap went. RoboCop, LR169 self-test: after the
+// neural card had a buffer placed on it, VirtualFree returned error 87 right after the last Release -
+// the driver lets go of the pages a little later. Such memory is kept here (still counted in g_live)
+// and freed by reclaim(), which runs before every new large-page ring and in the self-test.
+static std::mutex g_pending_cs;
+static std::vector<std::pair<void *, SIZE_T>> g_pending;
+static unsigned reclaim()
+{
+    std::lock_guard<std::mutex> g(g_pending_cs);
+    unsigned freed = 0;
+    for (size_t i = 0; i < g_pending.size();)
+    {
+        if (VirtualFree(g_pending[i].first, 0, MEM_RELEASE))
+        {
+            g_live -= (unsigned long long)g_pending[i].second;
+            char l[200];
+            snprintf(l, sizeof l, "[MGPU][LP1] ring memory freed on retry (%.0f MB of large pages; large pages still in use: %.0f MB).",
+                     (double)g_pending[i].second / 1048576.0, (double)g_live.load() / 1048576.0);
+            mgpu::diag::info(l);
+            g_pending.erase(g_pending.begin() + (std::ptrdiff_t)i);
+            ++freed;
+        }
+        else ++i;
+    }
+    return freed;
+}
+class HostBlock final : public IUnknown {
+    std::atomic<ULONG> rc_{1};
+    void *mem_; SIZE_T bytes_;
+public:
+    HostBlock(void *m, SIZE_T b) : mem_(m), bytes_(b) {
+        const unsigned long long now = (g_live += (unsigned long long)b);
+        unsigned long long pk = g_peak.load();
+        while (now > pk && !g_peak.compare_exchange_weak(pk, now)) {}
+    }
+    void *ptr() const { return mem_; }
+    SIZE_T bytes() const { return bytes_; }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID r, void **o) override {
+        if (o == nullptr) return E_POINTER;
+        if (r == __uuidof(IUnknown)) { *o = static_cast<IUnknown *>(this); AddRef(); return S_OK; }
+        *o = nullptr; return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++rc_; }
+    // Runs when the last heap made on this memory is destroyed - which the teardown rules allow only once
+    // no GPU work can still use it. A heap kept by those rules is never destroyed, so its memory is never
+    // freed. The add-on's module is pinned before the first block exists (pin()), so this code is still
+    // mapped even if ReShade unloads the add-on while a heap lives on.
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG n = --rc_;
+        if (n == 0) {
+            const SIZE_T b = bytes_;
+            const BOOL freed = VirtualFree(mem_, 0, MEM_RELEASE);
+            const DWORD e = freed ? 0 : GetLastError();
+            if (freed) g_live -= (unsigned long long)b;   // LR169: memory that stays allocated still counts
+            else { std::lock_guard<std::mutex> g(g_pending_cs); g_pending.emplace_back(mem_, b); }   // LR170: retried later
+            delete this;
+            char l[220];
+            if (freed)
+                snprintf(l, sizeof l, "[MGPU][LP1] ring memory freed (%.0f MB of large pages): no heap uses it any more "
+                         "(large pages still in use: %.0f MB).", (double)b / 1048576.0, (double)g_live.load() / 1048576.0);
+            else
+                snprintf(l, sizeof l, "[MGPU][LP1] ring memory not freed yet (VirtualFree error %lu, %.0f MB): the driver still "
+                         "holds it - freeing is retried before the next large-page ring.", (unsigned long)e, (double)b / 1048576.0);
+            if (freed) mgpu::diag::info(l); else mgpu::diag::info(l);
+        }
+        return n;
+    }
+};
+// LR168: keep the add-on's module mapped for the life of the process once large pages are used, so a
+// heap that outlives the add-on (kept by the teardown rules) never calls into unloaded code. Without the
+// pin, large pages are not used.
+static bool pin()
+{
+    static std::once_flag once;
+    static bool ok = false;
+    std::call_once(once, [] {
+        HMODULE m = nullptr;
+        ok = GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                                reinterpret_cast<LPCWSTR>(&pin), &m) != FALSE;
+    });
+    return ok;
+}
+// The "Lock pages in memory" right is held by the user but switched off in the process until asked for.
+// Returns ERROR_SUCCESS or the reason; asked once per process.
+static DWORD privilege()
+{
+    static std::once_flag once;
+    static DWORD result = ERROR_SUCCESS;
+    std::call_once(once, [] {
+        HANDLE t = nullptr;
+        if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &t)) { result = GetLastError(); return; }
+        TOKEN_PRIVILEGES tp{};
+        tp.PrivilegeCount = 1;
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        if (!LookupPrivilegeValueW(nullptr, L"SeLockMemoryPrivilege", &tp.Privileges[0].Luid)) { result = GetLastError(); CloseHandle(t); return; }
+        if (!AdjustTokenPrivileges(t, FALSE, &tp, 0, nullptr, nullptr)) result = GetLastError();
+        else result = GetLastError();   // ERROR_NOT_ALL_ASSIGNED (1300) when the right is not held
+        CloseHandle(t);
+    });
+    return result;
+}
+// The large-page block a heap was made on, or nullptr (an ordinary shared heap). The caller Releases it.
+static HostBlock *block_of(ID3D12Heap *h)
+{
+    if (h == nullptr) return nullptr;
+    IUnknown *u = nullptr;
+    UINT sz = sizeof(u);
+    if (FAILED(h->GetPrivateData(kHostBlock, &sz, &u)) || u == nullptr || sz != sizeof(u)) return nullptr;
+    return static_cast<HostBlock *>(u);   // only this file sets kHostBlock, always to a HostBlock
+}
+static bool existing_heaps(ID3D12Device *dev)
+{
+    D3D12_FEATURE_DATA_EXISTING_HEAPS f{};
+    return dev != nullptr && SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_EXISTING_HEAPS, &f, sizeof f)) && f.Supported;
+}
+// Opens the block's memory as a heap on dev, checks what came back, and ties the block's life to it.
+static HRESULT open_on(ID3D12Device *dev, HostBlock *b, ID3D12Heap **out, bool inject_fail)
+{
+    *out = nullptr;
+    if (dev == nullptr || b == nullptr) return E_POINTER;
+    if (inject_fail) return E_FAIL;
+    ID3D12Device3 *d3 = nullptr;
+    HRESULT h = dev->QueryInterface(IID_PPV_ARGS(&d3));
+    if (SUCCEEDED(h)) h = d3->OpenExistingHeapFromAddress(b->ptr(), IID_PPV_ARGS(out));
+    if (d3 != nullptr) d3->Release();
+    if (SUCCEEDED(h)) {
+        const D3D12_HEAP_DESC d = (*out)->GetDesc();
+        if (d.SizeInBytes < (UINT64)b->bytes() || !(d.Flags & D3D12_HEAP_FLAG_SHARED_CROSS_ADAPTER)) h = E_UNEXPECTED;
+    }
+    if (SUCCEEDED(h)) h = (*out)->SetPrivateDataInterface(kHostBlock, b);
+    if (FAILED(h) && *out != nullptr) { (*out)->Release(); *out = nullptr; }
+    return h;
+}
+// The actual transfer buffer, placed and released at once - nothing is submitted, so this is safe.
+static HRESULT try_place(ID3D12Device *dev, ID3D12Heap *heap, const D3D12_RESOURCE_DESC &bd, bool inject_fail)
+{
+    if (inject_fail) return E_FAIL;
+    ID3D12Resource *r = nullptr;
+    const HRESULT h = dev->CreatePlacedResource(heap, 0, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&r));
+    if (r != nullptr) r->Release();
+    return h;
+}
+static bool removed(ID3D12Device *d) { return d != nullptr && FAILED(d->GetDeviceRemovedReason()); }
+// One ring's memory from large pages. All of it is checked before the game card's heap is handed back:
+// the feature on both cards, the memory, the heap on both cards and the real transfer buffer placed on
+// both. On any failure everything made here is released again (no GPU work touched it) and why is set;
+// *dev_removed tells the caller not to fall back. *page / *size report the page and rounded size.
+static HRESULT make_heap(ID3D12Device *gdev, ID3D12Device *ndev, const D3D12_RESOURCE_DESC &bd, UINT64 bytes, fault inj,
+                         UINT64 budget, ID3D12Heap **out, bool *dev_removed, UINT64 *page, UINT64 *size, char *why, size_t why_n)
+{
+    *out = nullptr; *dev_removed = false; *page = 0; *size = 0;
+    if (removed(gdev) || removed(ndev)) { *dev_removed = true; snprintf(why, why_n, "a graphics device was removed"); return DXGI_ERROR_DEVICE_REMOVED; }
+    (void)reclaim();   // LR170: memory a driver let go of since
+    if (ndev == nullptr) { snprintf(why, why_n, "the neural card's device is not up yet"); return E_FAIL; }
+    if (inj == fault::no_feature || !existing_heaps(gdev) || !existing_heaps(ndev)) {
+        snprintf(why, why_n, "a card does not support D3D12 existing heaps (game %d, neural %d)%s", existing_heaps(gdev) ? 1 : 0,
+                 existing_heaps(ndev) ? 1 : 0, inj == fault::no_feature ? " [RingLargePagesFault=7]" : "");
+        return E_NOTIMPL;
+    }
+    const DWORD pv = inj == fault::no_right ? ERROR_NOT_ALL_ASSIGNED : privilege();
+    if (pv != ERROR_SUCCESS) {
+        snprintf(why, why_n, "the Windows right 'Lock pages in memory' is not held (error %lu) - grant it with the installer's "
+                 "large-page option, or secpol.msc > Local Policies > User Rights Assignment > Lock pages in memory, then "
+                 "sign out and in%s", (unsigned long)pv, inj == fault::no_right ? " [RingLargePagesFault=1]" : "");
+        return HRESULT_FROM_WIN32(pv);
+    }
+    if (!pin()) { snprintf(why, why_n, "the add-on could not be kept loaded (error %lu)", (unsigned long)GetLastError()); return E_FAIL; }
+    *page = (UINT64)GetLargePageMinimum();
+    UINT64 rounded = 0;
+    if (!::mgpu::lp_policy::rounded_size(bytes, *page, rounded)) {
+        snprintf(why, why_n, "no usable large-page size (page %llu bytes, ring %llu bytes)", (unsigned long long)*page,
+                 (unsigned long long)bytes);
+        return E_NOTIMPL;
+    }
+    *size = rounded;
+    if (!::mgpu::lp_policy::within_budget(g_live.load(), rounded, budget)) {   // LR169: process-wide limit
+        snprintf(why, why_n, "%.0f MB more would pass the large-page budget (%.0f MB in use, RingLargePagesBudgetMB=%.0f)",
+                 (double)rounded / 1048576.0, (double)g_live.load() / 1048576.0, (double)budget / 1048576.0);
+        return E_OUTOFMEMORY;
+    }
+    void *m = inj == fault::alloc ? nullptr
+            : VirtualAlloc(nullptr, (SIZE_T)rounded, MEM_RESERVE | MEM_COMMIT | MEM_LARGE_PAGES, PAGE_READWRITE);
+    if (m == nullptr) {
+        const DWORD e = inj == fault::alloc ? ERROR_NO_SYSTEM_RESOURCES : GetLastError();
+        snprintf(why, why_n, "Windows could not supply %.0f MB of large pages (error %lu%s)%s", (double)rounded / 1048576.0,
+                 (unsigned long)e, e == ERROR_NO_SYSTEM_RESOURCES ? ": not enough free 2 MB pieces - memory is fragmented" : "",
+                 inj == fault::alloc ? " [RingLargePagesFault=2]" : "");
+        return HRESULT_FROM_WIN32(e);
+    }
+    HostBlock *b = new (std::nothrow) HostBlock(m, (SIZE_T)rounded);
+    if (b == nullptr) { VirtualFree(m, 0, MEM_RELEASE); snprintf(why, why_n, "out of memory"); return E_OUTOFMEMORY; }
+    ID3D12Heap *g = nullptr, *n = nullptr;
+    HRESULT h = open_on(gdev, b, &g, inj == fault::open_game);
+    if (FAILED(h)) snprintf(why, why_n, "the game card could not open it (0x%08X)%s", (unsigned)h, inj == fault::open_game ? " [RingLargePagesFault=3]" : "");
+    if (SUCCEEDED(h)) {
+        h = open_on(ndev, b, &n, inj == fault::open_neural);
+        if (FAILED(h)) snprintf(why, why_n, "the neural card could not open it (0x%08X)%s", (unsigned)h, inj == fault::open_neural ? " [RingLargePagesFault=4]" : "");
+    }
+    if (SUCCEEDED(h)) {
+        h = try_place(gdev, g, bd, inj == fault::place_game);
+        if (FAILED(h)) snprintf(why, why_n, "the transfer buffer could not be placed on the game card (0x%08X)%s", (unsigned)h, inj == fault::place_game ? " [RingLargePagesFault=5]" : "");
+    }
+    if (SUCCEEDED(h)) {
+        h = try_place(ndev, n, bd, inj == fault::place_neural);
+        if (FAILED(h)) snprintf(why, why_n, "the transfer buffer could not be placed on the neural card (0x%08X)%s", (unsigned)h, inj == fault::place_neural ? " [RingLargePagesFault=6]" : "");
+    }
+    if (n != nullptr) n->Release();   // test-open only; nothing was ever submitted against it
+    if (FAILED(h) && g != nullptr) { g->Release(); g = nullptr; }
+    b->Release();   // the game card's heap holds it from here; with none, the memory is freed now
+    *dev_removed = FAILED(h) && (removed(gdev) || removed(ndev));
+    *out = g;
+    return h;
+}
+// The neural card's heap for a ring made on the game card: the same large pages, or the shared handle.
+static HRESULT open_neural(ID3D12Device *gdev, ID3D12Device *ndev, ID3D12Heap *gheap, ID3D12Heap **nheap, HANDLE *keep_handle)
+{
+    *nheap = nullptr;
+    if (keep_handle != nullptr) *keep_handle = nullptr;
+    if (HostBlock *b = block_of(gheap)) {
+        const HRESULT h = open_on(ndev, b, nheap, false);
+        b->Release();
+        return h;
+    }
+    HANDLE sh = nullptr;
+    HRESULT h = gdev->CreateSharedHandle(gheap, nullptr, GENERIC_ALL, nullptr, &sh);
+    if (SUCCEEDED(h)) h = ndev->OpenSharedHandle(sh, IID_PPV_ARGS(nheap));
+    if (sh != nullptr) { if (keep_handle != nullptr && SUCCEEDED(h)) *keep_handle = sh; else CloseHandle(sh); }
+    return h;
+}
+static bool is_large(ID3D12Heap *h) { HostBlock *b = block_of(h); if (b == nullptr) return false; b->Release(); return true; }
+static UINT64 size_of(ID3D12Heap *h) { HostBlock *b = block_of(h); if (b == nullptr) return 0; const UINT64 s = b->bytes(); b->Release(); return s; }
+}   // namespace lp
+
 // ---- LR156-psc9 (RG1): RingRecheck - time a copy out of every ring slot when the stream arms ----
 // R14 vs R15/R16: the same build and settings gave launches where every slot copied onto the neural
 // card in ~9.1 ms (spread 0.04 ms) and launches where slots 0-5 took 10.8/13.9/14.1/12.2/9.8/10.7 ms
@@ -23605,7 +24002,7 @@ static void fp5_after(unsigned slot, const LARGE_INTEGER &t0, double planned)
 //   RingRecheck=2  measure; if the slowest slot is more than RingRecheckPct (default 3) % slower than
 //                  the fastest, make a new ring and measure again - up to 3 new rings. Rejected rings
 //                  are held until the end so Windows cannot hand back the same memory, then freed;
-//                  the most even one is kept. Costs up to ~1 s at arm (the game waits) and, briefly,
+//                  the best scored measured candidate is kept (LR161). Startup timing varies (the game waits) and, briefly,
 //                  up to four rings of system memory.
 // The copy is the whole slot, a buffer copy on a COPY queue of its own on the neural card, timed on
 // the CPU around a fence wait; one warm-up pass, then the median of three.
@@ -23614,24 +24011,41 @@ static void fp5_after(unsigned slot, const LARGE_INTEGER &t0, double planned)
 // removal read from the fence and the device), or the copy is "unobservable" (its Signal failed) or "timed
 // out". In those two cases nothing it may touch is released - not the test objects, and not the ring.
 static ::mgpu::rgpolicy::measured rs_measure(ID3D12Device *gdev, ID3D12Device *ndev, ID3D12Heap *gheap,
-                                             const D3D12_RESOURCE_DESC &bd, UINT64 slot_bytes, double *ms_out,
-                                             HRESULT &why)
+                                             const D3D12_RESOURCE_DESC &bd, const stream_state &s, double *ms_out,
+                                             HRESULT &why, int texture, int gpu_mode, UINT64 copy_bytes)
 {
     using namespace ::mgpu::rgpolicy;
     measured out{ false, copy_end::done, 0.0 };
     ID3D12Heap *nheap = nullptr;
     ID3D12Resource *src = nullptr, *dst = nullptr;
+    struct lane { D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp; UINT64 off; ID3D12Resource *dst; };
+    lane lanes[4]{};
+    unsigned lane_count=0;
+    if (texture) {
+        lanes[lane_count++]={s.fp,SEAL_STRIDE,nullptr};
+        if (texture==2) {
+            if (s.depth_mode!=0 && s.depth_bytes && s.depth_off) lanes[lane_count++]={s.depth_fp,s.depth_off,nullptr};
+            if (s.mvec_mode==3 && s.mvec_bytes2 && s.mvec_off) lanes[lane_count++]={s.mvec_fp2,s.mvec_off,nullptr};
+            if (s.hud_off) lanes[lane_count++]={s.fp,s.hud_off,nullptr};
+        }
+    }
     ID3D12CommandQueue *q = nullptr;
     ID3D12CommandAllocator *a = nullptr;
     ID3D12GraphicsCommandList *l = nullptr;
     ID3D12Fence *fe = nullptr;
-    HANDLE sh = nullptr;
-    HRESULT h = gdev->CreateSharedHandle(gheap, nullptr, GENERIC_ALL, nullptr, &sh);
-    if (SUCCEEDED(h)) h = ndev->OpenSharedHandle(sh, IID_PPV_ARGS(&nheap));
-    if (sh != nullptr) CloseHandle(sh);
+    HRESULT h = lp::open_neural(gdev, ndev, gheap, &nheap, nullptr);   // LR167: large pages or the shared handle
     if (SUCCEEDED(h))
         h = ndev->CreatePlacedResource(nheap, 0, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&src));
-    if (SUCCEEDED(h)) h = make_buf(ndev, slot_bytes, D3D12_HEAP_TYPE_DEFAULT, &dst);
+    if (texture) {
+        for (unsigned i=0;i<lane_count && SUCCEEDED(h);++i) {
+            const auto &fp=lanes[i].fp.Footprint;
+            D3D12_RESOURCE_DESC td{};
+            td.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D; td.Width=fp.Width;
+            td.Height=fp.Height; td.DepthOrArraySize=1; td.MipLevels=1;
+            td.Format=fp.Format; td.SampleDesc.Count=1; td.Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN;
+            h=mgpu::ringlab::resource(ndev,td,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COMMON,&lanes[i].dst);
+        }
+    } else if (SUCCEEDED(h)) h = make_buf(ndev, copy_bytes, D3D12_HEAP_TYPE_DEFAULT, &dst);
     if (SUCCEEDED(h))
     {
         D3D12_COMMAND_QUEUE_DESC qd{};
@@ -23642,27 +24056,43 @@ static ::mgpu::rgpolicy::measured rs_measure(ID3D12Device *gdev, ID3D12Device *n
     if (SUCCEEDED(h)) h = ndev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, a, nullptr, IID_PPV_ARGS(&l));
     if (SUCCEEDED(h)) h = l->Close();
     if (SUCCEEDED(h)) h = ndev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fe));
-    const unsigned R = stream_state::RING;
+    mgpu::ringlab::timestamps ts;
+    const bool timing = SUCCEEDED(h) && (texture || gpu_mode!=0) && ts.init(ndev,q);
+    if (SUCCEEDED(h) && (texture || gpu_mode!=0) && !timing)
+        mgpu::diag::warn("[MGPU][RG4] COPY queue GPU timestamps unavailable.");
+    if (SUCCEEDED(h) && gpu_mode==2 && !timing) h=E_NOTIMPL;
+    const unsigned R = s.physical_slots;
     const unsigned PASSES = 4u;   // pass 0 warms up
-    double t[4][stream_state::RING] = {};
+    double t[4][stream_state::PHYSICAL_MAX] = {};
+    double gpu[4][stream_state::PHYSICAL_MAX] = {};
+    double queue_ms[4][stream_state::PHYSICAL_MAX] = {};
     UINT64 v = 0;
     LARGE_INTEGER fq{};
     QueryPerformanceFrequency(&fq);
     if (fq.QuadPart <= 0) h = E_FAIL;
     copy_end end = copy_end::done;
     for (unsigned p = 0; p < PASSES && SUCCEEDED(h); ++p)
-        for (unsigned k = 0; k < R && SUCCEEDED(h); ++k)
+        for (unsigned j = 0; j < R && SUCCEEDED(h); ++j)
         {
+            const unsigned k = texture ? ((p & 1u) ? (R-1-j+p)%R : (j+p)%R) : j;
             // The previous copy is confirmed finished here (end == done), so the allocator may be reset.
             h = a->Reset();
             if (SUCCEEDED(h)) h = l->Reset(a, nullptr);
             if (SUCCEEDED(h))
             {
-                l->CopyBufferRegion(dst, 0, src, (UINT64)k * slot_bytes, slot_bytes);
+                if (timing) ts.begin(l);
+                if (texture) {
+                    for (unsigned i=0;i<lane_count;++i)
+                        mgpu::ringlab::texture_copy(l,src,lanes[i].dst,lanes[i].fp,(UINT64)k*s.slot_bytes+lanes[i].off,true);
+                }
+                else l->CopyBufferRegion(dst,0,src,(UINT64)k*s.slot_bytes,copy_bytes);
+                if (timing) ts.end(l);
                 h = l->Close();
             }
             if (FAILED(h)) break;   // nothing executed this round
             LARGE_INTEGER t0{}, t1{};
+            UINT64 gc=0,cc=0;
+            const bool calibrated=timing && SUCCEEDED(q->GetClockCalibration(&gc,&cc));
             QueryPerformanceCounter(&t0);
             ID3D12CommandList *const ls[1] = { l };
             q->ExecuteCommandLists(1, ls);
@@ -23683,6 +24113,10 @@ static ::mgpu::rgpolicy::measured rs_measure(ID3D12Device *gdev, ID3D12Device *n
                 break;
             }
             t[p][k] = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)fq.QuadPart;
+            if (timing) {
+                UINT64 first=0; gpu[p][k]=ts.elapsed(&first);
+                queue_ms[p][k]=calibrated?mgpu::ringlab::start_delay(gc,cc,first,(UINT64)t0.QuadPart,ts.freq,(UINT64)fq.QuadPart,t[p][k],gpu[p][k]):-1;
+            }
         }
     if (SUCCEEDED(h))
     {
@@ -23692,14 +24126,32 @@ static ::mgpu::rgpolicy::measured rs_measure(ID3D12Device *gdev, ID3D12Device *n
             ms_out[k] = (x > y) ? ((y > z) ? y : ((x > z) ? z : x)) : ((x > z) ? x : ((y > z) ? z : y));
         }
         out.ok = true;
+        if (timing) {
+            for (unsigned k=0;k<R;++k) {
+                double g[3]={gpu[1][k],gpu[2][k],gpu[3][k]};
+                std::sort(g,g+3);
+                double delays[3]={queue_ms[1][k],queue_ms[2][k],queue_ms[3][k]};
+                std::sort(delays,delays+3);
+                const double gpu_median=g[0]<0?-1.0:g[1];
+                char line[280];
+                snprintf(line,sizeof line,"[MGPU][RG4] slot %u CPU submit-to-drain %.3f ms; GPU copy %.3f ms; estimated submit-to-start %.3f ms (separate medians; -1 unavailable)",k,ms_out[k],gpu_median,delays[0]<0?-1.0:delays[1]);
+                mgpu::diag::info(line);
+                if (gpu_mode==2) {
+                    if (gpu_median<=0) { out.ok=false; h=E_FAIL; }
+                    else ms_out[k]=gpu_median;
+                }
+            }
+        }
     }
     out.end = end;
     if (may_release_test_objects(end))
     {
+        ts.release();
         if (fe != nullptr) fe->Release();
         if (l != nullptr) l->Release();
         if (a != nullptr) a->Release();
         if (q != nullptr) q->Release();
+        for (unsigned i=0;i<lane_count;++i) if(lanes[i].dst) lanes[i].dst->Release();
         if (dst != nullptr) dst->Release();
         if (src != nullptr) src->Release();
         if (nheap != nullptr) nheap->Release();
@@ -23709,16 +24161,155 @@ static ::mgpu::rgpolicy::measured rs_measure(ID3D12Device *gdev, ID3D12Device *n
     return out;
 }
 
+// LR167 (LP1): one ring's memory - large pages when RingLargePages=1 and they can be had, else the shared
+// heap as before. After the first failure the rest of this launch uses the shared heap (logged once).
+static HRESULT lp_ring_create(stream_state &s, ID3D12Device *gdev, ID3D12Device *ndev, const D3D12_HEAP_DESC &hd,
+                              const D3D12_RESOURCE_DESC &bd, ID3D12Heap **out)
+{
+    *out = nullptr;
+    if (s.lp_want && !s.lp_off)
+    {
+        // LR168: at most two large-page candidates per stream start (lp_policy::kMaxCandidates).
+        if (!::mgpu::lp_policy::may_make_candidate(s.lp_rings))
+        {
+            mgpu::diag::info("[MGPU][LP1] large-page ring candidates are limited to two per start: the startup check keeps "
+                             "the better of those (no more locked memory is taken for it).");
+            return E_OUTOFMEMORY;
+        }
+        ID3D12Device *nd = ndev;
+        bool own = false;
+        if (nd == nullptr)
+        {
+            std::lock_guard<std::mutex> g(st().cs);
+            nd = st().device;
+            if (nd != nullptr) { nd->AddRef(); own = true; }
+        }
+        const auto inj = ::mgpu::lp_policy::fault_from(ui_ini_read("RingLargePagesFault", 0));
+        char why[400] = {};
+        bool dev_removed = false;
+        UINT64 page = 0, size = 0;
+        const UINT64 budget = ::mgpu::lp_policy::budget_bytes(ui_ini_read("RingLargePagesBudgetMB", (int)::mgpu::lp_policy::kDefaultBudgetMB));
+        const HRESULT h = lp::make_heap(gdev, nd, bd, hd.SizeInBytes, inj, budget, out, &dev_removed, &page, &size, why, sizeof why);
+        if (FAILED(h)) dev_removed = dev_removed || h == DXGI_ERROR_DEVICE_REMOVED || lp::removed(gdev) || lp::removed(nd);   // LR169
+        if (own) nd->Release();
+        if (SUCCEEDED(h))
+        {
+            ++s.lp_rings;
+            char l[300];
+            snprintf(l, sizeof l, "[MGPU][LP1] large-page ring %u made: %.0f MB asked, %.0f MB in %llu KB pages, opened and its "
+                     "transfer buffer placed on both cards (large pages in use: %.0f MB, peak %.0f MB).", s.lp_rings,
+                     (double)hd.SizeInBytes / 1048576.0, (double)size / 1048576.0, (unsigned long long)(page / 1024),
+                     (double)lp::g_live.load() / 1048576.0, (double)lp::g_peak.load() / 1048576.0);
+            mgpu::diag::info(l);
+            return h;
+        }
+        char l[560];
+        if (!::mgpu::lp_policy::falls_back(dev_removed))
+        {
+            snprintf(l, sizeof l, "[MGPU][LP1] RingLargePages=1: %s - and a graphics device was REMOVED: nothing more is made, "
+                     "the stream does not start (0x%08X).", why, (unsigned)h);
+            mgpu::diag::error(l);
+            return DXGI_ERROR_DEVICE_REMOVED;
+        }
+        s.lp_off = true;
+        snprintf(l, sizeof l, "[MGPU][LP1] RingLargePages=1, but %s - this ring and the rest of this launch use the shared "
+                 "heap as before.", why);
+        mgpu::diag::warn(l);
+    }
+    const HRESULT ch = gdev->CreateHeap(&hd, IID_PPV_ARGS(out));
+    return (FAILED(ch) && lp::removed(gdev)) ? DXGI_ERROR_DEVICE_REMOVED : ch;   // LR169: removal is never "could not make"
+}
+
+// LR169 (LP2): RingLargePagesSelfTest=1 - once per game session, before the real ring is made, run the
+// large-page path on the real cards with every fault (each must fail cleanly: no heap, no memory left
+// behind, no device removed) and once without (heap on both cards, transfer buffer placed on both, the
+// memory counted while any heap lives and freed exactly when the last one goes). Logs [MGPU][LP2].
+// Takes about two rings of locked memory for a moment; nothing is submitted to either GPU.
+static void lp_selftest(ID3D12Device *gdev, const D3D12_HEAP_DESC &hd, const D3D12_RESOURCE_DESC &bd)
+{
+    static bool done = false;
+    if (done) return;
+    done = true;
+    ID3D12Device *nd = nullptr;
+    {
+        std::lock_guard<std::mutex> g(st().cs);
+        nd = st().device;
+        if (nd != nullptr) nd->AddRef();
+    }
+    if (nd == nullptr) { mgpu::diag::warn("[MGPU][LP2] self-test skipped: the neural card's device is not up yet."); return; }
+    const UINT64 budget = ::mgpu::lp_policy::budget_bytes(ui_ini_read("RingLargePagesBudgetMB", (int)::mgpu::lp_policy::kDefaultBudgetMB));
+    unsigned pass = 0, fail = 0;
+    auto report = [&](bool ok, const char *what, const char *detail) {
+        (ok ? pass : fail)++;
+        char l[560];
+        snprintf(l, sizeof l, "[MGPU][LP2] self-test %s: %s%s%s", what, ok ? "PASS" : "FAIL", detail[0] ? " - " : "", detail);
+        if (ok) mgpu::diag::info(l); else mgpu::diag::error(l);
+    };
+    for (int f = 1; f <= 7; ++f)
+    {
+        const auto inj = ::mgpu::lp_policy::fault_from(f);
+        const unsigned long long live0 = lp::g_live.load();
+        ID3D12Heap *h = nullptr;
+        bool rem = false;
+        UINT64 page = 0, size = 0;
+        char why[400] = {};
+        const HRESULT r = lp::make_heap(gdev, nd, bd, hd.SizeInBytes, inj, budget, &h, &rem, &page, &size, why, sizeof why);
+        const bool ok = FAILED(r) && h == nullptr && lp::g_live.load() == live0 && !rem;
+        char what[80];
+        snprintf(what, sizeof what, "fault %d (%s) falls back", f, ::mgpu::lp_policy::fault_name(inj));
+        report(ok, what, why);
+        if (h != nullptr) h->Release();
+    }
+    {   // the working path, and who owns the memory
+        const unsigned long long live0 = lp::g_live.load();
+        ID3D12Heap *h = nullptr, *nh = nullptr;
+        ID3D12Resource *gx = nullptr, *nx = nullptr;
+        bool rem = false;
+        UINT64 page = 0, size = 0;
+        char why[400] = {};
+        HRESULT r = lp::make_heap(gdev, nd, bd, hd.SizeInBytes, ::mgpu::lp_policy::fault::none, budget, &h, &rem, &page, &size, why, sizeof why);
+        report(SUCCEEDED(r) && h != nullptr && lp::g_live.load() == live0 + size, "large-page ring made and counted", why);
+        if (SUCCEEDED(r))
+        {
+            r = lp::open_neural(gdev, nd, h, &nh, nullptr);
+            if (SUCCEEDED(r)) r = gdev->CreatePlacedResource(h, 0, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&gx));
+            if (SUCCEEDED(r)) r = nd->CreatePlacedResource(nh, 0, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&nx));
+            char d[80]; snprintf(d, sizeof d, "0x%08X", (unsigned)r);
+            report(SUCCEEDED(r), "opened and transfer buffer placed on both cards", d);
+            h->Release();                       // the game card's heap first: the buffers and the neural heap still hold it
+            report(lp::g_live.load() == live0 + size, "memory kept while a heap or buffer on it lives", "");
+            if (gx != nullptr) gx->Release();
+            if (nx != nullptr) nx->Release();
+            if (nh != nullptr) nh->Release();   // the last one
+            // LR170: the driver may hold the pages for a moment after the last Release - retry for up to 2 s.
+            unsigned waited = 0;
+            while (lp::g_live.load() != live0 && waited < 2000) { Sleep(10); waited += 10; (void)lp::reclaim(); }
+            char d2[80]; snprintf(d2, sizeof d2, waited ? "after %u ms" : "at once", waited);
+            report(lp::g_live.load() == live0, "memory freed with the last heap", d2);
+        }
+    }
+    nd->Release();
+    char l[200];
+    snprintf(l, sizeof l, "[MGPU][LP2] self-test done: %u passed, %u failed%s", pass, fail,
+             fail ? " - leave RingLargePages=0 and send this log" : " - the large-page path and every fallback work on this PC");
+    if (fail) mgpu::diag::error(l); else mgpu::diag::info(l);
+}
+
 static HRESULT rs_ring_heap(stream_state &s, ID3D12Device *gdev, const D3D12_HEAP_DESC &hd,
-                            const D3D12_RESOURCE_DESC &bd)
+                            const D3D12_RESOURCE_DESC &bd, UINT64 copy_bytes)
 {
     using namespace ::mgpu::rgpolicy;
+    const int tm=ui_ini_read("RingRecheckTexture",0);   // LR166: LR159 buffer check unless asked
+    const int texture=(tm==1||tm==2)?tm:0;
+    const int gm=ui_ini_read("RingRecheckGpuTime",0);
+    const int gpu_mode=(gm==1||gm==2)?gm:0;
     s.gheap = nullptr;
-    const int mode = ui_ini_read("RingRecheck", 2);   // LR157: on by default (re-roll an uneven ring)
+    // LR166: back to the LR157-LR159 default in every build (LR161 had made it 0 in production).
+    const int mode = ui_ini_read("RingRecheck", 2);
     if (mode != 1 && mode != 2 && mode != 3)   // LR156-psc10: 3 = test - always one new ring as well
     {
         mgpu::diag::info("[MGPU][RG1] RingRecheck=0 (off): the ring is used as made, not timed.");
-        return gdev->CreateHeap(&hd, IID_PPV_ARGS(&s.gheap));
+        return lp_ring_create(s, gdev, nullptr, hd, bd, &s.gheap);
     }
     // LR156-psc10: default 3 (was 10). Good launches measured 0.7-1.6 %; the one bad launch caught
     // at startup (Black Myth, psc9b) measured 3.9 %, below the old 10 % limit.
@@ -23736,38 +24327,55 @@ static HRESULT rs_ring_heap(stream_state &s, ID3D12Device *gdev, const D3D12_HEA
     {
         mgpu::diag::warn("[MGPU][RG1] RingRecheck is on but the neural card's device is not up yet - the ring is "
                          "used as made, not timed.");
-        return gdev->CreateHeap(&hd, IID_PPV_ARGS(&s.gheap));
+        return lp_ring_create(s, gdev, nullptr, hd, bd, &s.gheap);
     }
     ID3D12Heap *heaps[MAX_RINGS] = {};
     HRESULT make_err = S_OK;
     const unsigned tries = (mode >= 2) ? 4u : 1u;
-    auto make = [&](unsigned i) -> bool {
-        const HRESULT ch = gdev->CreateHeap(&hd, IID_PPV_ARGS(&heaps[i]));
-        if (SUCCEEDED(ch)) return true;
+    auto make = [&](unsigned i) -> made {
+        const HRESULT ch = lp_ring_create(s, gdev, ndev, hd, bd, &heaps[i]);   // LR167
+        if (SUCCEEDED(ch)) return made::ok;
         heaps[i] = nullptr;
         make_err = ch;
+        // LR169: a removed device ends the check (every ring freed), it is not an ordinary failure.
+        if (ch == DXGI_ERROR_DEVICE_REMOVED || ch == DXGI_ERROR_DEVICE_RESET || lp::removed(gdev) || lp::removed(ndev))
+            return made::removed;
         if (i > 0)
         {
             char e[200];
             snprintf(e, sizeof e, "[MGPU][RG1] a new ring could not be made (0x%08X).", (unsigned)ch);
             mgpu::diag::warn(e);
         }
-        return false;
+        return made::failed;
     };
     auto measure = [&](unsigned i, bool last, bool force) -> measured {
-        double ms[stream_state::RING] = {};
+        double ms[stream_state::PHYSICAL_MAX] = {};
         HRESULT why = S_OK;
-        measured m = rs_measure(gdev, ndev, heaps[i], bd, s.slot_bytes, ms, why);
+        measured m = rs_measure(gdev, ndev, heaps[i], bd, s, ms, why, texture, gpu_mode, copy_bytes);
         double lo = 1e30, hi = 0.0;
-        for (unsigned k = 0; k < stream_state::RING; ++k) { if (ms[k] < lo) lo = ms[k]; if (ms[k] > hi) hi = ms[k]; }
+        for (unsigned k = 0; k < s.physical_slots; ++k) { if (ms[k] < lo) lo = ms[k]; if (ms[k] > hi) hi = ms[k]; }
         m.spread = (m.ok && lo > 0.0) ? 100.0 * (hi - lo) / lo : 1e30;
         const bool even = m.ok && m.spread <= (double)pct;
+        if (m.ok && lo > 0.0 && ui_ini_read("RingRecheckScore",0) == 1) {
+            double sorted[stream_state::PHYSICAL_MAX];
+            std::copy(ms,ms+s.physical_slots,sorted);
+            std::sort(sorted,sorted+s.physical_slots);
+            const double med=(sorted[(s.physical_slots-1)/2]+sorted[s.physical_slots/2])*0.5;
+            // Minimize the recurring worst-slot latency; use typical latency as a secondary cost.
+            m.score=hi+0.25*med;
+            char score_line[240]; snprintf(score_line,sizeof score_line,
+                "[MGPU][RG5] candidate %u: median %.3f ms worst-slot median %.3f ms score %.3f (%s)",
+                i+1,med,hi,m.score,gpu_mode==2?"GPU":"CPU");
+            mgpu::diag::info(score_line);
+        }
         char l[900];
-        int o = snprintf(l, sizeof l, "[MGPU][RG1] ring check %u/%u (RingRecheck=%d): copy of each whole %.1f MB slot onto "
-                         "the neural card, before the game writes to it (median of 3, ms):",
-                         i + 1u, tries, mode, (double)s.slot_bytes / (1024.0 * 1024.0));
-        for (unsigned k = 0; k < stream_state::RING && o > 0 && o < (int)sizeof l - 40; ++k)
-            o += snprintf(l + o, sizeof l - (size_t)o, " slot %u %.2f%s", k, ms[k], k + 1u < stream_state::RING ? " |" : "");
+        int o = snprintf(l, sizeof l, "[MGPU][RG1] ring check %u/%u (RingRecheck=%d): %s of %.1f MB per slot onto "
+                         "the neural card, before the game writes to it (median of 3, %s ms):",
+                         i + 1u, tries, mode, texture==2 ? "texture batch" : texture==1 ? "colour texture copy" : "buffer copy",
+                         (double)(texture==2 ? s.payload_bytes+(s.depth_mode!=0?s.depth_bytes:0)+(s.mvec_mode==3?s.mvec_bytes2:0)+(s.hud_off?s.payload_bytes:0) : texture==1?s.payload_bytes:copy_bytes) / (1024.0 * 1024.0),
+                         gpu_mode==2?"GPU":"CPU");
+        for (unsigned k = 0; k < s.physical_slots && o > 0 && o < (int)sizeof l - 40; ++k)
+            o += snprintf(l + o, sizeof l - (size_t)o, " slot %u %.2f%s", k, ms[k], k + 1u < s.physical_slots ? " |" : "");
         if (o > 0 && o < (int)sizeof l)
         {
             if (m.end == copy_end::removed)
@@ -23778,14 +24386,14 @@ static HRESULT rs_ring_heap(stream_state &s, ID3D12Device *gdev, const D3D12_HEA
                          "set aside unused and never freed (the copy may still read it), measuring stops.", (unsigned)why,
                          m.end == copy_end::unobservable ? "its Signal failed" : "it timed out");
             else if (!m.ok)
-                snprintf(l + o, sizeof l - (size_t)o, " - MEASUREMENT FAILED before any copy ran (0x%08X): this ring is "
+                snprintf(l + o, sizeof l - (size_t)o, " - MEASUREMENT UNAVAILABLE/FAILED after no outstanding work (0x%08X): this ring is "
                          "usable, unmeasured.", (unsigned)why);
             else
                 snprintf(l + o, sizeof l - (size_t)o, " | spread %.1f%% (limit %d%%) - %s", m.spread, pct,
                          (even && force) ? "EVEN - RingRecheck=3 (test): making one more ring anyway"
-                              : even ? "EVEN, kept"
+                              : even ? "EVEN, stop sampling candidates"
                               : mode == 1 ? "UNEVEN (measure only, RingRecheck=1: kept)"
-                              : last ? "UNEVEN, no tries left: the most even ring is kept"
+                              : last ? "UNEVEN, no tries left: best scored ring is kept"
                                      : "UNEVEN: making a new ring and timing it");
         }
         if (m.ok && even) mgpu::diag::info(l);
@@ -23806,7 +24414,7 @@ static HRESULT rs_ring_heap(stream_state &s, ID3D12Device *gdev, const D3D12_HEA
         char q[300];
         snprintf(q, sizeof q, "[MGPU][RG1] %u ring(s) set aside for the rest of this session (about %.0f MB of system "
                  "memory each): a test copy into it was never confirmed finished, so it is neither used nor freed.",
-                 held, (double)s.slot_bytes * (double)stream_state::RING / (1024.0 * 1024.0));
+                 held, (double)s.slot_bytes * (double)s.physical_slots / (1024.0 * 1024.0));
         mgpu::diag::warn(q);
     }
     if (p.abort)
@@ -23823,8 +24431,8 @@ static HRESULT rs_ring_heap(stream_state &s, ID3D12Device *gdev, const D3D12_HEA
     {
         char k[260];
         if (p.measured_ok[p.chosen])
-            snprintf(k, sizeof k, "[MGPU][RG1] using ring %d of %u (spread %.1f%%); the others are freed%s.", p.chosen + 1,
-                     p.made, p.spread[p.chosen], held ? " (except the set-aside one)" : "");
+            snprintf(k, sizeof k, "[MGPU][RG1] using ring %d of %u (spread %.1f%%, score %.3f); the others are freed%s.", p.chosen + 1,
+                     p.made, p.spread[p.chosen], p.score[p.chosen], held ? " (except the set-aside one)" : "");
         else
             snprintf(k, sizeof k, "[MGPU][RG1] using ring %d of %u, unmeasured (made after a ring was set aside).",
                      p.chosen + 1, p.made);
@@ -24007,18 +24615,49 @@ static bool cj_on()
 struct ps4_sub_t { std::atomic<unsigned long long> qpc{0}, packed{0}; };
 static ps4_sub_t g_ps4_sub[64];
 static std::atomic<unsigned> g_ps4_sub_i{0};
-static void ps4_submit(unsigned long long qpc, int slot, unsigned long long f)
+static void ps4_submit(unsigned long long qpc, int slot, unsigned physical, unsigned long long f)
 {
-    if (slot < 0 || slot > 15) return;
+    if (slot < 0 || slot >= (int)stream_state::RING || physical>=stream_state::PHYSICAL_MAX || !f) return;
     ps4_sub_t &e = g_ps4_sub[g_ps4_sub_i.fetch_add(1u, std::memory_order_relaxed) % 64u];
     e.qpc.store(0ull, std::memory_order_relaxed);
-    e.packed.store(((unsigned long long)slot << 56) | (f & ((1ull << 56) - 1ull)), std::memory_order_relaxed);
+    e.packed.store(((unsigned long long)slot << 56) | ((unsigned long long)physical << 60) | (f & ((1ull << 56) - 1ull)), std::memory_order_relaxed);
     e.qpc.store(qpc, std::memory_order_release);
 }
 // Present thread only from here (pd_collect and the 30 s report).
 struct ps4_acc_t { unsigned nr_n = 0, cp_n = 0, pair_n = 0, waited_copy = 0; double qwait = 0, run = 0, cprun = 0, cpend = 0, gap = 0; };
 static ps4_acc_t s_ps4[8];
-struct ps4_fr_t { unsigned long long f = 0; bool hc = false, hn = false; long long ca = 0, cb = 0, ns = 0, na = 0; int slot = -1; };
+static ps4_acc_t s_ps4_physical[stream_state::PHYSICAL_MAX];
+// RG5: bounded diagnostic samples, present-thread only. No waits, allocations or recovery.
+static constexpr unsigned RG5_CAP=2048;
+static double s_rg5_copy[8][RG5_CAP];
+static unsigned s_rg5_count[8]{};
+static void rg5_report()
+{
+    double med[8]{}, tail[8]{};
+    double lo=1e30, hi=0.0;
+    unsigned valid=0, spiky=0;
+    for (unsigned k=0;k<stream_state::RING;++k) {
+        const unsigned n=s_rg5_count[k]<RG5_CAP?s_rg5_count[k]:RG5_CAP;
+        s_rg5_count[k]=0;
+        if(n<30) continue;
+        auto *v=s_rg5_copy[k]; std::sort(v,v+n);
+        med[k]=(v[(n-1)/2]+v[n/2])*0.5;
+        tail[k]=v[((n-1)*99)/100];
+        if(med[k]<=0.0) continue;
+        ++valid; if(med[k]<lo) lo=med[k]; if(med[k]>hi) hi=med[k];
+        if(tail[k]>med[k]*1.25 && tail[k]-med[k]>0.5) ++spiky;
+        char l[180]; snprintf(l,sizeof l,"[MGPU][RG5] logical slot %u incoming GPU copy n=%u median %.3f p95 %.3f p99 %.3f ms",k,n,med[k],v[((n-1)*95)/100],tail[k]);
+        mgpu::diag::info(l);
+    }
+    if(valid!=stream_state::RING) return;
+    const double spread=100.0*(hi-lo)/lo;
+    const bool uneven=spread>3.0 && hi-lo>0.2;
+    const bool broad=spiky>=3;
+    char l[260]; snprintf(l,sizeof l,"[MGPU][RG5] logical copy window: slot spread %.2f%%, tail spikes in %u/%u slots; %s (diagnostic only, no reallocation)",spread,spiky,valid,
+        uneven && broad ? "mixed slot disparity and broad spikes" : uneven ? "slot disparity" : broad ? "broad transient spikes" : "consistent");
+    if(uneven||broad) mgpu::diag::warn(l); else mgpu::diag::info(l);
+}
+struct ps4_fr_t { unsigned long long f = 0; bool hc = false, hn = false; long long ca = 0, cb = 0, ns = 0, na = 0; int slot = -1; unsigned physical=mgpu::adaptive_ring::invalid; };
 static ps4_fr_t s_ps4_fr[128];
 static unsigned long long s_ps4_nomatch = 0;
 static void ps4_pair(ps4_fr_t &e)
@@ -24030,6 +24669,11 @@ static void ps4_pair(ps4_fr_t &e)
     a.cpend += (double)(e.cb - e.ns) / qms;   // + = the copy was still running when the job was submitted
     a.gap += (double)(e.na - e.cb) / qms;     // the job's start after the copy ended
     if (e.cb > e.ns) ++a.waited_copy;
+    if(e.physical<stream_state::PHYSICAL_MAX){
+        auto &p=s_ps4_physical[e.physical];++p.pair_n;++p.cp_n;
+        p.cprun+=(double)(e.cb-e.ca)/qms;p.cpend+=(double)(e.cb-e.ns)/qms;
+        p.gap+=(double)(e.na-e.cb)/qms;if(e.cb>e.ns)++p.waited_copy;
+    }
     e.f = 0; e.hc = e.hn = false;
 }
 static ps4_fr_t &ps4_frame(unsigned long long f)
@@ -24040,12 +24684,13 @@ static ps4_fr_t &ps4_frame(unsigned long long f)
 }
 static void ps4_nr(unsigned long long submit, long long a, long long b)
 {
-    int slot = -1; unsigned long long f = 0;
+    int slot = -1; unsigned physical=mgpu::adaptive_ring::invalid; unsigned long long f = 0;
     for (ps4_sub_t &x : g_ps4_sub)
         if (x.qpc.load(std::memory_order_acquire) == submit)
         {
             const unsigned long long pk = x.packed.load(std::memory_order_relaxed);
-            slot = (int)(pk >> 56); f = pk & ((1ull << 56) - 1ull);
+            if(x.qpc.load(std::memory_order_acquire)!=submit)continue;
+            slot = (int)((pk >> 56)&15ull); physical=(unsigned)(pk>>60); f = pk & ((1ull << 56) - 1ull);
             break;
         }
     if (slot < 0 || slot > 7 || f == 0) { ++s_ps4_nomatch; return; }
@@ -24054,8 +24699,9 @@ static void ps4_nr(unsigned long long submit, long long a, long long b)
     ++acc.nr_n;
     acc.qwait += (double)(a - (long long)submit) / qms;
     acc.run += (double)(b - a) / qms;
+    if(physical<stream_state::PHYSICAL_MAX){auto &p=s_ps4_physical[physical];++p.nr_n;p.qwait+=(double)(a-(long long)submit)/qms;p.run+=(double)(b-a)/qms;}
     ps4_fr_t &e = ps4_frame(f);
-    e.hn = true; e.ns = (long long)submit; e.na = a; e.slot = slot;
+    e.hn = true; e.ns = (long long)submit; e.na = a; e.slot = slot; e.physical=physical;
     ps4_pair(e);
 }
 static void ps4_copy(unsigned long long f, long long a, long long b)
@@ -24066,6 +24712,11 @@ static void ps4_copy(unsigned long long f, long long a, long long b)
     const double qms = fp5_qpc_per_ms();
     ++s_ps4[slot].cp_n;
     s_ps4[slot].cprun += (double)(b - a) / qms;
+    const double sample=(double)(b-a)/qms;
+    if(sample>0.0 && std::isfinite(sample)) {
+        unsigned &n=s_rg5_count[slot];
+        s_rg5_copy[slot][n%RG5_CAP]=sample; ++n;
+    }
     ps4_fr_t &e = ps4_frame(f);
     e.hc = true; e.ca = a; e.cb = b; e.slot = slot;
     ps4_pair(e);
@@ -24100,6 +24751,11 @@ static void ps4_report()
                  g_cj_held.exchange(0), g_cj_sent.exchange(0), g_cj_dropped.exchange(0));
         mgpu::diag::info(cl);
     }
+    for(unsigned k=0;k<stream_state::PHYSICAL_MAX;++k){
+        auto &a=s_ps4_physical[k];if(!a.nr_n&&!a.pair_n)continue;
+        char p[400];snprintf(p,sizeof p,"[MGPU][PS4P] physical=%u neural jobs=%u paired=%u copy %.3f ms queue wait %.3f ms run %.3f ms copy end vs submit %+.3f ms after copy %.3f ms (same-frame GPU timestamps, not scanout)",k,a.nr_n,a.pair_n,a.cp_n?a.cprun/a.cp_n:0.,a.nr_n?a.qwait/a.nr_n:0.,a.nr_n?a.run/a.nr_n:0.,a.pair_n?a.cpend/a.pair_n:0.,a.pair_n?a.gap/a.pair_n:0.);mgpu::diag::info(p);a=ps4_acc_t{};
+    }
+    rg5_report();
     for (ps4_acc_t &a : s_ps4) a = ps4_acc_t{};
     s_ps4_nomatch = 0;
 }
@@ -24141,7 +24797,7 @@ static void ps2_note(unsigned long long cap, unsigned long long seen, long long 
     mgpu::pace_source::format_slots(sl, sizeof sl, r);   // LR156-psc3
     char l[3600];
     snprintf(l, sizeof l,
-             "[MGPU][PS2] where the hand-off timing comes from, last 30 s, %u group(s), %u gap(s) (%llu left out: no new "
+             "[MGPU][PS2] where the hand-off timing comes from (LR164 same-frame seal), last 30 s, %u group(s), %u gap(s) (%llu left out: no new "
              "frame or a time missing). Off the even clock each group's sends are timed from its HAND-OFF, so its gaps are "
              "what the screen gets. (1) GAME released frames (after the cap), every: %s | (2) the bridge SAW them land on "
              "the neural card, every: %s | (3) HANDED to the present thread, every: %s | transfer (1->2): %s | neural "
@@ -24215,6 +24871,7 @@ static void pd2_clear()
 static void pd_reset()
 {
     pd2_clear();   // LR151 (PD2)
+    for (unsigned &n : s_rg5_count) n=0; // LR161: do not mix probe windows across reset
     s_pd.clear_window(); s_pd.gap();
     s_pd_pending.clear();
     s_pd_nr.clear(); s_pd_sent.clear(); s_pd_nr_stale = 0;
@@ -25242,7 +25899,7 @@ static void fg_present_thread_main()
                 clock_done = true;
             }
         }
-        ps2_note(job.cap_qpc, job.seen_qpc, (long long)job.t0.QuadPart, job.slot, job.ne_start, job.ne_rec);   // LR156-psc2 (PS2): once a group
+        ps2_note(job.ps_cap, job.ps_seen, (long long)job.t0.QuadPart, job.ps_slot, job.ps_start, job.ps_rec);   // LR156-psc2 (PS2): once a group
         if (!clock_done) g_fc.reset();   // the next clocked pair starts a fresh grid
         double fp2_real_due = -1.0;      // LR126 (FP2): the real frame's slot time, when this group has in-between frames
         double fp5_real_plan = 0.0, fp5_step = 0.0;   // LR128 (FP5): the real frame's planned time (no trim), the step
@@ -25552,6 +26209,12 @@ bool fg_handoff(float r, float g, float b, bool &failed)
         else if (job.gen != nullptr)
             for (unsigned e = 0; e < stream_state::FG_MAX_EXTRA && e + 2u <= s.fg_ready_n; ++e)
                 if (s.fg_outx[k][e] != nullptr) { job.genx[e] = s.fg_outx[k][e]; job.genx[e]->AddRef(); }
+        // LR164: PS2 was using the previous seal's capture/slot with this
+        // job's timestamps. Consume only current, validated seal metadata.
+        if(s.cur_fi==s.fg_ready){
+            job.ps_cap=s.cur_cap_qpc;job.ps_seen=s.cur_seen_qpc;job.ps_slot=s.cur_slot;
+            if(s.ps_ne_f==s.fg_ready){job.ps_start=g_ne_t0.load(std::memory_order_relaxed);job.ps_rec=g_lat_ne_rec.load(std::memory_order_relaxed);}
+        }
         // FIX7: marked busy under the same lock fg_record checks it under.
         g_fg_set_busy[k % 3u].fetch_add(1u, std::memory_order_acq_rel);
     }
@@ -26382,7 +27045,7 @@ void stream_request()
                     mgpu::diag::info(csl);
                 }
             }
-            s.hud_mode      = (unsigned)ini_read_sr_int("HudLess", 0, 0, 1);     // HL1
+            s.hud_mode      = (unsigned)ini_read_sr_int("HudLess", 1, 0, 1);     // HL1; LR171: on by default
             g_ht_on.store(ini_read_sr_int("HudTileSkip", 1, 0, 1), std::memory_order_relaxed);   // LR124 (HT1)
             g_fp1_on.store(ini_read_sr_int("FGFirstOnGrid", 0, 0, 1), std::memory_order_relaxed);   // LR125 (FP1); LR126: default off - its premise was measured false
             g_fp3_on.store(ini_read_sr_int("FGPreciseWait", 0, 0, 1), std::memory_order_relaxed);   // LR127 (FP3)
@@ -26513,6 +27176,7 @@ void stream_request()
             s.fg_made = 0; s.fg_nomv = 0; s.fg_presented = 0; s.fg_failed = false;
             g_fg_presented.store(0); g_fg_set_skips.store(0);   // FIX7
             s.stage_last = 0; s.stage_submits = 0; s.stage_fail = 0;
+            s.g0_recorded_f.store(0,std::memory_order_relaxed); s.g0_unobservable=false;
             s.g0_in_sum = s.g0_mv_sum = s.g0_dma_sum = 0.0;
             s.g0_in_n = s.g0_mv_n = s.g0_dma_n = 0;
             s.g0_in_ms = s.g0_mv_ms = s.g0_dma_ms = -1.0;
@@ -27032,7 +27696,11 @@ static void g0_ts_resolve(stream_state &s, ID3D12GraphicsCommandList *gl, unsign
 static void g0_ts_sample(stream_state &s, unsigned long long f)
 {
     if (s.g0tsrb_cpu == nullptr || f == 0) return;
-    const unsigned slot = (unsigned)((f - 1) % stream_state::RING);
+    const unsigned slot = ring_slot(s,f);
+    if(slot>=s.physical_slots || s.slot_produce_f[slot]!=f || !arsm_fence_done(s.gfence,f))return;
+    // A new early lane write can already be recorded before its seal. Do
+    // not read the same slot's query destinations during that reuse window.
+    if(s.physical_slots==stream_state::RING ? s.produced>=f+stream_state::RING-1ull : s.arsm.last[slot]!=f)return;
     const UINT64 *m = s.g0tsrb_cpu + (size_t)slot * 6u;
     auto ms = [](UINT64 a, UINT64 b, UINT64 freq) -> double {
         if (freq == 0 || b <= a) return -1.0;
@@ -27041,7 +27709,7 @@ static void g0_ts_sample(stream_state &s, unsigned long long f)
     };
     double v = ms(m[0], m[1], s.g0_ts_freq);
     if (v >= 0.0) { s.g0_in_sum += v; ++s.g0_in_n; }
-    v = ms(m[2], m[3], s.g0_ts_freq);
+    v = s.mvec_slot_frame[slot].load(std::memory_order_acquire)==f ? ms(m[2], m[3], s.g0_ts_freq) : -1.0;
     if (v >= 0.0) { s.g0_mv_sum += v; ++s.g0_mv_n; }
     if (s.stage_on != 0u)
     {
@@ -27111,9 +27779,11 @@ static void g0_signal(stream_state &s, ID3D12CommandQueue *gq, unsigned long lon
 {
     // R275 (backport): gsignaled is the highest gfence value actually
     // submitted, so the teardown drain waits for a value that will arrive.
+    if(s.hc_halt)return;
     if (s.stage_on == 0u || s.g0cq == nullptr || s.g0sf == nullptr)
     {
         if (SUCCEEDED(gq->Signal(s.gfence, f))) s.gsignaled = f;
+        else halt_ring_stream(s,"GPU0 arrival fence Signal failed",true);
         return;
     }
     if (f <= s.stage_last) return;   // already handed over
@@ -27122,38 +27792,49 @@ static void g0_signal(stream_state &s, ID3D12CommandQueue *gq, unsigned long lon
     if (f - from + 1ull > (unsigned long long)stream_state::RING)
         from = f + 1ull - stream_state::RING;   // older slots are already overwritten
 
+    ID3D12CommandList *ls[stream_state::RING];
+    UINT n=0;
+    for(unsigned long long k=from;k<=f;++k){
+        const unsigned ph=ring_slot(s,k);
+        if(ph>=s.physical_slots||s.g0cl[ph]==nullptr){
+            arsm_missing(s,k);++s.stage_fail;
+            // Do not publish a false arrival while the preceding staging
+            // DMA may still be writing. Shutdown releases gated waits only
+            // after it has captured GPU0's real completion verdict.
+            s.g0_unobservable=true;
+            return;
+        }
+        ls[n++]=s.g0cl[ph];
+    }
+
     if (FAILED(gq->Signal(s.g0sf, f)))
     {
-        // Nothing reached gxfer for these frames. Signalling gfence anyway
-        // keeps GPU 1 from waiting forever; the seal checker will see stale
-        // slots and say so. Counted, because it should never happen.
+        // Publishing an arrival without an ordered staging copy is unsafe.
         ++s.stage_fail;
-        if (SUCCEEDED(gq->Signal(s.gfence, f))) s.gsignaled = f;
-        s.stage_last = f;
+        halt_ring_stream(s,"GPU0 staging input Signal failed",true);
         return;
     }
     if (FAILED(s.g0cq->Wait(s.g0sf, f)))
     {
-        // SF1 (rule 1): the copies read gstage, which the game's queue writes up
-        // to g0sf=f. Without that Wait they would run unordered against it. Not
-        // submitted - handled exactly like the failed g0sf Signal above.
+        // Without the Wait the staging reads would race the game writes.
         ++s.stage_fail;
-        if (SUCCEEDED(gq->Signal(s.gfence, f))) s.gsignaled = f;
-        s.stage_last = f;
+        halt_ring_stream(s,"GPU0 staging arrival Wait failed",true);
         return;
     }
-    ID3D12CommandList *ls[stream_state::RING];
-    UINT n = 0;
-    for (unsigned long long k = from; k <= f; ++k)
-        ls[n++] = s.g0cl[(unsigned)((k - 1ull) % stream_state::RING)];
     s.g0cq->ExecuteCommandLists(n, ls);
-    if (SUCCEEDED(s.g0cq->Signal(s.gfence, f))) s.gsignaled = f;
-    else ++s.stage_fail;                                    // SAFE1-lite
     s.stage_last = f;
     s.stage_submits += n;
-
+    if (SUCCEEDED(s.g0cq->Signal(s.gfence, f))) s.gsignaled = f;
+    else {
+        ++s.stage_fail;
+        halt_ring_stream(s,"GPU0 staging completion Signal failed",true);
+        return;
+    }
     if (f + 2ull > (unsigned long long)stream_state::RING)
-        if (FAILED(gq->Wait(s.gfence, f + 2ull - stream_state::RING))) ++s.stage_fail;   // SAFE1-lite
+        if (FAILED(gq->Wait(s.gfence, f + 2ull - stream_state::RING))) {
+            ++s.stage_fail;
+            halt_ring_stream(s,"GPU0 staging reuse Wait failed",true);
+        }
 }
 
 // Build the staging buffer, the GPU 0 copy queue, its prerecorded lists and
@@ -27169,10 +27850,10 @@ static void g0_stage_create(stream_state &s, ID3D12Device *gdev, ID3D12CommandQu
     {
         D3D12_QUERY_HEAP_DESC qh{};
         qh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
-        qh.Count = stream_state::RING * 4u;
+        qh.Count = s.physical_slots * 4u;
         HRESULT th = gdev->CreateQueryHeap(&qh, IID_PPV_ARGS(&s.g0ts));
         if (SUCCEEDED(th))
-            th = make_buf(gdev, (UINT64)stream_state::RING * 48ull,
+            th = make_buf(gdev, (UINT64)s.physical_slots * 48ull,
                           D3D12_HEAP_TYPE_READBACK, &s.g0tsrb);
         if (SUCCEEDED(th))
         {
@@ -27180,7 +27861,7 @@ static void g0_stage_create(stream_state &s, ID3D12Device *gdev, ID3D12CommandQu
             th = s.g0tsrb->Map(0, nullptr, &p);
             if (SUCCEEDED(th) && p != nullptr)
             {
-                memset(p, 0, (size_t)stream_state::RING * 48u);
+                memset(p, 0, (size_t)s.physical_slots * 48u);
                 s.g0tsrb_cpu = reinterpret_cast<const UINT64 *>(p);
             }
             else th = E_FAIL;
@@ -27239,7 +27920,7 @@ static void g0_stage_create(stream_state &s, ID3D12Device *gdev, ID3D12CommandQu
         {
             D3D12_QUERY_HEAP_DESC cqh{};
             cqh.Type = D3D12_QUERY_HEAP_TYPE_COPY_QUEUE_TIMESTAMP;
-            cqh.Count = stream_state::RING * 2u;
+            cqh.Count = s.physical_slots * 2u;
             th = gdev->CreateQueryHeap(&cqh, IID_PPV_ARGS(&s.g0cts));
         }
         if (SUCCEEDED(th)) th = s.g0cq->GetTimestampFrequency(&s.g0c_ts_freq);
@@ -27254,7 +27935,7 @@ static void g0_stage_create(stream_state &s, ID3D12Device *gdev, ID3D12CommandQu
     // only the regions GPU 1 reads (rs_stage_record), not the whole slot - the
     // slot now has room behind depth and the vectors, and copying it would move
     // unused bytes over PCIe every frame. Re-recorded when a lane changes size.
-    for (unsigned k = 0; k < stream_state::RING && SUCCEEDED(h); ++k)
+    for (unsigned k = 0; k < s.physical_slots && SUCCEEDED(h); ++k)
     {
         h = gdev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COPY, s.g0ca, nullptr,
                                     IID_PPV_ARGS(&s.g0cl[k]));
@@ -27270,7 +27951,7 @@ static void g0_stage_create(stream_state &s, ID3D12Device *gdev, ID3D12CommandQu
                  "the game's queue copies straight to the shared heap as upstream does.",
                  (unsigned)h);
         mgpu::diag::error(line);
-        for (unsigned k = 0; k < stream_state::RING; ++k)
+        for (unsigned k = 0; k < s.physical_slots; ++k)
             if (s.g0cl[k] != nullptr) { s.g0cl[k]->Release(); s.g0cl[k] = nullptr; }
         if (s.g0cts != nullptr) { s.g0cts->Release(); s.g0cts = nullptr; }
         if (s.g0sf != nullptr) { s.g0sf->Release(); s.g0sf = nullptr; }
@@ -27287,7 +27968,7 @@ static void g0_stage_create(stream_state &s, ID3D12Device *gdev, ID3D12CommandQu
              "only what GPU 1 reads), DMA timing %s. The game's "
              "list now copies VRAM to VRAM and the PCIe transfer runs on the DMA engine. Compare "
              "'GPU0 in-frame copies' in [MGPU][OPT] against a StageCopy=0 run.",
-             (unsigned long long)heap_bytes, stream_state::RING,
+             (unsigned long long)heap_bytes, s.physical_slots,
              (unsigned long long)rs_stage_bytes(s), (unsigned long long)s.slot_bytes,
              s.g0cts ? "ON" : "OFF");
     mgpu::diag::info(line);
@@ -27318,7 +27999,7 @@ void stream_on_present(void *cmd_queue_v)
     stream_state &s = str();   // str(), not st() - st() is the capture state
     std::lock_guard<std::mutex> lk(s.cs);
 
-    if (s.signal_at != 1u || !s.armed || s.finished) return;   // armed: stream_state's own
+    if (s.signal_at != 1u || !s.armed || s.finished || s.hc_halt) return;   // armed: stream_state's own
     if (s.gfence == nullptr || s.produced == 0) return;
 
     ID3D12CommandQueue *gq = reinterpret_cast<ID3D12CommandQueue *>(cmd_queue_v);
@@ -29414,7 +30095,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
     // quiet, without this file ever including the probe's header.
     s.mvec_pub_handle.store(mvec_handle, std::memory_order_relaxed);
 
-    if (!s.requested || s.finished) return;
+    if (!s.requested || s.finished || s.hc_halt) return;
 
     ID3D12GraphicsCommandList *gl = reinterpret_cast<ID3D12GraphicsCommandList *>(cmd_list_v);
     ID3D12Resource *src = reinterpret_cast<ID3D12Resource *>((void *)(uintptr_t)rtv_handle);
@@ -29893,11 +30574,38 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         // the depth region when it is on, rounded up so that every slot offset
         // is itself 512-aligned. Whole slots only: sub-slot arithmetic is how
         // a ring aliases.
-        s.slot_bytes = ((slot_end + SEAL_STRIDE - 1) / SEAL_STRIDE) * SEAL_STRIDE;
-
+        UINT64 copy_bytes=0, heap_bytes=0;
+        const int slots_cfg=ui_ini_read("RingSlots",10);
+        const int adaptive_cfg=ui_ini_read("RingAdaptive",0);
+        s.arsm_enabled=(adaptive_cfg==1||adaptive_cfg==2) && s.fault_id==stream_state::FK_NONE;
+        s.physical_slots=s.arsm_enabled && (slots_cfg==8||slots_cfg==10||slots_cfg==12)?unsigned(slots_cfg):stream_state::RING;
+        s.arsm_enabled=s.physical_slots>stream_state::RING;
+        s.arsm_switch=s.arsm_enabled&&adaptive_cfg==1;
+        s.arsm_recovery=ui_ini_read("RingRecovery",1)==1;
+        s.arsm_halt=false; s.arsm_missing_said=false; s.arsm_last_sample=0; s.arsm_window_start=0; s.arsm_last_sample_ms=0;
+        s.arsm_changes=s.arsm_trials=s.arsm_rollbacks=s.arsm_recovered=s.arsm_unverified=0;
+        s.arsm_taken=0;s.arsm_note_ms=0;s.arsm_note_windows=0;
+        s.arsm_reads={};
+        s.arsm_frames.clear();
+        s.arsm.init(s.physical_slots,(unsigned)std::max(8,std::min(64,ui_ini_read("RingSamples",32))),
+            (double)std::max(5,std::min(50,ui_ini_read("RingSlowPct",8))),
+            1000ull*(unsigned)std::max(5,std::min(120,ui_ini_read("RingRecoverySeconds",20))));
+        s.arsm.explore=s.arsm_switch&&ui_ini_read("RingExplore",0)==1;
+        if(s.arsm.explore)s.arsm_recovery=false;
+        {char ar[320];snprintf(ar,sizeof ar,"[MGPU][ARSM] %s: %u physical, 6 logical, %u samples/slot/window, %.1f%% threshold, recovery=%u cooldown=%llu ms explore=%u",s.arsm_switch?"enabled":s.arsm_enabled?"observe-only":"off",s.physical_slots,s.arsm.samples,s.arsm.pct,s.arsm_recovery?1u:0u,s.arsm.cooldown_ms,s.arsm.explore?1u:0u);mgpu::diag::info(ar);}
+        int kb=ui_ini_read("RingSlotAlignKB",0);   // LR166: 0 = LR159 512-byte stride unless asked
+        if (!mgpu::ringlab::valid_kb(kb)) kb=0;
+        if (!mgpu::ringlab::align_up(slot_end,SEAL_STRIDE,copy_bytes) ||
+            !mgpu::ringlab::layout(slot_end,kb?UINT64(kb)*1024:SEAL_STRIDE,s.physical_slots,s.slot_bytes,heap_bytes)) {
+            mgpu::diag::error("[MGPU][RG4] Invalid ring layout; stream not armed.");
+            s.finished=true; stream_release(); return;
+        }
         const UINT64 ALIGN = 65536;
-        const UINT64 heap_bytes =
-            ((s.slot_bytes * stream_state::RING + ALIGN - 1) / ALIGN) * ALIGN;
+        if(kb) {
+            char line[200]; snprintf(line,sizeof line,"[MGPU][RG4] RingSlotAlignKB=%d stride=%llu payload-with-layout=%llu heap=%llu bytes",kb,
+                (unsigned long long)s.slot_bytes,(unsigned long long)copy_bytes,(unsigned long long)heap_bytes);
+            mgpu::diag::info(line);
+        }
 
         D3D12_HEAP_PROPERTIES hp{};
         hp.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -29914,27 +30622,94 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
         bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
 
-        HRESULT h = rs_ring_heap(s, gdev, hd, bd);   // LR156-psc9 (RG1): CreateHeap; RingRecheck 1/2 time every slot first
+        s.lp_want = ui_ini_read("RingLargePages", 1) == 1;   // LR167 (LP1); LR173: on unless the ini says 0
+        s.lp_off = false; s.lp_rings = 0;
+        if (s.lp_want && ui_ini_read("RingLargePagesSelfTest", 0) == 1) lp_selftest(gdev, hd, bd);   // LR169 (LP2)
+        HRESULT h = rs_ring_heap(s, gdev, hd, bd, copy_bytes);   // LR156-psc9 (RG1): CreateHeap; RingRecheck 1/2 time every slot first
         if (SUCCEEDED(h)) rr_apply(gdev, s.gheap, "render (game) card");   // LR156-psc6 (RR1): off unless RingResidency=1
         (void)cj_on();   // LR156-psc8b (CJ1): read now, so every log states it, on or off
         if (SUCCEEDED(h))
             h = gdev->CreatePlacedResource(s.gheap, 0, &bd, D3D12_RESOURCE_STATE_COMMON,
                                            nullptr, IID_PPV_ARGS(&s.gxfer));
-        if (SUCCEEDED(h))
+        // LR169 (LP1): a large-page ring is completed on BOTH cards right here - the neural card's heap and
+        // its transfer buffer are made now and kept (the code below uses them instead of making its own).
+        // If any of it fails, the ring falls back to the shared heap: nothing has used these objects yet -
+        // the startup check's test copies ran on objects of their own and were confirmed finished (a ring
+        // whose copies were not is never chosen), and no frame has been recorded - so releasing them is
+        // safe. A removed device is not a fallback: the arm fails.
+        if (s.gheap != nullptr && lp::is_large(s.gheap))
+        {
+            ID3D12Device *nd = nullptr;
+            {
+                std::lock_guard<std::mutex> g(st().cs);
+                nd = st().device;
+                if (nd != nullptr) nd->AddRef();
+            }
+            HRESULT lh = h;
+            const char *step = "the game card's transfer buffer";
+            if (SUCCEEDED(lh)) { step = "the neural card's device"; lh = nd != nullptr ? S_OK : E_FAIL; }
+            if (SUCCEEDED(lh)) { step = "opening it on the neural card"; lh = lp::open_neural(gdev, nd, s.gheap, &s.nheap, nullptr); }
+            if (SUCCEEDED(lh) && ::mgpu::lp_policy::fault_from(ui_ini_read("RingLargePagesFault", 0)) == ::mgpu::lp_policy::fault::arm_neural)
+                { step = "the neural card's transfer buffer [RingLargePagesFault=8]"; lh = E_FAIL; }
+            if (SUCCEEDED(lh)) { step = "the neural card's transfer buffer"; lh = nd->CreatePlacedResource(s.nheap, 0, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&s.nxfer)); }
+            if (FAILED(lh))
+            {
+                const bool rem = lh == DXGI_ERROR_DEVICE_REMOVED || lp::removed(gdev) || lp::removed(nd);
+                if (s.nxfer != nullptr) { s.nxfer->Release(); s.nxfer = nullptr; }
+                if (s.nheap != nullptr) { s.nheap->Release(); s.nheap = nullptr; }
+                if (s.gxfer != nullptr) { s.gxfer->Release(); s.gxfer = nullptr; }
+                if (s.gheap != nullptr) { s.gheap->Release(); s.gheap = nullptr; }   // its large pages are freed here
+                char l[360];
+                if (rem)
+                {
+                    snprintf(l, sizeof l, "[MGPU][LP1] large-page ring: %s failed (0x%08X) and a graphics device was REMOVED - "
+                             "the stream does not start.", step, (unsigned)lh);
+                    mgpu::diag::error(l);
+                    h = DXGI_ERROR_DEVICE_REMOVED;
+                }
+                else
+                {
+                    snprintf(l, sizeof l, "[MGPU][LP1] large-page ring: %s failed (0x%08X) - released, and the ring is made "
+                             "again as the shared heap (rest of this launch).", step, (unsigned)lh);
+                    mgpu::diag::warn(l);
+                    s.lp_off = true;
+                    h = gdev->CreateHeap(&hd, IID_PPV_ARGS(&s.gheap));
+                    if (SUCCEEDED(h)) rr_apply(gdev, s.gheap, "render (game) card");
+                    if (SUCCEEDED(h))
+                        h = gdev->CreatePlacedResource(s.gheap, 0, &bd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&s.gxfer));
+                }
+            }
+            if (nd != nullptr) nd->Release();
+        }
+        // LR167 (LP1): a large-page ring has no shared handle - the neural card opens the same memory.
+        if (SUCCEEDED(h) && !lp::is_large(s.gheap))
             h = gdev->CreateSharedHandle(s.gheap, nullptr, GENERIC_ALL, nullptr, &s.gshare);
+        if (SUCCEEDED(h))
+        {
+            char ll[300];
+            if (lp::is_large(s.gheap))
+                snprintf(ll, sizeof ll, "[MGPU][LP1] ring memory: LARGE PAGES, the add-on's own (%u slots, %.0f MB locked in RAM "
+                         "while the game runs; large pages in use now %.0f MB, peak %.0f MB).", s.physical_slots,
+                         (double)lp::size_of(s.gheap) / 1048576.0, (double)lp::g_live.load() / 1048576.0,
+                         (double)lp::g_peak.load() / 1048576.0);
+            else
+                snprintf(ll, sizeof ll, "[MGPU][LP1] ring memory: shared heap made by Windows (%s).",
+                         s.lp_want ? "RingLargePages=1 could not be used - see above" : "RingLargePages=0");
+            mgpu::diag::info(ll);
+        }
 
         // The seal staging buffer, persistently mapped. One UPLOAD buffer with
         // RING seal slots: the CPU writes slot k while the GPU may still be
         // reading slot k-1, which is what the ring is for.
         if (SUCCEEDED(h))
-            h = make_buf(gdev, SEAL_STRIDE * stream_state::RING,
+            h = make_buf(gdev, SEAL_STRIDE * s.physical_slots,
                          D3D12_HEAP_TYPE_UPLOAD, &s.gup);
         if (SUCCEEDED(h))
         {
             D3D12_RANGE none{0, 0};
             h = s.gup->Map(0, &none, reinterpret_cast<void **>(&s.gup_cpu));
             if (SUCCEEDED(h) && s.gup_cpu != nullptr)
-                memset(s.gup_cpu, 0, (size_t)(SEAL_STRIDE * stream_state::RING));
+                memset(s.gup_cpu, 0, (size_t)(SEAL_STRIDE * s.physical_slots));
             else h = E_FAIL;
         }
 
@@ -29956,15 +30731,18 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         s.ndev_b = ndev;   // R28, borrowed - never released here
         if (SUCCEEDED(h) && ndev != nullptr)
         {
-            h = ndev->OpenSharedHandle(s.gshare, IID_PPV_ARGS(&s.nheap));
+            // LR169: a large-page ring's neural heap and buffer were made and kept above.
+            if (s.nheap == nullptr)
+                h = s.gshare != nullptr ? ndev->OpenSharedHandle(s.gshare, IID_PPV_ARGS(&s.nheap))
+                                        : lp::open_neural(gdev, ndev, s.gheap, &s.nheap, nullptr);   // LR167
             if (SUCCEEDED(h)) rr_apply(ndev, s.nheap, "neural card");   // LR156-psc6 (RR1)
-            if (SUCCEEDED(h))
+            if (SUCCEEDED(h) && s.nxfer == nullptr)
                 h = ndev->CreatePlacedResource(s.nheap, 0, &bd, D3D12_RESOURCE_STATE_COMMON,
                                                nullptr, IID_PPV_ARGS(&s.nxfer));
             if (SUCCEEDED(h)) h = ndev->OpenSharedHandle(s.gfence_share,
                                                          IID_PPV_ARGS(&s.nfence));
             if (SUCCEEDED(h))
-                h = make_buf(ndev, SEAL_STRIDE * stream_state::RING,
+                h = make_buf(ndev, SEAL_STRIDE * s.physical_slots,
                              D3D12_HEAP_TYPE_READBACK, &s.nseal);
             if (SUCCEEDED(h))
             {
@@ -30229,7 +31007,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
                  "source to output resolution anyway.",
                  (unsigned)h, s.width, s.height, (int)s.format,
                  (unsigned)s.fp.Footprint.RowPitch, (unsigned long long)s.payload_bytes,
-                 (unsigned long long)s.slot_bytes, stream_state::RING,
+                 (unsigned long long)s.slot_bytes, s.physical_slots,
                  (unsigned long long)heap_bytes,
                  s.depth_mode,
                  (s.depth_mode == 0) ? (s.depth_fell_back ? "OFF - R290: no depth within DepthHoldMax, this session runs without depth"
@@ -30275,7 +31053,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
             char rl[700];
             const unsigned long long extra =
                 (unsigned long long)((s.depth_cap - s.depth_bytes) + (s.mvec_cap - s.mvec_bytes2)) *
-                (unsigned long long)stream_state::RING;
+                (unsigned long long)s.physical_slots;
             snprintf(rl, sizeof rl,
                      "[MGPU][LR1] live resize %s (LiveResize=%u, ResizeRoom=%u): depth region %llu bytes "
                      "(%llu in use), vectors region %llu bytes (%llu in use). A DLSS quality or model "
@@ -30301,6 +31079,8 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
             stream_release();
             return;
         }
+        if(s.arsm_enabled && !s.cq_ts_ok){s.arsm_halt=true;mgpu::diag::warn("[MGPU][ARSM] incoming copy GPU timestamps unavailable; fixed six-active mapping for this session.");}
+        if(arsm_prepare(s,s.produced+1ull)>=s.physical_slots){arsm_missing(s,s.produced+1ull);s.finished=true;stream_release();return;}
         s.armed = true;
         ex_session_begin();   // EX1 (IN90): a new session - the closing latch starts over
         // R278: the vector learning runs once per title. Only with the tap on
@@ -30360,7 +31140,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         // The flags are zeroed explicitly: std::atomic's default constructor
         // does not value-initialise before C++20, and relying on the static
         // storage being zero is the kind of assumption this file pays for.
-        for (unsigned q = 0; q < stream_state::RING; ++q)
+        for (unsigned q = 0; q < s.physical_slots; ++q)
         {
             s.mvec_slot_valid[q].store(0u, std::memory_order_relaxed);
             s.mvec_slot_frame[q].store(0ull, std::memory_order_relaxed);   // FIX5
@@ -30538,6 +31318,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         // stream_on_present.
         if (s.signal_at == 0u)
             g0_signal(s, gq, s.produced);   // OPT5: routed; identical when StageCopy=0 (R275: records gsignaled)
+        if(s.hc_halt)return;
     }
 
     if (s.produced >= s.max_frames)
@@ -30768,7 +31549,8 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         return;
     }
 
-    const unsigned slot = (unsigned)((fi - 1) % stream_state::RING);
+    const unsigned slot = ring_slot(s,fi);
+    if(slot>=s.physical_slots){arsm_missing(s,fi);s.finished=true;return;}
     const UINT64 slot_off = (UINT64)slot * s.slot_bytes;
 
     LARGE_INTEGER now{};
@@ -30891,6 +31673,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         (slot + 1) % stream_state::RING;
     if (s.fault_id == stream_state::FK_MAGIC && fi == 30) seal.magic = 0xDEADBEEFu;
 
+    note_g0_record(s,fi);
     memcpy(s.gup_cpu + (size_t)(slot * SEAL_STRIDE), &seal, sizeof seal);
 
     // Seal first, payload second, in one list. Command-list order guarantees
@@ -30949,7 +31732,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
     g0_ts_resolve(s, gl, slot, 0u);
 
     s.produced = fi;
-    s.produced_a.store(fi, std::memory_order_release);   // R88: the lock-free mirror
+    if(s.physical_slots==stream_state::RING)s.produced_a.store(fi,std::memory_order_release);
     {   // BW1: bytes this frame sends to system memory for the neural card
         unsigned long long b = s.payload_bytes;
         if (depth_ok) b += s.depth_bytes;
@@ -30970,10 +31753,20 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
     // failure would be invisible: every counter would read healthy and the
     // picture would just be subtly wrong when the camera stopped.
     //
-    // Frame fi used slot (fi-1) % RING, so frame fi+1 uses fi % RING. Cleared
-    // here, under this mutex, BEFORE the next frame's scene can be drawn.
-    s.mvec_slot_valid[(unsigned)(fi % stream_state::RING)].store(0u, std::memory_order_release);
-    s.hud_slot_valid[(unsigned)(fi % stream_state::RING)].store(0u, std::memory_order_release);   // HL1
+    // Clear the next assignment before its early lane hooks may write it.
+    if(s.physical_slots==stream_state::RING){
+        const unsigned next=unsigned(fi%stream_state::RING);
+        s.mvec_slot_valid[next].store(0u,std::memory_order_release);
+        s.hud_slot_valid[next].store(0u,std::memory_order_release);
+    }else{
+        // ARSM: serialize the next frame's binding with the early lane hooks.
+        std::lock_guard<std::mutex> ml(s.mvec_cs);
+        const unsigned next=arsm_prepare(s,fi+1ull);
+        if(next>=s.physical_slots){arsm_missing(s,fi+1ull);return;}
+        s.mvec_slot_valid[next].store(0u,std::memory_order_release);
+        s.hud_slot_valid[next].store(0u,std::memory_order_release);
+        s.produced_a.store(fi,std::memory_order_release);
+    }
 }
 
 // ---- HL1: the mid-frame HUD-less copy ----
@@ -31004,8 +31797,10 @@ void stream_hud_copy(void *cmd_list_v, unsigned long long handle)
         s.hud_rejects.fetch_add(1, std::memory_order_relaxed);
         return;
     }
-    const unsigned slot =
-        (unsigned)(s.produced_a.load(std::memory_order_acquire) % stream_state::RING);
+    const auto target_f=s.produced_a.load(std::memory_order_acquire)+1ull;
+    const unsigned slot=ring_slot(s,target_f);
+    if(slot>=s.physical_slots)return;
+    note_g0_record(s,target_f);
     D3D12_TEXTURE_COPY_LOCATION cs{}, cd{};
     cs.pResource = src; cs.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; cs.SubresourceIndex = 0;
     cd.pResource = g0_dst(s); cd.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
@@ -31110,8 +31905,10 @@ void stream_mvec_copy(void *cmd_list_v, unsigned long long mvec_handle)
     // R88: from the atomic mirror. produced is written under cs, which this
     // function no longer holds; a 64-bit read without one is a torn value
     // waiting to happen, and a torn slot index is a copy into the wrong slot.
-    const unsigned slot =
-        (unsigned)(s.produced_a.load(std::memory_order_acquire) % stream_state::RING);
+    const auto target_f=s.produced_a.load(std::memory_order_acquire)+1ull;
+    const unsigned slot=ring_slot(s,target_f);
+    if(slot>=s.physical_slots)return;
+    note_g0_record(s,target_f);
     const UINT64 slot_off = (UINT64)slot * s.slot_bytes;
 
     D3D12_TEXTURE_COPY_LOCATION ms{}, mt{};
@@ -31142,10 +31939,10 @@ void stream_mvec_copy(void *cmd_list_v, unsigned long long mvec_handle)
 // ---- R26: the cross-adapter unpack, on GPU 1's dedicated COPY queue ----
 //
 // Records and submits frame `f`'s payload copy (the shared cross-adapter
-// buffer -> tex_in[f & 1]) and signals cqf with f. Returns false if any step
-// failed, and the caller MUST then fall back to the inline unpack for that
-// frame: a direct queue left waiting on a fence value nobody will signal is a
-// hang on GPU 1, in the file that is the whole bridge.
+// buffer -> tex_in half) and signals cqf with f. A pre-submission failure
+// permits inline fallback. After ExecuteCommandLists, a failed Signal makes
+// completion unobservable: halt the stream, NEVER fall back or reuse that
+// allocator. Teardown tracks the issued frame and uses a trailing Signal.
 //
 // TWO D3D12 RULES SHAPE THIS AND BOTH ARE EASY TO GET WRONG.
 //
@@ -31183,16 +31980,19 @@ static bool hl_frame_ok(stream_state &s, unsigned slot, unsigned long long f, un
 
 static bool stream_cq_submit(stream_state &s, unsigned long long f, unsigned ii)   // FIX6: half explicit
 {
-    if (s.cq == nullptr || s.cqf == nullptr || s.cqa[ii] == nullptr ||
+    if (s.hc_halt || ii>=2 || s.cq == nullptr || s.cqf == nullptr || s.cqa[ii] == nullptr ||
         s.cql[ii] == nullptr || s.tex_in[ii] == nullptr || s.nxfer == nullptr)
         return false;
 
     // Is this allocator's last submission finished? Non-blocking; see
     // cqa_value in stream_state for why the answer is a fallback and not a
     // wait. In the paced case this is always already true.
-    if (s.cqf->GetCompletedValue() < s.cqa_value[ii]) return false;
+    const auto copy_done=s.cqf->GetCompletedValue();
+    if(copy_done==UINT64_MAX){halt_ring_stream(s,"GPU1 copy fence reports device removal");return false;}
+    if (copy_done < s.cqa_value[ii]) return false;
 
-    const unsigned slot = (unsigned)((f - 1) % stream_state::RING);
+    const unsigned slot=ring_slot(s,f);
+    if(slot>=s.physical_slots)return false; // future frame not yet bound: no speculative copy to a guessed offset
     const UINT64 slot_off = (UINT64)slot * s.slot_bytes;
 
     HRESULT h = s.cqa[ii]->Reset();
@@ -31336,11 +32136,21 @@ static bool stream_cq_submit(stream_state &s, unsigned long long f, unsigned ii)
     if (s.cq_gated && s.nfence != nullptr)
     {
         if (FAILED(s.cq->Wait(s.nfence, (UINT64)f))) { mgpu::gputime::cancel(wt_slot); return false; }
+        s.cq_gate_high=mgpu::gpusafe::highest_submitted(s.cq_gate_high,f);
     }
 
     ID3D12CommandList *const cls[1] = { s.cql[ii] };
     s.cq->ExecuteCommandLists(1, cls);
-    if (FAILED(s.cq->Signal(s.cqf, (UINT64)f))) { mgpu::gputime::submitted(wt_slot, nullptr, 0); return false; }
+    s.cqa_value[ii]=(UINT64)f;  // submitted, irrespective of the Signal result
+    if(s.arsm_enabled) s.arsm_reads[slot].copy=f;
+    if (FAILED(s.cq->Signal(s.cqf, (UINT64)f))) {
+        // Preserve a speculative frame's arrival gate even if Signal fails.
+        s.cq_issued=mgpu::gpusafe::highest_submitted(s.cq_issued,f);
+        mgpu::gputime::submitted(wt_slot, nullptr, 0);
+        halt_ring_stream(s,"GPU1 incoming copy Signal failed after execution");
+        mgpu::diag::error("[MGPU][GS1] incoming copy completion unobservable: stream halted; no inline fallback or allocator reuse.");
+        return false;
+    }
     mgpu::gputime::submitted(wt_slot, s.cqf, (UINT64)f);   // WT1
     // LR156-psc9 (HC1): the frame WITH the HUD, after the fence the neural job waits on,
     // under its own fence. Same queue, so it is behind the gate and the first list.
@@ -31367,6 +32177,7 @@ static bool stream_cq_submit(stream_state &s, unsigned long long f, unsigned ii)
             ID3D12CommandList *const uls[1] = { s.cql_ui[ii] };
             s.cq->ExecuteCommandLists(1, uls);
             s.cqa_ui_value[ii] = (UINT64)f;   // submitted: this allocator is not reset before cqf_ui reaches f
+            if(s.arsm_enabled) s.arsm_reads[slot].hud=f;
             uh = s.cq->Signal(s.cqf_ui, (UINT64)f);
             const ::mgpu::hcpolicy::copy_signal cs = ::mgpu::hcpolicy::after_copy_signal(SUCCEEDED(uh));
             if (cs.track) s.cqf_ui_value = (UINT64)f;   // LR158 (HC2): what drains and idle checks wait for
@@ -31957,6 +32768,64 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                     if (cms < s.cq_ts_min) s.cq_ts_min = cms;
                     if (cms > s.cq_ts_max) s.cq_ts_max = cms;
                     ++s.cq_ts_n;
+                    // ARSM: actual incoming copy plus staging DMA (when measurable).
+                    // No CPU wait, NR/FG cost, or optional diagnostic dependency.
+                    // Require exact frame ownership, matching seal and completed fences.
+                    if(s.arsm_enabled&&!s.arsm_halt&&!s.hc_halt&&!s.stage_fail&&f>s.arsm_last_sample && got.magic==SEAL_MAGIC && got.seal_version==SEAL_VERSION &&
+                       got.frame_index==f && got.slot_index==slot && got.width==s.width && got.height==s.height && got.payload_bytes==s.payload_bytes &&
+                       got.dxgi_format==(unsigned)s.format && got.row_pitch==s.fp.Footprint.RowPitch && f>=s.rs_from_f &&
+                       s.arsm.last[slot]==f && s.slot_produce_f[slot]==f && s.cqa_value[ii]==f && s.half_frame[ii]==f && arsm_fence_done(s.cqf,f) &&
+                       !s.rs_hold && !s.rs_pending.load(std::memory_order_acquire)){
+                        const unsigned flags=(s.cq_depth_ok[ii]?1u:0u)|(s.cq_mvec_ok[ii]?2u:0u)|(s.cq_hud_ok[ii]?4u:0u)|(s.cq_hc[ii]?8u:0u);
+                        double score=cms;bool dma=false;
+                        if(s.stage_on && s.g0tsrb_cpu && s.g0cts && s.g0c_ts_freq && s.stage_last>=f && arsm_fence_done(s.gfence,f)){
+                            const UINT64 *m=s.g0tsrb_cpu+(size_t)slot*6u;
+                            if(m[5]>m[4]){
+                                const double d=double(m[5]-m[4])*1000.0/double(s.g0c_ts_freq);
+                                if(d>0.0&&d<100.0){score+=d;dma=true;}
+                            }
+                        }
+                        // Compare like-for-like lanes and geometry; reset on a workload change.
+                        // HC1's separate HUD list is intentionally not included in this metric.
+                        const unsigned long long key=(s.depth_bytes*1315423911ull)^(s.mvec_bytes2*2654435761ull)^(s.payload_bytes*97ull)^(unsigned long long)(flags|(dma?16u:0u)|(s.stage_on?32u:0u));
+                        const auto sample_now=GetTickCount64();
+                        if(s.arsm.expire(sample_now,s.arsm_last_sample_ms))s.arsm_window_start=0;
+                        s.arsm_last_sample=f;s.arsm_last_sample_ms=sample_now;
+                        // Do not compare a stale slot history with much newer samples.
+                        if(!s.arsm_window_start || f-s.arsm_window_start>4ull*stream_state::RING*s.arsm.samples){
+                            s.arsm.clear_windows();s.arsm_window_start=f;
+                        }
+                        const auto windows=s.arsm.completed_windows;
+                        ++s.arsm_taken;
+                        arsm_event(s,s.arsm.observe(slot,score,key),f);
+                        if(s.arsm.completed_windows!=windows){
+                            s.arsm_window_start=f;
+                            char a[600];int o=snprintf(a,sizeof a,"[MGPU][ARSM] window %llu f=%llu %s %s:",s.arsm.completed_windows,f,dma?"stage+incoming":"incoming",s.arsm.last_spiky?"broad spikes - hold":s.arsm.ranked_trial?"ranked trial":s.arsm.ranked_pending?"ranked candidate":s.arsm.last_broad?"uneven peers - observe":"compare");
+                            for(unsigned j=0;j<stream_state::RING&&o>0&&o<(int)sizeof a-50;++j)o+=snprintf(a+o,sizeof a-(size_t)o," p%u=%.3f/p90 %.3f",s.arsm.map[j],s.arsm.last_medians[j],s.arsm.last_p90[j]);
+                            mgpu::diag::info(a);
+                            if(s.arsm.trial_logical!=mgpu::adaptive_ring::invalid){
+                                char t[320];snprintf(t,sizeof t,"[MGPU][ARSM] trial status age=%llu ms comparable=%u inconclusive=%u good=%u bad=%u gain=%.2f%% objective_gain=%.2f%% rollback=%u",sample_now-s.arsm.trial_started,s.arsm.trial_comparable,s.arsm.trial_inconclusive,s.arsm.trial_good,s.arsm.trial_bad,s.arsm.trial_last_gain,s.arsm.trial_objective_gain,s.arsm.rollback?1u:0u);mgpu::diag::info(t);
+                            }
+                        }
+                    }
+                    // LR166: say so when no window completes for 30 s, and what the samples met.
+                    if(s.arsm_enabled&&!s.arsm_halt){
+                        const auto nn=GetTickCount64();
+                        if(!s.arsm_note_ms){s.arsm_note_ms=nn;s.arsm_note_windows=s.arsm.completed_windows;}
+                        else if(nn-s.arsm_note_ms>=30000ull){
+                            if(s.arsm.completed_windows==s.arsm_note_windows){
+                                // Samples come only from frames the neural card evaluates: if it skips
+                                // frames in a fixed pattern (every other one), some slots never fill.
+                                char nw[640];int no=snprintf(nw,sizeof nw,"[MGPU][ARSM] no complete window in the last 30 s: samples taken %llu, dropped as short workload flips %llu, "
+                                    "workload restarts %llu (totals) | stage failures %llu, resize hold %u, stream halted %u. A window needs %u samples from each of the six active slots under one workload; now:",
+                                    s.arsm_taken,s.arsm.key_dropped,s.arsm.key_restarts,s.stage_fail,(s.rs_hold||s.rs_pending.load(std::memory_order_acquire))?1u:0u,s.hc_halt?1u:0u,s.arsm.samples);
+                                for(unsigned j=0;j<stream_state::RING&&no>0&&no<(int)sizeof nw-24;++j)
+                                    no+=snprintf(nw+no,sizeof nw-(size_t)no," p%u=%u",s.arsm.map[j],s.arsm.w[s.arsm.map[j]].n);
+                                mgpu::diag::warn(nw);
+                            }
+                            s.arsm_note_ms=nn;s.arsm_note_windows=s.arsm.completed_windows;
+                        }
+                    }
                 }
                 D3D12_RANGE cn{0, 0};
                 s.cq_tsread->Unmap(0, &cn);
@@ -32273,7 +33142,7 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                         const unsigned long long vu = s.vm_usage.load(std::memory_order_relaxed);
                         const unsigned long long vl = s.vm_headroom_low.load(std::memory_order_relaxed);
                         const unsigned long long ours = (unsigned long long)s.slot_bytes *
-                                                        (unsigned long long)stream_state::RING;
+                                                        (unsigned long long)s.physical_slots;
                         // ---- R187: BUS DEMAND, DERIVED AND NOT ESTIMATED ----
                         //
                         // bytes we chose to move, over a clock. No API, no
@@ -32337,7 +33206,7 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                             (unsigned long long)s.mvec_bytes2,
                             (unsigned)SEAL_STRIDE,
                             (unsigned long long)s.slot_bytes,
-                            (unsigned)stream_state::RING,
+                            s.physical_slots,
                             ours >> 20,
                             (vb != 0ull) ? (100.0 * (double)ours / (double)vb) : 0.0,
                             bus_s,
@@ -32672,7 +33541,7 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                         s.ready_sum += rl; ++s.ready_n;
                     }
                 }
-                if (slot < stream_state::RING) ++s.slot_hits[slot];
+                if (slot < s.physical_slots) ++s.slot_hits[slot];
                 s.last_seen = got.frame_index;
 
                 // 61, not 60: the stride must be COPRIME with the ring depth or
@@ -32794,7 +33663,7 @@ static void ll_timer_close()
 // Called with s.cs HELD.
 static void ll_latch(stream_state &s, unsigned long long f)
 {
-    if (s.nfence == nullptr || s.cq == nullptr) return;
+    if (s.hc_halt || s.nfence == nullptr || s.cq == nullptr) return;
     if (s.rs_hold) return;   // LR1 (LR97): nothing ahead while a change waits for GPU 1 to be idle
     // LR153 (CAD1): every copy starts from stream_poll, after the hold there.
     if (g_cad_on.load(std::memory_order_relaxed) != 0) return;
@@ -33139,7 +34008,7 @@ static bool rs_poll(stream_state &s, std::unique_lock<std::mutex> &lk)
     if (s.stage_on != 0u && s.g0ca != nullptr && s.gstage != nullptr)
     {
         HRESULT h = s.g0ca->Reset();
-        for (unsigned k = 0; k < stream_state::RING && SUCCEEDED(h); ++k)
+        for (unsigned k = 0; k < s.physical_slots && SUCCEEDED(h); ++k)
         {
             if (s.g0cl[k] == nullptr) { h = E_POINTER; break; }
             h = s.g0cl[k]->Reset(s.g0ca, nullptr);
@@ -33159,7 +34028,7 @@ static bool rs_poll(stream_state &s, std::unique_lock<std::mutex> &lk)
             mgpu::diag::error(l);
         }
     }
-    for (unsigned q = 0; q < stream_state::RING; ++q)
+    for (unsigned q = 0; q < s.physical_slots; ++q)
     {
         if (rm.on)
         {
@@ -33168,6 +34037,9 @@ static bool rs_poll(stream_state &s, std::unique_lock<std::mutex> &lk)
         }
         if (rd.on) s.depth_slot_valid[q] = 0u;
     }
+    s.arsm.clear_windows();
+    s.arsm.have_workload=false;
+    s.arsm_window_start=0;s.arsm_last_sample_ms=0;
     s.rs_from_f = s.produced + 1ull;
     if (rm.on) { lr::accepted(s.rs_mv_fol); s.rs_mv_held.store(0); }
     if (rd.on) { lr::accepted(s.rs_d_fol);  s.rs_d_held.store(0); }
@@ -33583,7 +34455,7 @@ void stream_poll()
     // block the gate - both run on the bridge thread - so it answers the other
     // question: is the bridge holding s.cs long enough to stall the GAME.
     sfdiag::hold_timer r168_poll(sfdiag::SITE_POLL);
-    if (!s.armed || s.summarised) return;
+    if (!s.armed || s.summarised || s.hc_halt) return;
 
     // LR153 (CAD1): a frame has arrived and its copy is not on the queue yet -
     // hold it (lock released, DEFECT E's rule) until the drawing that is
@@ -33612,7 +34484,7 @@ void stream_poll()
                 cad_hold(allowed);
                 cad_log_maybe();
                 lk.lock();
-                if (!s.armed || s.summarised) return;   // REV1: released while we waited unlocked
+                if (!s.armed || s.summarised || s.hc_halt) return;   // REV1: released while we waited unlocked
             }
         }
     }
@@ -34119,7 +34991,8 @@ void stream_poll()
             for (unsigned long long bf = s.consumed + 1;
                  bf <= bulk_last && n < stream_state::RING; ++bf)
             {
-                unsigned sl = (unsigned)((bf - 1) % stream_state::RING);
+                unsigned sl=ring_slot(s,bf);
+                if(sl>=s.physical_slots){arsm_missing(s,bf);bh=E_FAIL;break;}
                 // The same injection the drain loop applies, applied here for
                 // the same frame - otherwise turning on a fault would change
                 // which path the run takes as well as what it tests.
@@ -34130,13 +35003,16 @@ void stream_poll()
                                        sizeof(MgpuSeal));
                 bfi[n] = bf; bsl[n] = sl; ++n;
             }
-            bh = s.nl->Close();
+            const HRESULT close_hr=s.nl->Close();
+            if(s.hc_halt)return; // missing ledger entry: never send a partial batch
+            if(SUCCEEDED(bh))bh=close_hr;
         }
         if (SUCCEEDED(bh) && n != 0)
         {
             ID3D12CommandList *const bls[1] = { s.nl };
             s.nq->ExecuteCommandLists(1, bls);
             ++s.nf_value;
+            if(s.arsm_enabled) for(unsigned q=0;q<n;++q) s.arsm_reads[bsl[q]].neural=s.nf_value;
             bh = s.nq->Signal(s.nf, s.nf_value);
             if (SUCCEEDED(bh))
             {
@@ -34176,6 +35052,7 @@ void stream_poll()
 
     while (s.consumed < completed)
     {
+        if(s.hc_halt)return;
         const unsigned long long f = s.consumed + 1;
 
         // The slot for frame f has been recycled if the producer is more than
@@ -34201,7 +35078,8 @@ void stream_poll()
             continue;
         }
 
-        unsigned slot = (unsigned)((f - 1) % stream_state::RING);
+        unsigned slot=ring_slot(s,f);
+        if(slot>=s.physical_slots){arsm_missing(s,f);return;}
 
         // FAULT "stale": read the PREVIOUS slot once, at f=40. This is a
         // consumer-side injection on purpose - it models the ring's indexing
@@ -35686,6 +36564,7 @@ void stream_poll()
                     wi.mv_w = s.mvec_w; wi.mv_h = s.mvec_h;
                     wi.mv_sx = sgn * s.mvec_scale_x * mv_el_nr; wi.mv_sy = sgn * s.mvec_scale_y * mv_el_nr;
                     wi.span = ne_age;   // LR124
+                    wi.hud_in = !fr_hud;   // LR171 (NE3): tex_in holds the HUD unless HUD-less split it off
                     if (s.depth_mode != 0 && s.tex_depth[ii] != nullptr && fr_depth)
                     {
                         wi.depth = s.tex_depth[ii];
@@ -36267,6 +37146,7 @@ void stream_poll()
                     }
                     g_ne_kind.store(ne_n > 1 ? (ne_reuse ? 2 : 1) : 0, std::memory_order_relaxed);   // LR109 NE2
                     g_ne_t0.store((unsigned long long)ne_t0q.QuadPart, std::memory_order_relaxed);    // LR116
+                    s.ps_ne_f=f; // same-frame diagnostic identity; checked at handoff
                     // C2-SR writes the display-extent result into tex_out
                     // whatever the pass parity did at R, so the presenter takes
                     // tex_out directly rather than the ping-pong winner.
@@ -36304,6 +37184,7 @@ void stream_poll()
                         ki.dev = s.ndev_b; ki.cl = s.nl; ki.out = s.nr_final;
                         if (s.depth_mode != 0 && s.tex_depth[ii] != nullptr && fr_depth) ki.depth = s.tex_depth[ii];
                         ki.game_frame = gnow;
+                        ki.cur = s.tex_in[ii]; ki.hud_in = !fr_hud;   // LR171 (NE3)
                         ne_kept = mgpu::nrreuse::keep(ki);
                     }
                 }
@@ -36670,7 +37551,7 @@ void stream_poll()
             {
                 const unsigned long long sq = (unsigned long long)fp2_qpc() & ~(1ull << 63);
                 mgpu::gputime::tag(gt_slot, (1ull << 63) | sq);
-                ps4_submit(sq, s.cur_slot, s.cur_fi);   // LR156-psc7 (PS4)
+                ps4_submit(sq, (int)((f-1ull)%stream_state::RING), slot, f); // LR164: current submission, not previous seal
             }
             ID3D12CommandList *const ls[1] = { s.nl };
             s.nq->ExecuteCommandLists(1, ls);
@@ -36775,6 +37656,7 @@ void stream_poll()
                 mgpu::cpuprof::tick();
             }
             ++s.nf_value;
+            if(s.arsm_enabled) s.arsm_reads[slot].neural=s.nf_value;
             h = s.nq->Signal(s.nf, s.nf_value);   // also after a withheld package 2: package 1 must drain
             // LR158 (HC2): the frame's outcome is kept apart from this Signal's result.
             const ::mgpu::hcpolicy::frame_result hc_r = ::mgpu::hcpolicy::finish(hc_partial, SUCCEEDED(h), true);
@@ -37050,21 +37932,23 @@ void stream_poll()
                                   "this ran clean and proves nothing about the checker)" : "",
                  SEAL_VERSION);
         mgpu::diag::info(line);
+        if(s.arsm_enabled){
+            char ar[480];snprintf(ar,sizeof ar,"[MGPU][ARSM] summary physical=%u active=6 replacements=%llu trials=%llu recovered=%llu rejected=%llu unverified=%llu windows=%llu samples=%llu flips dropped=%llu workload restarts=%llu halted=%u active map=%u,%u,%u,%u,%u,%u",s.physical_slots,s.arsm_changes,s.arsm_trials,s.arsm_recovered,s.arsm_rollbacks,s.arsm_unverified,s.arsm.completed_windows,s.arsm_taken,s.arsm.key_dropped,s.arsm.key_restarts,s.arsm_halt?1u:0u,s.arsm.map[0],s.arsm.map[1],s.arsm.map[2],s.arsm.map[3],s.arsm.map[4],s.arsm.map[5]);mgpu::diag::info(ar);
+        }
         {
             // The rate ratio, out of quantities this consumer can observe, plus
             // the proof that every slot was used. A ring whose hits are not
             // even is a ring that is not rotating.
             char sl[300]; size_t off = 0;
-            for (unsigned i = 0; i < stream_state::RING && off < sizeof sl - 24; ++i)
+            for (unsigned i = 0; i < s.physical_slots && off < sizeof sl - 24; ++i)
                 off += (size_t)snprintf(sl + off, sizeof sl - off, "%s%u:%llu",
                                         (i == 0) ? "" : " ", i, s.slot_hits[i]);
             const double ratio = (s.lat_n > 0) ? ((double)s.polls / (double)s.lat_n) : 0.0;
             snprintf(line, sizeof line,
                      "[MGPU][SEAL] pacing: polls=%llu idle=%llu busy=%llu -> the consumer ran "
-                     "%.2fx the producer's rate (polls per new frame). slot hits: %s - all %u "
-                     "slots must appear and should be within one of each other.",
+                     "%.2fx the producer's rate (polls per new frame). physical slot hits: %s (%u allocated; six logical).",
                      s.polls, s.idle_polls, s.polls - s.idle_polls, ratio,
-                     sl, stream_state::RING);
+                     sl, s.physical_slots);
             mgpu::diag::info(line);
             if (ratio < 1.5)
             {

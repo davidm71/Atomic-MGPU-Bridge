@@ -25,6 +25,7 @@ std::atomic<int>  g_n{-1};                 // -1: not read from mgpu.ini yet
 std::atomic<bool> g_fresh{false};          // the next frame must be neural
 std::atomic<int>  g_hold{-1};               // LR109 NE2: NrPaceHold, -1 = not read yet
 std::atomic<int>  g_adapt{-1};              // LR124 NA1: NrAdapt, -1 = not read yet
+std::atomic<int>  g_hudfix{-1};             // LR171 NE3: NrReuseHud, -1 = not read yet
 std::atomic<float> g_ap_rej{5.0f}, g_ap_mot{8.0f};   // NrAdaptRej / NrAdaptMotion (read with the keys, any thread)
 std::atomic<bool> g_guard_reset{false};     // set_adapt (any thread) -> the bridge thread resets the guard
 mgpu::nr_interval::guard g_guard;           // bridge thread only
@@ -38,7 +39,7 @@ mgpu::nr_interval::adapt_params ap_now()
 
 // panel snapshot (written on the bridge thread)
 std::atomic<bool>  a_active{false}, a_failed{false};
-std::atomic<float> a_gpu_ms{0.0f}, a_off{0.0f}, a_dep{0.0f}, a_reused_pct{0.0f};
+std::atomic<float> a_gpu_ms{0.0f}, a_off{0.0f}, a_dep{0.0f}, a_reused_pct{0.0f}, a_still{0.0f};
 std::atomic<unsigned long long> a_neural{0}, a_reused{0};
 std::atomic<unsigned> a_cuts{0};
 
@@ -50,6 +51,7 @@ ID3D12DescriptorHeap *g_heap = nullptr;
 UINT                  g_inc  = 0;
 ID3D12Resource *g_hist = nullptr;         // the kept neural frame (same desc as the output), rests NON_PIXEL_SHADER_RESOURCE
 ID3D12Resource *g_hdep = nullptr;         // its depth (same desc as the stream's depth), rests NON_PIXEL_SHADER_RESOURCE
+ID3D12Resource *g_hcur = nullptr;         // LR171 NE3: the kept frame's GAME picture (HUD inside), rests NON_PIXEL_SHADER_RESOURCE
 ID3D12Resource *g_stat = nullptr;         // 4 uints, DEFAULT, rests COPY_DEST
 ID3D12Resource *g_zero = nullptr;         // zero bytes, UPLOAD
 ID3D12Resource *g_rb   = nullptr;         // READBACK, kSlots x kStride
@@ -59,12 +61,16 @@ std::vector<ID3D12Resource *> g_retired;  // replaced copies the GPU may still r
 
 const unsigned kSlots = 4;
 const unsigned kStride = 64;
-const UINT     kDescPerSet = 7;           // t0..t4, u0..u1
+const UINT     kDescPerSet = 8;           // t0..t5, u0..u1 (LR171: t5 = the kept game picture)
+const UINT     kStatBytes = 20;           // 5 uints: pixels, off-screen, depth, motion, held still (LR171)
 
 unsigned g_w = 0, g_h = 0;
 DXGI_FORMAT g_fmt = DXGI_FORMAT_UNKNOWN;
 unsigned long long g_kept_frame = 0;      // 0: nothing kept
 bool     g_hdep_ok = false;               // the kept depth belongs to the kept frame
+bool     g_hcur_ok = false;               // LR171: the kept game picture belongs to the kept frame (HUD inside)
+unsigned g_hc_w = 0, g_hc_h = 0;
+DXGI_FORMAT g_hc_fmt = DXGI_FORMAT_UNKNOWN;
 unsigned g_hd_w = 0, g_hd_h = 0;
 DXGI_FORMAT g_hd_fmt = DXGI_FORMAT_UNKNOWN;
 bool     g_off_this_arm = false;
@@ -74,12 +80,13 @@ double   g_ts_freq = 0.0;
 // LR108: the fence value of the last list that used each descriptor set.
 unsigned long long g_set_fv[2] = { 0, 0 };
 unsigned long long g_set_busy = 0;   // warps refused because their set was still in use
-struct pend { bool used; unsigned long long fv; bool probe; unsigned long long span; };
+struct pend { bool used; unsigned long long fv; bool probe; unsigned long long span; bool hud; };   // LR171: hud
 pend     g_pend[kSlots] = {};
 unsigned g_slot = 0;
 
 // report window
 unsigned long long w_neural = 0, w_reused = 0, w_px = 0, w_off = 0, w_dep = 0;
+unsigned long long w_still = 0, w_hud_px = 0;   // LR171 NE3: pixels held still / pixels of warps that tested for it
 unsigned long long w_why[mgpu::nr_interval::WHY_N] = {};
 unsigned long long w_probes = 0, w_trips0 = 0;   // LR124 NA1: probes this window, guard trips at its start
 double w_p_rej = 0.0, w_p_mot = 0.0; unsigned w_p_n = 0;   // LR124 NA1: probe means
@@ -93,7 +100,8 @@ typedef HRESULT (WINAPI *pfn_d3dcompile)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHAD
                                          ID3DInclude *, LPCSTR, LPCSTR, UINT, UINT,
                                          ID3DBlob **, ID3DBlob **);
 
-enum : unsigned { F_DEPTH = 1u, F_DINV = 2u, F_FILL = 4u, F_FLOAT = 8u, F_PROBE = 16u };   // LR124: F_PROBE
+enum : unsigned { F_DEPTH = 1u, F_DINV = 2u, F_FILL = 4u, F_FLOAT = 8u, F_PROBE = 16u,   // LR124: F_PROBE
+                  F_HUD = 32u };   // LR171 NE3: the HUD is inside the picture - hold still overlays
 
 const char kHLSL[] =
     "Texture2D<float4> gHist : register(t0);\n"
@@ -101,12 +109,13 @@ const char kHLSL[] =
     "Texture2D<float2> gMV   : register(t2);\n"
     "Texture2D<float>  gDep  : register(t3);\n"
     "Texture2D<float>  gHDep : register(t4);\n"
+    "Texture2D<float4> gHCur : register(t5);\n"
     "RWTexture2D<float4> oOut : register(u0);\n"
     "RWByteAddressBuffer oStat : register(u1);\n"
     "SamplerState gLin : register(s0);\n"
     "cbuffer C : register(b0) { uint2 gSz; uint2 gMVsz; uint2 gDsz; uint2 gHDsz; float2 gScale;\n"
-    "                           uint gFlags; float gDTol; };\n"
-    "groupshared uint gs[4];\n"
+    "                           uint gFlags; float gDTol; float gStill; float gMargin; float gMinMot; uint gNeigh; };\n"
+    "groupshared uint gs[5];\n"
     // Catmull-Rom in 5 bilinear taps (as TC1): a bilinear fetch would soften
     // every reused frame against the neural frame next to it.
     "float4 histCR(float2 uv)\n"
@@ -128,10 +137,21 @@ const char kHLSL[] =
     "  return max(r / max(ws, 1e-4f), 0.0f);\n"
     "}\n"
     "float nearness(float d) { return ((gFlags & 2u) != 0u) ? d : 1.0f - d; }\n"
+    // LR171 (NE3): nr_interval::hud_diff / hud_still_pixel / hud_hold, on the GPU.
+    "float3 hv(float3 x) { x = max(x, 0.0f); return ((gFlags & 8u) != 0u) ? x / (1.0f + x) : x; }\n"
+    "float hdiff(float4 a, float4 b) { float3 d = abs(hv(a.rgb) - hv(b.rgb)); return max(max(d.x, d.y), d.z); }\n"
+    "bool stillAt(int2 q, float2 v)\n"
+    "{\n"
+    "  float4 g = gCur.Load(int3(q, 0));\n"
+    "  float ds = hdiff(g, gHCur.Load(int3(q, 0)));\n"
+    "  float2 kuv = clamp((float2(q) + 0.5f) / float2(gSz) + v, 0.0f, 1.0f);\n"
+    "  float dw = hdiff(g, gHCur.SampleLevel(gLin, kuv, 0));\n"
+    "  return ds <= gStill && dw >= 2.0f * ds + gMargin;\n"
+    "}\n"
     "[numthreads(8,8,1)]\n"
     "void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)\n"
     "{\n"
-    "  if (gi < 4u) gs[gi] = 0u;\n"
+    "  if (gi < 5u) gs[gi] = 0u;\n"
     "  GroupMemoryBarrierWithGroupSync();\n"
     // LR124 (NA1): a probe tests one pixel per 4x4 block and writes nothing.
     "  const bool probe = (gFlags & 16u) != 0u;\n"
@@ -163,9 +183,22 @@ const char kHLSL[] =
     "      float b = nearness(gHDep.Load(int3(clamp(int2(up * float2(gHDsz)), int2(0, 0), int2(gHDsz) - 1), 0)));\n"
     "      drej = abs(a - b) > gDTol * max(max(a, b), 1e-6f) + 1e-6f;\n"
     "    }\n"
+    "    bool still = false;\n"
     "    [branch] if (!probe) {\n"
+    // LR171 (NE3): a still overlay keeps the kept neural frame UNMOVED here.
+    "      [branch] if ((gFlags & 32u) != 0u && length(v * float2(gSz)) >= gMinMot) {\n"
+    "        bool c = false; uint n = 0u;\n"
+    "        [unroll] for (int j = -1; j <= 1; ++j)\n"
+    "        [unroll] for (int i = -1; i <= 1; ++i) {\n"
+    "          int2 q = clamp(p + int2(i, j), int2(0, 0), int2(gSz) - 1);\n"
+    "          bool s = stillAt(q, v);\n"
+    "          if (i == 0 && j == 0) c = s; else if (s) ++n;\n"
+    "        }\n"
+    "        still = c || n >= gNeigh;\n"
+    "      }\n"
     "      float4 o;\n"
-    "      if ((off || drej) && (gFlags & 4u) != 0u) o = gCur.Load(int3(p, 0));\n"
+    "      if (still) o = gHist.Load(int3(p, 0));\n"
+    "      else if ((off || drej) && (gFlags & 4u) != 0u) o = gCur.Load(int3(p, 0));\n"
     "      else o = histCR(clamp(up, 0.0f, 1.0f));\n"
     "      if ((gFlags & 8u) == 0u) o = saturate(o);\n"
     "      oOut[p] = o;\n"
@@ -173,13 +206,14 @@ const char kHLSL[] =
     "    InterlockedAdd(gs[0], 1u);\n"
     "    if (off) InterlockedAdd(gs[1], 1u);\n"
     "    if (drej) InterlockedAdd(gs[2], 1u);\n"
+    "    if (still) InterlockedAdd(gs[4], 1u);\n"
     // LR124 (NA1): motion in output pixels, whole pixels, capped at 255 (the
     // sum of a 4K frame stays below 2^32).
     "    InterlockedAdd(gs[3], min((uint)(length(v * float2(gSz)) + 0.5f), 255u));\n"
     "  }\n"
     "  GroupMemoryBarrierWithGroupSync();\n"
     "  if (gi == 0u) { oStat.InterlockedAdd(0, gs[0]); oStat.InterlockedAdd(4, gs[1]); oStat.InterlockedAdd(8, gs[2]);\n"
-    "                  oStat.InterlockedAdd(12, gs[3]); }\n"
+    "                  oStat.InterlockedAdd(12, gs[3]); oStat.InterlockedAdd(16, gs[4]); }\n"
     "}\n";
 
 void rel(IUnknown *p) { if (p != nullptr) p->Release(); }
@@ -193,6 +227,7 @@ void release_all()
     rel(g_heap); g_heap = nullptr;
     rel(g_hist); g_hist = nullptr;
     rel(g_hdep); g_hdep = nullptr;
+    rel(g_hcur); g_hcur = nullptr;   // LR171
     rel(g_stat); g_stat = nullptr;
     rel(g_zero); g_zero = nullptr;
     rel(g_rb); g_rb = nullptr;
@@ -203,6 +238,7 @@ void release_all()
     g_w = g_h = 0; g_fmt = DXGI_FORMAT_UNKNOWN;
     g_kept_frame = 0;
     g_hdep_ok = false; g_hd_w = g_hd_h = 0; g_hd_fmt = DXGI_FORMAT_UNKNOWN;
+    g_hcur_ok = false; g_hc_w = g_hc_h = 0; g_hc_fmt = DXGI_FORMAT_UNKNOWN;   // LR171
     for (auto &p : g_pend) p = pend{};
     g_set_fv[0] = g_set_fv[1] = 0;
     g_guard.reset(); w_trips0 = 0;   // LR124 (NA1)
@@ -230,6 +266,7 @@ void read_keys()
 {
     int n = 1, h = 1;   // LR109: NrPaceHold default ON
     int a = 0;          // LR124: NrAdapt default OFF
+    int hf = 1;         // LR171: NrReuseHud default ON (it only acts at NrInterval 2-3)
     double ar = 5.0, am = 8.0;
     wchar_t path[MAX_PATH];
     if (ini_path(path, MAX_PATH))
@@ -246,6 +283,7 @@ void read_keys()
                 if (const char *v = mgpu::config::find(buf.data(), got, "NrInterval")) n = atoi(v);
                 if (const char *v = mgpu::config::find(buf.data(), got, "NrPaceHold")) h = atoi(v) != 0 ? 1 : 0;
                 if (const char *v = mgpu::config::find(buf.data(), got, "NrAdapt")) a = atoi(v) != 0 ? 1 : 0;
+                if (const char *v = mgpu::config::find(buf.data(), got, "NrReuseHud")) hf = atoi(v) != 0 ? 1 : 0;
                 if (const char *v = mgpu::config::find(buf.data(), got, "NrAdaptRej")) { const double x = atof(v); if (x >= 0.5 && x <= 50.0) ar = x; }
                 if (const char *v = mgpu::config::find(buf.data(), got, "NrAdaptMotion")) { const double x = atof(v); if (x >= 0.5 && x <= 200.0) am = x; }
             }
@@ -262,6 +300,14 @@ void read_keys()
     }
     expect = -1;
     g_adapt.compare_exchange_strong(expect, a, std::memory_order_relaxed);
+    expect = -1;
+    g_hudfix.compare_exchange_strong(expect, hf, std::memory_order_relaxed);   // LR171
+}
+bool hudfix()
+{
+    int h = g_hudfix.load(std::memory_order_relaxed);
+    if (h < 0) { read_keys(); h = g_hudfix.load(std::memory_order_relaxed); }
+    return h != 0;
 }
 
 DXGI_FORMAT typed(DXGI_FORMAT f)
@@ -342,16 +388,16 @@ bool build(ID3D12Device *dev, ID3D12Resource *out)
     if (err != nullptr) err->Release();
 
     D3D12_DESCRIPTOR_RANGE rng[2] = {};
-    rng[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; rng[0].NumDescriptors = 5;
+    rng[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; rng[0].NumDescriptors = 6;   // LR171: + t5
     rng[0].BaseShaderRegister = 0; rng[0].OffsetInDescriptorsFromTableStart = 0;
     rng[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV; rng[1].NumDescriptors = 2;
-    rng[1].BaseShaderRegister = 0; rng[1].OffsetInDescriptorsFromTableStart = 5;
+    rng[1].BaseShaderRegister = 0; rng[1].OffsetInDescriptorsFromTableStart = 6;
     D3D12_ROOT_PARAMETER rp[2] = {};
     rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     rp[0].DescriptorTable.NumDescriptorRanges = 2; rp[0].DescriptorTable.pDescriptorRanges = rng;
     rp[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    rp[1].Constants.ShaderRegister = 0; rp[1].Constants.Num32BitValues = 12;
+    rp[1].Constants.ShaderRegister = 0; rp[1].Constants.Num32BitValues = 16;   // LR171: + the NE3 limits
     rp[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     D3D12_STATIC_SAMPLER_DESC ss{};
     ss.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
@@ -390,7 +436,7 @@ bool build(ID3D12Device *dev, ID3D12Resource *out)
     g_w = (unsigned)od.Width; g_h = od.Height; g_fmt = od.Format;
     hr = make_like(dev, od, &g_hist);
     if (FAILED(hr)) return fail("the kept-frame texture", hr);
-    hr = make_buf(dev, D3D12_HEAP_TYPE_DEFAULT, 16, true, D3D12_RESOURCE_STATE_COPY_DEST, &g_stat);
+    hr = make_buf(dev, D3D12_HEAP_TYPE_DEFAULT, 32, true, D3D12_RESOURCE_STATE_COPY_DEST, &g_stat);   // LR171: 5 counts
     if (SUCCEEDED(hr)) hr = make_buf(dev, D3D12_HEAP_TYPE_UPLOAD, 256, false, D3D12_RESOURCE_STATE_GENERIC_READ, &g_zero);
     if (SUCCEEDED(hr)) hr = make_buf(dev, D3D12_HEAP_TYPE_READBACK, kSlots * kStride, false,
                                      D3D12_RESOURCE_STATE_COPY_DEST, &g_rb);
@@ -418,7 +464,9 @@ bool build(ID3D12Device *dev, ID3D12Resource *out)
     a_active.store(true, std::memory_order_relaxed);
     char l[300];
     snprintf(l, sizeof l, "[MGPU][NE1] reuse ready: %ux%u (format %d), one kept neural frame + its depth on the "
-             "neural card (%.1f MB).", g_w, g_h, (int)g_fmt, (double)g_w * g_h * 8.0 / 1048576.0);
+             "neural card (%.1f MB). NE3 (NrReuseHud=%d): where the HUD is inside the picture, still overlays are "
+             "held in place on reused frames (+ one kept game frame).", g_w, g_h, (int)g_fmt,
+             (double)g_w * g_h * 8.0 / 1048576.0, hudfix() ? 1 : 0);
     mgpu::diag::info(l);
     return true;
 }
@@ -448,12 +496,18 @@ void report(bool force)
     const float rp = (float)(100.0 * (double)w_reused / (double)frames);
     a_gpu_ms.store(gms); a_off.store(off); a_dep.store(dep); a_reused_pct.store(rp);
     using mgpu::nr_interval::why;
-    char l[700];
+    char hud[120];
+    if (w_hud_px != 0ull)   // LR171 (NE3)
+        snprintf(hud, sizeof hud, " | HUD inside the picture: %.2f%% held still", 100.0 * (double)w_still / (double)w_hud_px);
+    else
+        snprintf(hud, sizeof hud, " | HUD kept out of the picture (HUD-less) or NE3 off");
+    a_still.store(w_hud_px ? (float)(100.0 * (double)w_still / (double)w_hud_px) : 0.0f, std::memory_order_relaxed);
+    char l[800];
     snprintf(l, sizeof l, "[MGPU][NE1] NrInterval %d: %llu neural, %llu reused (%.0f%%) | warp GPU %.3f ms, filled from "
-             "the game frame: off-screen %.1f%% depth %.1f%% | not reused: no vectors %llu, no kept frame %llu, "
+             "the game frame: off-screen %.1f%% depth %.1f%%%s | not reused: no vectors %llu, no kept frame %llu, "
              "fresh %llu (cuts %u), too old %llu, other path %llu.",
              g_n.load(std::memory_order_relaxed), w_neural, w_reused, (double)rp, (double)gms, (double)off,
-             (double)dep, w_why[(int)why::no_mv], w_why[(int)why::no_hist], w_why[(int)why::fresh], g_cuts,
+             (double)dep, hud, w_why[(int)why::no_mv], w_why[(int)why::no_hist], w_why[(int)why::fresh], g_cuts,
              w_why[(int)why::stale], w_why[(int)why::path]);
     mgpu::diag::info(l);
     if (g_adapt.load(std::memory_order_relaxed) == 1)   // LR124 (NA1)
@@ -467,6 +521,7 @@ void report(bool force)
     }
     w_trips0 = g_guard.trips; w_probes = 0; w_p_rej = w_p_mot = 0.0; w_p_n = 0;
     w_neural = w_reused = w_px = w_off = w_dep = 0;
+    w_still = w_hud_px = 0;   // LR171
     for (auto &x : w_why) x = 0;
     w_gpu = 0.0; w_gpu_n = 0; w_t0 = now;
 }
@@ -481,8 +536,8 @@ void collect(ID3D12Fence *fence)
     {
         if (!g_pend[i].used || g_pend[i].fv > done) continue;
         g_pend[i].used = false;
-        unsigned v[4];
-        memcpy(v, g_rb_map + i * kStride, sizeof v);
+        unsigned v[5];
+        memcpy(v, g_rb_map + i * kStride, sizeof v);   // LR171: 5th = held still
         if (v[0] == 0) continue;
         // LR124 (NA1): every measurement feeds the motion guard; a probe's is
         // only that (it showed nothing, so it is not in the fill rates, the
@@ -494,6 +549,7 @@ void collect(ID3D12Fence *fence)
             continue;
         }
         w_px += v[0]; w_off += v[1]; w_dep += v[2];
+        if (g_pend[i].hud) { w_hud_px += v[0]; w_still += v[4]; }   // LR171 (NE3)
         // Most of the picture had to come from the game frame: the next frame
         // is neural-rendered whatever the count says (nr_interval::cut).
         if (mgpu::nr_interval::cut(v[0], (unsigned long long)v[1] + v[2]))
@@ -517,6 +573,20 @@ bool depth_like(ID3D12Device *dev, ID3D12Resource *depth)
     if (g_hdep != nullptr) { g_retired.push_back(g_hdep); g_hdep = nullptr; }
     if (FAILED(make_like(dev, dd, &g_hdep))) { g_hdep = nullptr; return false; }
     g_hd_w = (unsigned)dd.Width; g_hd_h = dd.Height; g_hd_fmt = dd.Format;
+    return true;
+}
+// LR171 (NE3): the kept game picture, same description as the stream's input.
+bool hcur_like(ID3D12Device *dev, ID3D12Resource *cur)
+{
+    const D3D12_RESOURCE_DESC cd = cur->GetDesc();
+    if (g_hcur != nullptr && (unsigned)cd.Width == g_hc_w && cd.Height == g_hc_h && cd.Format == g_hc_fmt) return true;
+    if (g_hcur != nullptr) { g_retired.push_back(g_hcur); g_hcur = nullptr; }
+    if (FAILED(make_like(dev, cd, &g_hcur))) { g_hcur = nullptr; return false; }
+    g_hc_w = (unsigned)cd.Width; g_hc_h = cd.Height; g_hc_fmt = cd.Format;
+    char l[260];
+    snprintf(l, sizeof l, "[MGPU][NE3] the HUD is inside the picture: one kept game frame (%ux%u, %.1f MB) so still "
+             "overlays stay in place on reused frames.", g_hc_w, g_hc_h, (double)g_hc_w * g_hc_h * 4.0 / 1048576.0);
+    mgpu::diag::info(l);
     return true;
 }
 } // namespace
@@ -595,6 +665,20 @@ bool keep(const keep_in &in)
         barrier(cl, in.depth, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
         g_hdep_ok = true;
     }
+    // LR171 (NE3): with the HUD inside the picture, keep this frame's game
+    // picture too - the warp compares it with the next frames' to find still
+    // overlays. Without it (HUD-less, NrReuseHud=0, no picture) the warp moves
+    // every pixel, as through LR170.
+    g_hcur_ok = false;
+    if (in.hud_in && in.cur != nullptr && hudfix() && hcur_like(in.dev, in.cur))
+    {
+        barrier(cl, in.cur, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        barrier(cl, g_hcur, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        cl->CopyResource(g_hcur, in.cur);
+        barrier(cl, g_hcur, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        barrier(cl, in.cur, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+        g_hcur_ok = true;
+    }
     g_kept_frame = in.game_frame != 0 ? in.game_frame : 1ull;
     return true;
 }
@@ -649,6 +733,14 @@ static bool record(const warp_in &in, bool probe)
         // 0..1) fills the gaps; otherwise the warped frame is used everywhere.
         fill = cd.Width == od.Width && cd.Height == od.Height && is_float(cf) == is_float(vf);
     }
+    // LR171 (NE3): hold still overlays only where the HUD is inside both the
+    // kept frame and this one, and the kept game picture matches this frame's.
+    bool hud = false;
+    if (fill && in.hud_in && g_hcur_ok && g_hcur != nullptr)
+    {
+        const D3D12_RESOURCE_DESC cd = in.cur->GetDesc();
+        hud = (unsigned)cd.Width == g_hc_w && cd.Height == g_hc_h && cd.Format == g_hc_fmt;
+    }
 
     ID3D12GraphicsCommandList *cl = in.cl;
     const unsigned slot = g_slot;
@@ -656,7 +748,7 @@ static bool record(const warp_in &in, bool probe)
     const bool slot_free = !g_pend[slot].used;
     if (g_qh != nullptr && slot_free && !probe) cl->EndQuery(g_qh, D3D12_QUERY_TYPE_TIMESTAMP, slot * 2u);
 
-    cl->CopyBufferRegion(g_stat, 0, g_zero, 0, 16);
+    cl->CopyBufferRegion(g_stat, 0, g_zero, 0, kStatBytes);
     barrier(cl, g_stat, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
     ID3D12Device *dev = in.dev;
@@ -673,13 +765,15 @@ static bool record(const warp_in &in, bool probe)
     dev->CreateShaderResourceView(has_d ? in.depth : nullptr, &sv, h); h.ptr += g_inc;
     sv.Format = has_d ? typed(g_hd_fmt) : DXGI_FORMAT_R32_FLOAT;
     dev->CreateShaderResourceView(has_d ? g_hdep : nullptr, &sv, h); h.ptr += g_inc;
+    sv.Format = hud ? typed(g_hc_fmt) : vf;   // LR171 (NE3): t5
+    dev->CreateShaderResourceView(hud ? g_hcur : nullptr, &sv, h); h.ptr += g_inc;
     D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
     uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
     uv.Format = vf;                    dev->CreateUnorderedAccessView(in.out, nullptr, &uv, h); h.ptr += g_inc;
     D3D12_UNORDERED_ACCESS_VIEW_DESC bv{};
     bv.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
     bv.Format = DXGI_FORMAT_R32_TYPELESS;
-    bv.Buffer.NumElements = 4;
+    bv.Buffer.NumElements = kStatBytes / 4u;
     bv.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
     dev->CreateUnorderedAccessView(g_stat, nullptr, &bv, h);
 
@@ -696,8 +790,10 @@ static bool record(const warp_in &in, bool probe)
     if (fill) flags |= F_FILL;
     if (is_float(vf)) flags |= F_FLOAT;
     if (probe) flags |= F_PROBE;   // LR124 (NA1)
+    if (hud && !probe) flags |= F_HUD;   // LR171 (NE3)
     const float dtol = 0.10f;
-    UINT c[12];
+    const mgpu::nr_interval::hud_params hp;   // the same limits the portable rule is tested with
+    UINT c[16];
     c[0] = g_w; c[1] = g_h;
     c[2] = in.mv_w; c[3] = in.mv_h;
     c[4] = has_d ? (unsigned)dd.Width : 1u; c[5] = has_d ? dd.Height : 1u;
@@ -705,7 +801,9 @@ static bool record(const warp_in &in, bool probe)
     memcpy(&c[8], &in.mv_sx, 4); memcpy(&c[9], &in.mv_sy, 4);
     c[10] = flags;
     memcpy(&c[11], &dtol, 4);
-    cl->SetComputeRoot32BitConstants(1, 12, c, 0);
+    memcpy(&c[12], &hp.still, 4); memcpy(&c[13], &hp.margin, 4); memcpy(&c[14], &hp.min_motion_px, 4);
+    c[15] = hp.neighbours;
+    cl->SetComputeRoot32BitConstants(1, 16, c, 0);
     if (probe) cl->Dispatch((g_w + 31u) / 32u, (g_h + 31u) / 32u, 1);   // LR124: one thread per 4x4 block
     else cl->Dispatch((g_w + 7u) / 8u, (g_h + 7u) / 8u, 1);
 
@@ -719,7 +817,7 @@ static bool record(const warp_in &in, bool probe)
     barrier(cl, g_stat, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
     if (slot_free)
     {
-        cl->CopyBufferRegion(g_rb, (UINT64)slot * kStride, g_stat, 0, 16);
+        cl->CopyBufferRegion(g_rb, (UINT64)slot * kStride, g_stat, 0, kStatBytes);
         if (g_qh != nullptr && !probe)
         {
             cl->EndQuery(g_qh, D3D12_QUERY_TYPE_TIMESTAMP, slot * 2u + 1u);
@@ -729,6 +827,7 @@ static bool record(const warp_in &in, bool probe)
         {
             g_pend[slot].used = true; g_pend[slot].fv = in.fence_value;
             g_pend[slot].probe = probe; g_pend[slot].span = in.span;   // LR124
+            g_pend[slot].hud = hud && !probe;                          // LR171
         }
     }
     barrier(cl, g_stat, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);

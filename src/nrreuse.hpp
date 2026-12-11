@@ -20,6 +20,12 @@
 //   frame, but no smear). When most of the picture fails (a camera cut, a very
 //   fast turn) the next frame is neural-rendered whatever the count says.
 //   Which frames reuse at all: src/nr_interval.hpp (portable, tested).
+//   LR171 (NE3): when the HUD is part of the picture (HUD-less mode off, or
+//   no HUD-less texture found), a pixel whose GAME colour stayed the same at
+//   its screen position while the scene under it moved is a still overlay
+//   (HUD, crosshair, subtitles): it shows the kept neural frame unmoved, so
+//   the HUD does not jump on every reused frame. Rule: nr_interval::hud_*.
+//   NrReuseHud=0 turns it off.
 //
 // The log line [MGPU][NE1] every ~10 s: neural vs reused frames, why frames
 // were not reused, the warp's GPU time and how much it had to fill.
@@ -50,6 +56,11 @@ struct keep_in
     ID3D12Resource *out = nullptr;      // the neural output, UNORDERED_ACCESS on entry and exit
     ID3D12Resource *depth = nullptr;    // this frame's depth, NON_PIXEL_SHADER_RESOURCE, or null
     unsigned long long game_frame = 0;  // the game frame the output shows
+    // LR171 (NE3): this frame's game picture (NON_PIXEL_SHADER_RESOURCE) and
+    // whether the HUD is inside it (HUD-less mode off or not found this
+    // frame). Kept too, so the warp can hold still overlays in place.
+    ID3D12Resource *cur = nullptr;
+    bool hud_in = false;
 };
 bool keep(const keep_in &in);
 // The kept copy is not to be used (a failed neural frame): kept_frame() is 0.
@@ -82,6 +93,7 @@ struct warp_in
     ID3D12Resource *depth = nullptr;            // NON_PIXEL_SHADER_RESOURCE, or null
     bool            d_inverted = false;
     unsigned long long span = 1;                // LR124: game frames the vectors were scaled by (motion per frame)
+    bool            hud_in = false;             // LR171 (NE3): the HUD is inside `cur` (HUD-less off / not found)
 };
 // false: nothing was written (the caller falls back). Also false - never a
 // wait - if the descriptor set of this parity may still be read by an earlier

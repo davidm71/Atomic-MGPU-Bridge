@@ -10,10 +10,9 @@
 
 #define MGPU_VER_MAJOR   3
 #define MGPU_VER_MINOR   0
-#define MGPU_LR_NUM      159
+#define MGPU_LR_NUM      174
 #define MGPU_VERSION_STR "3.0"
-// LR159: master - LR158 review follow-up (HC3, GP6 write-once contexts).
-#define MGPU_SOURCE_TAG  "LR159"
-#define MGPU_FILEVER_STR "3.0.159.0"
+#define MGPU_SOURCE_TAG  "LR174"
+#define MGPU_FILEVER_STR "3.0.174.0"
 
 #endif

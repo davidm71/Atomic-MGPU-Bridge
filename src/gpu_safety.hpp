@@ -104,6 +104,46 @@ inline bool may_free(group g, const queue_state &game_q, const queue_state &stag
     return false;
 }
 
+// LR162-audit1: the submitted frame is tracked even when its completion
+// Signal fails. The highest attempted frame also bounds the shutdown arrival
+// gate and the fresh trailing fence value.
+inline unsigned long long highest_submitted(unsigned long long previous, unsigned long long frame)
+{
+    return previous > frame ? previous : frame;
+}
+inline unsigned long long trailing_copy_target(unsigned long long signalled, unsigned long long issued)
+{
+    const auto high = highest_submitted(signalled, issued);
+    // Never use the device-removed sentinel as a real completion target.
+    return high >= FENCE_REMOVED_VALUE - 1 ? 0 : high + 1;
+}
+// Only a queue Wait actually enqueued can leave a speculative arrival gate
+// behind. Never advance that gate from the CPU while GPU0's writes are not
+// proven finished; in that case teardown must retain the blocked queue.
+inline bool may_release_arrival_gate(const queue_state &producer)
+{
+    return proven(producer);
+}
+// A staged producer writes only its private staging buffer. When every
+// submitted staging DMA has completed and no staging submission is unknown,
+// an abandoned early game-list write cannot modify the shared transfer buffer.
+// This permits cancellation of the consumer's speculative arrival gate at
+// terminal teardown only; it does NOT establish game-list completion or
+// authorize freeing any producer resources.
+inline bool staged_gate_cancellable(const queue_state &arrival,bool staged,
+    bool unobservable,unsigned long long staged_through,unsigned long long signalled){
+    return staged && !unobservable && staged_through==signalled && arrival.drained && !arrival.removed;
+}
+// A completed arrival fence covers recorded producer work only through the
+// last value actually signalled. Early HUD/MVec recording may precede a seal.
+// Failed staging/arrival signals invalidate the normal completion proof.
+inline queue_state producer_coverage(queue_state q, unsigned long long recorded,
+                                     unsigned long long signalled, bool unobservable)
+{
+    if (!q.removed && (unobservable || recorded > signalled)) q.drained = false;
+    return q;
+}
+
 // A fake fence + queue for the tests and for reasoning: work completes at
 // `done_at` (ms from the start of the wait), or never (UINT_MAX-ish).
 struct sim_fence

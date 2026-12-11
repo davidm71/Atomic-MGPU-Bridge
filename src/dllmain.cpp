@@ -716,7 +716,7 @@ static void on_init_swapchain(reshade::api::swapchain *swapchain, bool resize)
 
             mgpu::probe::set_mode(mgpu::probe::mode_from_ini());
             mgpu::hudprobe::set_copy_hook(&mgpu_hud_transport_hook);   // HL1
-            mgpu::hudprobe::start();   // HUD1/HL1: off unless HudProbe=1 or HudLess=1
+            mgpu::hudprobe::start();   // HUD1/HL1: off unless HudProbe=1 or HudLess on (LR171: the default)
 
             // ---- R101: THE NGX TAP, INSTALLED ON THE SAME ONE-SHOT ----
             //
