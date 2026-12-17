@@ -251,6 +251,10 @@ struct state
     bool cur_failed = false;
     ID3D12Resource *cur_tex = nullptr, *cur_up = nullptr;
     unsigned cur_w = 0, cur_h = 0, cur_serial = 0;
+    // MC11: the pointer's own SRV heap and device, so it is drawn whether or
+    // not the scaler is on (Scaler=0 = DXGI stretches the picture in `fit`).
+    ID3D12DescriptorHeap *cur_heap = nullptr;
+    ID3D12Device *cur_dev = nullptr;
     ID3D12DescriptorHeap *rtv = nullptr;
     unsigned tw = 0, th = 0;
     DXGI_FORMAT tfmt = DXGI_FORMAT_UNKNOWN;
@@ -944,6 +948,13 @@ bool build_cursor(ID3D12Device *dev, DXGI_FORMAT fmt)
         D3D12_DESCRIPTOR_HEAP_DESC hd{}; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV; hd.NumDescriptors = 1;
         if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_s.rtv)))) { g_s.cur_failed = true; return false; }
     }
+    if (g_s.cur_heap == nullptr)   // MC11
+    {
+        D3D12_DESCRIPTOR_HEAP_DESC hd{}; hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = 1;
+        hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        if (FAILED(dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_s.cur_heap)))) { g_s.cur_failed = true; return false; }
+        relt(g_s.cur_tex);   // its SRV lived in the scaler's heap: remake it in ours
+    }
     g_s.cur_fmt = fmt;
     return true;
 }
@@ -958,7 +969,9 @@ void draw_cursor(ID3D12Device *dev, ID3D12GraphicsCommandList *cl, ID3D12Resourc
     std::lock_guard<std::mutex> lk(g_s.mx);
     mgpu::cursormap::sprite sp;
     if (!mgpu::cursormap::snapshot(sp) || sp.pixels == nullptr || sp.w == 0 || sp.h == 0) return;
-    if (!g_s.built || g_s.heap == nullptr || dev != g_s.dev) return;
+    // MC11: no longer needs the scaler built - the pointer has its own heap.
+    if (g_s.cur_dev == nullptr) g_s.cur_dev = dev;
+    if (dev != g_s.cur_dev) return;
     if (!build_cursor(dev, fmt)) return;
 
     // The sprite texture, (re)made when the pointer's size changes.
@@ -988,9 +1001,7 @@ void draw_cursor(ID3D12Device *dev, ID3D12GraphicsCommandList *cl, ID3D12Resourc
         sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; sv.Texture2D.MipLevels = 1;
         sv.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
-        D3D12_CPU_DESCRIPTOR_HANDLE c = g_s.heap->GetCPUDescriptorHandleForHeapStart();
-        c.ptr += (SIZE_T)(kMaxBackBuffers * 2u * 5u) * g_s.inc;   // MAS1: after 4 tables of 5
-        dev->CreateShaderResourceView(g_s.cur_tex, &sv, c);
+        dev->CreateShaderResourceView(g_s.cur_tex, &sv, g_s.cur_heap->GetCPUDescriptorHandleForHeapStart());   // MC11
     }
     if (g_s.cur_serial != sp.serial)
     {
@@ -1025,13 +1036,11 @@ void draw_cursor(ID3D12Device *dev, ID3D12GraphicsCommandList *cl, ID3D12Resourc
     D3D12_RECT sc{ 0, 0, (LONG)dw, (LONG)dh };
     cl->RSSetViewports(1, &vp);
     cl->RSSetScissorRects(1, &sc);
-    ID3D12DescriptorHeap *heaps[] = { g_s.heap };
+    ID3D12DescriptorHeap *heaps[] = { g_s.cur_heap };   // MC11
     cl->SetDescriptorHeaps(1, heaps);
     cl->SetGraphicsRootSignature(g_s.cur_rs);
     cl->SetPipelineState(g_s.cur_pso);
-    D3D12_GPU_DESCRIPTOR_HANDLE g = g_s.heap->GetGPUDescriptorHandleForHeapStart();
-    g.ptr += (UINT64)(kMaxBackBuffers * 2u * 5u) * g_s.inc;
-    cl->SetGraphicsRootDescriptorTable(0, g);
+    cl->SetGraphicsRootDescriptorTable(0, g_s.cur_heap->GetGPUDescriptorHandleForHeapStart());
     const float k[8] = { px, py, (float)sp.w, (float)sp.h, (float)dw, (float)dh, 0.0f, 0.0f };
     cl->SetGraphicsRoot32BitConstants(1, 8, k, 0);
     cl->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
@@ -1060,6 +1069,7 @@ void release()
     }
     relt(g_s.heap); relt(g_s.rs);
     relt(g_s.cur_pso); relt(g_s.cur_rs); relt(g_s.cur_tex); relt(g_s.cur_up); relt(g_s.rtv);
+    relt(g_s.cur_heap); g_s.cur_dev = nullptr;   // MC11
     g_s.cur_fmt = DXGI_FORMAT_UNKNOWN; g_s.cur_failed = false; g_s.cur_w = g_s.cur_h = g_s.cur_serial = 0;
     g_s.built = false; g_s.half_tried = false; g_half_st.store(0); g_s.coef_uploaded = false; g_s.tw = g_s.th = 0; g_s.dev = nullptr; g_s.said = false; g_s.said_m = -1; g_s.nis_tables = false;
     g_failed.store(false);

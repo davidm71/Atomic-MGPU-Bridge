@@ -38,6 +38,16 @@ setting S_LEAD   { "FrameWarpLead",     0, 0, 60,  {-1} };
 setting S_FOV    { "FrameWarpFov",      0, 0, 1700, {-1} };   // FW2: tenths of a degree, 0 = not calibrated
 setting S_AUTO   { "FrameWarpAuto",     1, 0, 1,   {-1} };    // FW3: keep calibrating during play
 setting S_STR    { "FrameWarpStrength", 20, 0, 100, {-1} };   // FW5: % of the delay compensated
+setting S_GUN    { "FrameWarpKeepGun",   0, 0, 1,   {-1} };   // KG1 (LR177): keep the gun steady
+setting S_GUND   { "FrameWarpGunDepth", 200, 1, 999, {-1} };  // KG1: nearness cutoff, thousandths
+setting S_ENG    { "FrameWarpEngine",    0, 0, 1,   {-1} };   // NE1 (LR179): 0 the mod's warp, 1 NVIDIA's
+setting S_HUD    { "FrameWarpHudStill",  0, 0, 1,   {-1} };   // HS1 (LR180): warp the HUD-less scene, HUD on top
+std::atomic<unsigned long long> g_hs_used{0}, g_hs_none{0};    // HS1: warps with the HUD kept still / without
+std::atomic<bool> g_hs_have{false};                            // HS1: for the panel
+std::atomic<unsigned long long> g_eng_nv{0}, g_eng_fallback{0};   // NE1: frames by NVIDIA / fell back to ours
+std::mutex g_eng_mx;
+char g_eng_why[160] = "";                                      // NE1: why NVIDIA's warp is not in use (panel)
+std::atomic<bool> g_show_kept{false};                          // KG1: tint the kept area (session only)
 // FW5: does the camera actually follow the mouse right now? false in menus
 // (the game may draw its own cursor, so the Windows cursor says nothing).
 std::atomic<bool> g_camera_live{false};
@@ -262,16 +272,34 @@ typedef HRESULT (WINAPI *pfn_compile)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_
 // CURRENT camera, rotated back into the camera the frame was rendered with,
 // projected into that frame, sampled there. Outside the frame the sampler
 // clamps, which stretches the border into the uncovered edge.
+// KG1 (LR177): with keep != 0, a pixel whose depth nearness is >= thr (the
+// first-person gun and hands) is shown where it is, unturned. A turned pixel
+// whose source lands on the gun takes the nearest background pixel along the
+// turn instead, so no copy of the gun is dragged across the scene.
 const char *kWarpHLSL =
     "Texture2D<float4> src : register(t0);\n"
     "RWTexture2D<float4> dst : register(u0);\n"
+    "Texture2D<float> nearT : register(t1);\n"
     "SamplerState smp : register(s0);\n"
-    "cbuffer C : register(b0) { float tx; float ty; float yaw; float pitch; uint w; uint h; uint p0; uint p1; };\n"
+    "cbuffer C : register(b0) { float tx; float ty; float yaw; float pitch; uint w; uint h; uint keep; uint show;\n"
+    "                           float thr; uint dw; uint dh; uint p0; };\n"
+    "float nearAt(float2 uv)\n"
+    "{\n"
+    "    int2 p = clamp(int2(uv * float2(dw, dh)), int2(0, 0), int2(dw, dh) - int2(1, 1));\n"
+    "    return nearT.Load(int3(p, 0));\n"
+    "}\n"
     "[numthreads(8, 8, 1)]\n"
     "void main(uint3 id : SV_DispatchThreadID)\n"
     "{\n"
     "    if (id.x >= w || id.y >= h) return;\n"
     "    float2 uv = (float2(id.xy) + 0.5) / float2(w, h);\n"
+    "    if (keep != 0 && nearAt(uv) >= thr)\n"
+    "    {\n"
+    "        float4 k = src.SampleLevel(smp, uv, 0);\n"
+    "        if (show != 0) k = lerp(k, float4(1.0, 0.0, 1.0, 1.0), 0.5);\n"
+    "        dst[id.xy] = k;\n"
+    "        return;\n"
+    "    }\n"
     "    float3 d = float3((uv.x * 2.0 - 1.0) * tx, (uv.y * 2.0 - 1.0) * ty, 1.0);\n"
     "    float cp = cos(pitch), sp = sin(pitch);\n"
     "    float3 a = float3(d.x, d.y * cp + d.z * sp, -d.y * sp + d.z * cp);\n"
@@ -279,6 +307,20 @@ const char *kWarpHLSL =
     "    float3 b = float3(a.x * cy + a.z * sy, a.y, -a.x * sy + a.z * cy);\n"
     "    float2 o = uv;\n"
     "    if (b.z > 1e-3) o = float2(b.x / (b.z * tx), b.y / (b.z * ty)) * 0.5 + 0.5;\n"
+    "    if (keep != 0 && nearAt(o) >= thr)\n"
+    "    {\n"
+    "        float2 dv = (o - uv) * float2(w, h);\n"
+    "        float L = length(dv);\n"
+    "        float2 st = (L > 0.5) ? (o - uv) / L : float2(1.0 / float(w), 0.0);\n"
+    "        float2 q = o;\n"
+    "        [loop] for (int i = 1; i <= 48; ++i)\n"
+    "        {\n"
+    "            float2 f = o + st * (8.0 * i), g = o - st * (8.0 * i);\n"
+    "            if (all(f >= 0.0) && all(f <= 1.0) && nearAt(f) < thr) { q = f; break; }\n"
+    "            if (all(g >= 0.0) && all(g <= 1.0) && nearAt(g) < thr) { q = g; break; }\n"
+    "        }\n"
+    "        o = q;\n"
+    "    }\n"
     "    dst[id.xy] = src.SampleLevel(smp, o, 0);\n"
     "}\n";
 
@@ -292,6 +334,10 @@ struct gpu_state
     ID3D12DescriptorHeap *heap = nullptr;
     ID3D12Resource *copy = nullptr;      // the frame as presented (SRV)
     ID3D12Resource *out = nullptr;       // the warped frame (UAV)
+    // KG1: heap slot 2 is a null depth view; 3..3+KG_SLOTS-1 a ring of views of
+    // the depth nearness texture, written only when that texture changes.
+    ID3D12Resource *dlast = nullptr;     // the texture the current slot views (not AddRef'd)
+    unsigned dslot = 2, dnext = 0;
     bool failed = false;                 // this device/size/format cannot be warped
 };
 gpu_state G;
@@ -329,7 +375,14 @@ void release_gpu()
     retire(G.rs);   G.rs = nullptr;
     retire(G.dev);  G.dev = nullptr;
     G.w = G.h = 0; G.fmt = DXGI_FORMAT_UNKNOWN; G.failed = false;
+    G.dlast = nullptr; G.dslot = 2; G.dnext = 0;
 }
+
+const unsigned KG_SLOTS = 8;
+// KG1: the depth the present path handed over for this frame (present lock).
+ID3D12Resource *g_dtex = nullptr;
+unsigned g_dw = 0, g_dh = 0;
+std::atomic<bool> g_dhave{false};   // KG1: for the panel's status line (another thread)
 
 void tbarrier(ID3D12GraphicsCommandList *cl, ID3D12Resource *r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b)
 {
@@ -375,18 +428,23 @@ bool build(ID3D12Device *dev, unsigned w, unsigned h, DXGI_FORMAT fmt)
     rng[0].OffsetInDescriptorsFromTableStart = 0;
     rng[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV; rng[1].NumDescriptors = 1;
     rng[1].OffsetInDescriptorsFromTableStart = 1;
-    D3D12_ROOT_PARAMETER rp[2] = {};
+    D3D12_DESCRIPTOR_RANGE rngd{};          // KG1: t1, the depth nearness
+    rngd.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; rngd.NumDescriptors = 1;
+    rngd.BaseShaderRegister = 1; rngd.OffsetInDescriptorsFromTableStart = 0;
+    D3D12_ROOT_PARAMETER rp[3] = {};
     rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     rp[0].DescriptorTable.NumDescriptorRanges = 2; rp[0].DescriptorTable.pDescriptorRanges = rng;
     rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    rp[1].Constants.Num32BitValues = 8;
+    rp[1].Constants.Num32BitValues = 12;
+    rp[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rp[2].DescriptorTable.NumDescriptorRanges = 1; rp[2].DescriptorTable.pDescriptorRanges = &rngd;
     D3D12_STATIC_SAMPLER_DESC ss{};
     ss.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
     ss.AddressU = ss.AddressV = ss.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
     ss.MaxLOD = D3D12_FLOAT32_MAX;
     ss.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     D3D12_ROOT_SIGNATURE_DESC rsd{};
-    rsd.NumParameters = 2; rsd.pParameters = rp;
+    rsd.NumParameters = 3; rsd.pParameters = rp;
     rsd.NumStaticSamplers = 1; rsd.pStaticSamplers = &ss;
     ID3DBlob *sig = nullptr;
     hr = D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err);
@@ -403,7 +461,7 @@ bool build(ID3D12Device *dev, unsigned w, unsigned h, DXGI_FORMAT fmt)
     if (FAILED(hr)) return fail("pipeline", hr);
 
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
-    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = 2;
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV; hd.NumDescriptors = 3 + KG_SLOTS;   // KG1
     hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
     hr = dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&G.heap));
     if (FAILED(hr)) return fail("descriptor heap", hr);
@@ -434,6 +492,13 @@ bool build(ID3D12Device *dev, unsigned w, unsigned h, DXGI_FORMAT fmt)
     D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
     uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D; uv.Format = fmt;
     dev->CreateUnorderedAccessView(G.out, nullptr, &uv, hc);
+    // KG1: slot 2, a null depth view - read as 0 (far), so nothing is kept.
+    hc.ptr += inc;
+    D3D12_SHADER_RESOURCE_VIEW_DESC nv{};
+    nv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    nv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; nv.Texture2D.MipLevels = 1; nv.Format = DXGI_FORMAT_R32_FLOAT;
+    dev->CreateShaderResourceView(nullptr, &nv, hc);
+    G.dlast = nullptr; G.dslot = 2; G.dnext = 0;
 
     snprintf(l, sizeof l, "[MGPU][FW1] Frame Warp ready on the bridge output (%ux%u, format %u).", w, h, (unsigned)fmt);
     mgpu::diag::info(l);
@@ -443,6 +508,7 @@ bool build(ID3D12Device *dev, unsigned w, unsigned h, DXGI_FORMAT fmt)
 // ---- status counters ----
 std::atomic<unsigned long long> g_warped{0}, g_skip_cursor{0}, g_skip_unknown{0}, g_skip_still{0};
 std::atomic<int> g_last_mdeg_x{0}, g_last_mdeg_y{0};   // last warp, thousandths of a degree
+std::atomic<unsigned long long> g_kept{0}, g_kept_nodepth{0};   // KG1: warps with / without the gun kept
 LONGLONG g_report_t = 0;
 
 void periodic_report()
@@ -453,11 +519,17 @@ void periodic_report()
     g_report_t = now;
     char l[400];
     snprintf(l, sizeof l, "[MGPU][FW1] last 30 s: mouse moves seen %llu (zero-length %llu) | frames warped %llu, "
-             "skipped: menu %llu, cursor visible %llu, no content time %llu, mouse still %llu | last warp %.2f / %.2f deg",
+             "skipped: menu %llu, cursor visible %llu, no content time %llu, mouse still %llu | last warp %.2f / %.2f deg"
+             " | KG1 gun kept steady %llu, no depth %llu (FrameWarpKeepGun=%d, cutoff %d)"
+             " | NE1 engine %s: NVIDIA warped %llu, fell back to ours %llu"
+             " | HS1 HUD kept still %llu, no HUD-less picture %llu (FrameWarpHudStill=%d)",
              g_moves.exchange(0), g_moves_zero.exchange(0), g_warped.exchange(0), g_skip_menu.exchange(0),
              g_skip_cursor.exchange(0),
              g_skip_unknown.exchange(0), g_skip_still.exchange(0),
-             g_last_mdeg_x.load() / 1000.0, g_last_mdeg_y.load() / 1000.0);
+             g_last_mdeg_x.load() / 1000.0, g_last_mdeg_y.load() / 1000.0,
+             g_kept.exchange(0), g_kept_nodepth.exchange(0), get(S_GUN), get(S_GUND),
+             get(S_ENG) == 1 ? "NVIDIA" : "mod", g_eng_nv.exchange(0), g_eng_fallback.exchange(0),
+             g_hs_used.exchange(0), g_hs_none.exchange(0), get(S_HUD));
     mgpu::diag::info(l);
 }
 
@@ -493,15 +565,35 @@ bool invert_y() { return get(S_INVY) != 0; }
 void set_invert_y(bool on) { put(S_INVY, on ? 1 : 0); }
 int  lead_ms()  { return get(S_LEAD); }
 void set_lead_ms(int ms) { put(S_LEAD, ms); }
-
-bool apply(ID3D12Device *dev, ID3D12GraphicsCommandList *cl, ID3D12Resource *bb,
-           unsigned w, unsigned h, DXGI_FORMAT fmt, unsigned long long content_qpc, float fov_h_deg)
+bool hud_still() { return get(S_HUD) != 0; }
+void set_hud_still(bool on) { put(S_HUD, on ? 1 : 0); }
+void hud_still_done(bool kept) { (kept ? g_hs_used : g_hs_none).fetch_add(1, std::memory_order_relaxed); g_hs_have.store(kept); }
+int  engine() { return get(S_ENG); }
+void set_engine(int e) { put(S_ENG, e == 1 ? 1 : 0); if (e != 1) engine_status(""); }
+void engine_why(char *out, unsigned n)
 {
-    if (!enabled() || dev == nullptr || cl == nullptr || bb == nullptr || w < 16 || h < 16) return false;
-    ensure_hook();
-    periodic_report();
-    age_retired();
+    if (out == nullptr || n == 0) return;
+    std::lock_guard<std::mutex> lk(g_eng_mx);
+    snprintf(out, n, "%s", g_eng_why);
+}
+bool keep_gun() { return get(S_GUN) != 0; }
+void set_keep_gun(bool on) { put(S_GUN, on ? 1 : 0); }
+int  gun_depth() { return get(S_GUND); }
+void set_gun_depth(int milli) { put(S_GUND, milli); }
+bool show_kept() { return g_show_kept.load(std::memory_order_relaxed); }
+void set_show_kept(bool on) { g_show_kept.store(on, std::memory_order_relaxed); }
+void set_depth(ID3D12Resource *nearness, unsigned w, unsigned h)
+{
+    g_dtex = nearness; g_dw = (nearness != nullptr) ? w : 0u; g_dh = (nearness != nullptr) ? h : 0u;
+    g_dhave.store(nearness != nullptr, std::memory_order_relaxed);
+}
 
+namespace
+{
+// NE1 (LR179): the turn to apply now, shared by our warp (apply) and NVIDIA's
+// (engine_angles). Every skip is counted as before.
+bool turn_now(unsigned long long content_qpc, double &yaw_deg, double &pitch_deg)
+{
     // A visible cursor means the mouse is moving a pointer (menu, inventory,
     // the ReShade overlay), not the camera.
     CURSORINFO ci{}; ci.cbSize = sizeof ci;
@@ -517,13 +609,58 @@ bool apply(ID3D12Device *dev, ID3D12GraphicsCommandList *cl, ID3D12Resource *bb,
     hist_now(x1, y1);
     // degrees per count, times the share of the delay to compensate (FW5)
     const double k = (double)scale() / 1000.0 * (double)get(S_STR) / 100.0;
-    double yaw_deg = (double)(x1 - x0) * k;
-    double pitch_deg = (double)(y1 - y0) * k * (invert_y() ? -1.0 : 1.0);
+    yaw_deg = (double)(x1 - x0) * k;
+    pitch_deg = (double)(y1 - y0) * k * (invert_y() ? -1.0 : 1.0);
     if (std::fabs(yaw_deg) < 0.005 && std::fabs(pitch_deg) < 0.005) { g_skip_still.fetch_add(1); return false; }
     if (yaw_deg > kMaxDeg) yaw_deg = kMaxDeg; else if (yaw_deg < -kMaxDeg) yaw_deg = -kMaxDeg;
     if (pitch_deg > kMaxDeg) pitch_deg = kMaxDeg; else if (pitch_deg < -kMaxDeg) pitch_deg = -kMaxDeg;
+    return true;
+}
+}   // namespace
 
+bool engine_angles(unsigned long long content_qpc, float fov_h_in, float &yaw_rad, float &pitch_rad, float &fov_h_out)
+{
+    if (!enabled() || get(S_ENG) != 1) return false;
+    ensure_hook();
+    periodic_report();
+    double yaw_deg = 0.0, pitch_deg = 0.0;
+    if (!turn_now(content_qpc, yaw_deg, pitch_deg)) return false;
+    yaw_rad = (float)(yaw_deg * 3.14159265358979 / 180.0);
+    pitch_rad = (float)(pitch_deg * 3.14159265358979 / 180.0);
+    fov_h_out = fov_in_use(fov_h_in, nullptr);
+    return true;
+}
+
+void engine_done(bool nvidia, double yaw_rad, double pitch_rad)
+{
+    if (nvidia)
+    {
+        g_eng_nv.fetch_add(1, std::memory_order_relaxed);
+        g_warped.fetch_add(1, std::memory_order_relaxed);
+        g_last_mdeg_x.store((int)(yaw_rad * 180.0 / 3.14159265358979 * 1000.0));
+        g_last_mdeg_y.store((int)(pitch_rad * 180.0 / 3.14159265358979 * 1000.0));
+    }
+    else g_eng_fallback.fetch_add(1, std::memory_order_relaxed);
+}
+
+void engine_status(const char *why)
+{
+    std::lock_guard<std::mutex> lk(g_eng_mx);
+    snprintf(g_eng_why, sizeof g_eng_why, "%s", why != nullptr ? why : "");
+}
+
+bool apply(ID3D12Device *dev, ID3D12GraphicsCommandList *cl, ID3D12Resource *bb,
+           unsigned w, unsigned h, DXGI_FORMAT fmt, unsigned long long content_qpc, float fov_h_deg)
+{
+    if (!enabled() || dev == nullptr || cl == nullptr || bb == nullptr || w < 16 || h < 16) return false;
+    ensure_hook();
+    periodic_report();
+    age_retired();
+    // WP1 (LR182): the shader and textures are made on the first frame Frame Warp
+    // sees, not on the first turn (a compile mid-play was a hitch).
     if (!build(dev, w, h, fmt)) return false;
+    double yaw_deg = 0.0, pitch_deg = 0.0;
+    if (!turn_now(content_qpc, yaw_deg, pitch_deg)) return false;
 
     // Field of view: the game's own (Streamline), the calibrated one, or
     // FSRFov - horizontal; vertical from the aspect ratio.
@@ -545,10 +682,34 @@ bool apply(ID3D12Device *dev, ID3D12GraphicsCommandList *cl, ID3D12Resource *bb,
     cl->SetComputeRootSignature(G.rs);
     cl->SetPipelineState(G.pso);
     cl->SetComputeRootDescriptorTable(0, G.heap->GetGPUDescriptorHandleForHeapStart());
-    struct { float tx, ty, yaw, pitch; UINT w, h, p0, p1; } c{
+    // KG1: the depth nearness view. A new texture gets the next slot of the ring,
+    // so a view a list in flight still reads is never rewritten under it.
+    const bool keep = get(S_GUN) != 0 && g_dtex != nullptr && g_dw >= 8u && g_dh >= 8u;
+    if (keep && g_dtex != G.dlast)
+    {
+        const UINT inc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        const unsigned slot = 3u + (G.dnext++ % KG_SLOTS);
+        D3D12_CPU_DESCRIPTOR_HANDLE hc = G.heap->GetCPUDescriptorHandleForHeapStart();
+        hc.ptr += (SIZE_T)slot * inc;
+        D3D12_SHADER_RESOURCE_VIEW_DESC dv{};
+        dv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        dv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; dv.Texture2D.MipLevels = 1; dv.Format = DXGI_FORMAT_R32_FLOAT;
+        dev->CreateShaderResourceView(g_dtex, &dv, hc);
+        G.dlast = g_dtex; G.dslot = slot;
+    }
+    {
+        const UINT inc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        D3D12_GPU_DESCRIPTOR_HANDLE gd = G.heap->GetGPUDescriptorHandleForHeapStart();
+        gd.ptr += (UINT64)(keep ? G.dslot : 2u) * inc;
+        cl->SetComputeRootDescriptorTable(2, gd);
+    }
+    if (get(S_GUN) != 0) (keep ? g_kept : g_kept_nodepth).fetch_add(1, std::memory_order_relaxed);
+    struct { float tx, ty, yaw, pitch; UINT w, h, keep, show; float thr; UINT dw, dh, p0; } c{
         (float)tx, (float)ty, (float)(yaw_deg * 3.14159265358979 / 180.0),
-        (float)(pitch_deg * 3.14159265358979 / 180.0), w, h, 0u, 0u };
-    cl->SetComputeRoot32BitConstants(1, 8, &c, 0);
+        (float)(pitch_deg * 3.14159265358979 / 180.0), w, h, keep ? 1u : 0u,
+        (keep && g_show_kept.load(std::memory_order_relaxed)) ? 1u : 0u,
+        (float)get(S_GUND) / 1000.0f, keep ? g_dw : 1u, keep ? g_dh : 1u, 0u };
+    cl->SetComputeRoot32BitConstants(1, 12, &c, 0);
     cl->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
 
     tbarrier(cl, G.out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -948,11 +1109,13 @@ void status(char *out, unsigned n)
     if (out == nullptr || n == 0) return;
     if (!enabled()) { snprintf(out, n, "off"); return; }
     if (G.failed) { snprintf(out, n, "cannot run here (see log [FW1])"); return; }
-    snprintf(out, n, "%s | last warp %.2f / %.2f deg",
+    snprintf(out, n, "%s | last warp %.2f / %.2f deg%s%s",
              (g_tid.load() == 0) ? "waiting"   // RV1/FW2: thread state by atomics only
                                    : (g_hook.load() == nullptr ? "NO MOUSE HOOK (see log)"
                                       : (g_camera_live.load() ? "running" : "paused (menu or not turning yet)")),
-             g_last_mdeg_x.load() / 1000.0, g_last_mdeg_y.load() / 1000.0);
+             g_last_mdeg_x.load() / 1000.0, g_last_mdeg_y.load() / 1000.0,
+             !keep_gun() ? "" : (g_dhave.load() ? " | gun kept steady" : " | gun: NO DEPTH (needs Depth on)"),
+             !hud_still() ? "" : (g_hs_have.load() ? " | HUD still" : " | HUD: no HUD-less picture (HudLess=1)"));
 }
 
 } // namespace framewarp

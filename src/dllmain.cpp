@@ -141,6 +141,7 @@ const char *about_build()   { return MGPU_SOURCE_TAG ", built " __DATE__; }
 #include "framewarp.hpp" // FW1
 #include "hdr.hpp"       // HD1
 #include "crashlog.hpp"  // CR1
+#include "early_dev.hpp" // ED1 (LR183)
 #include "steam_hooks.hpp"      // SH1
 #include "replay.hpp"    // BM2
 #include "cursormap.hpp" // MC2
@@ -326,6 +327,10 @@ static void rs3_stop_runtime_sync()
 
 static void on_init_device(reshade::api::device *device)
 {
+    // ED1 (LR183): our own early neural device, made from AddonInit before the
+    // game's. It is not the game's device and must not become the provisional
+    // game LUID - nothing below is for it.
+    if (mgpu::early_dev::creating_now()) return;
     steam_appid_file_once();   // SA1
     if (device != nullptr && device->get_api() == reshade::api::device_api::d3d12)   // XT2 (IN88): diagnostic only
         mgpu::calibrator::xt2_note_device(reinterpret_cast<void *>(static_cast<uintptr_t>(device->get_native())), device);
@@ -500,8 +505,15 @@ static bool ex_is_game_device(reshade::api::device *d);   // EX1 (IN90), defined
 static void on_init_swapchain(reshade::api::swapchain *swapchain, bool resize)
 {
     if (swapchain != nullptr && ex_is_game_device(swapchain->get_device()))   // EX1 (IN90): a game chain is alive
+    {
         mgpu::gpu1::ex_note_chain(reinterpret_cast<void *>(static_cast<uintptr_t>(swapchain->get_native())),
                                   swapchain->get_hwnd(), true, resize);
+        // ED1 (LR183): when the early neural device changed the order, NVIDIA's
+        // interop answer on the GAME's device, once. Does nothing otherwise.
+        reshade::api::device *gd = swapchain->get_device();
+        if (!resize && gd->get_api() == reshade::api::device_api::d3d12)
+            mgpu::early_dev::on_game_device(reinterpret_cast<ID3D12Device *>(static_cast<uintptr_t>(gd->get_native())));
+    }
     if (swapchain != nullptr)   // SH1: the bridge's chain is the one on the selected bridge card
     {
         reshade::api::device *bd = swapchain->get_device();
@@ -2008,7 +2020,7 @@ static void draw_mgpu_overlay_body(reshade::api::effect_runtime *)
             const char *vt = vs == 2 ? "running" : vs == 1 ? "preparing (the first time can take minutes)"
                            : vs == 3 ? "FAILED - see ReShade.log [MGPU][VFG]" : "not started";
             if (fgm == 5) ImGui::Text("NVIDIA VFG (FrameGen=5 in mgpu.ini), %dx: %s.", mgpu::gpu1::ui_vfg_mult(), vt);
-            else ImGui::Text("No motion vectors - NVIDIA VFG is standing in (VFGFallback=1): %s.", vt);
+            else ImGui::Text("No motion vectors - NVIDIA VFG is standing in (VFGFallback=1 or MVecFallback=2): %s.", vt);
         }
         if (fgm == 4)
         {
@@ -2358,6 +2370,30 @@ static void draw_mgpu_overlay_body(reshade::api::effect_runtime *)
         if (ui_tip(ImGui::Checkbox("Frame Warp - camera turns show up at once##fw", &fw), "Shifts each shown frame by the newest mouse movement, so camera turns\nshow up at once instead of a frame later. Pauses in menus."))
             mgpu::framewarp::set_enabled(fw);
         ImGui::BeginDisabled(!fw);
+        // NE1 (LR179): which warp turns the picture - the mod's or NVIDIA's.
+        int eng = mgpu::framewarp::engine();
+        ImGui::TextUnformatted("Warp engine:");
+        ImGui::SameLine();
+        if (ui_tip(ImGui::RadioButton("Mod's own##fwe", eng == 0),
+                   "The mod's warp. Works everywhere; can keep the gun steady."))
+            mgpu::framewarp::set_engine(0);
+        ImGui::SameLine();
+        if (ui_tip(ImGui::RadioButton("NVIDIA##fwe", eng == 1),
+                   "NVIDIA Reflex 2 Frame Warp, on the second card.\n"
+                   "Needs nvngx_latewarp.dll in the mgpu folder (copy it from THE FINALS)\n"
+                   "and Depth on. Falls back to the mod's warp when it cannot run."))
+            mgpu::framewarp::set_engine(1);
+        if (eng == 1)
+        {
+            char ew[200];
+            mgpu::framewarp::engine_why(ew, sizeof ew);
+            if (ew[0] != '\0')
+            {
+                ImGui::PushTextWrapPos(0.0f);
+                ImGui::TextDisabled("NVIDIA not in use: %s", ew);
+                ImGui::PopTextWrapPos();
+            }
+        }
         static int fws = -1;
         if (fws < 0 || !ImGui::IsAnyItemActive()) fws = mgpu::framewarp::scale();
         float fwsf = (float)fws / 1000.0f;
@@ -2381,7 +2417,34 @@ static void draw_mgpu_overlay_body(reshade::api::effect_runtime *)
         if (fwl < 0 || !ImGui::IsAnyItemActive()) fwl = mgpu::framewarp::lead_ms();
         if (ui_tip(ui_slider_int("Extra lead (ms)##fw", &fwl, 0, 60), "Shifts a little further ahead than the measured delay."))
             mgpu::framewarp::set_lead_ms(fwl);
-        char fwst[200];
+        // KG1 (LR177): keep the first-person gun still while the picture turns.
+        bool kg = mgpu::framewarp::keep_gun();
+        if (ui_tip(ImGui::Checkbox("Keep gun steady##fw", &kg),
+                   "The gun and hands stay where they are while the picture turns,\n"
+                   "like in a real camera turn. Uses the game's depth (Depth must be on)."))
+            mgpu::framewarp::set_keep_gun(kg);
+        ImGui::BeginDisabled(!kg);
+        static int kgd = -1;
+        if (kgd < 0 || !ImGui::IsAnyItemActive()) kgd = mgpu::framewarp::gun_depth();
+        if (ui_tip(ui_slider_int("Gun cutoff##fw", &kgd, 1, 999),
+                   "How close something must be to count as the gun.\n"
+                   "Lower = more stays still (walls you stand against too).\n"
+                   "Higher = only the very closest things. Tune with the pink view."))
+            mgpu::framewarp::set_gun_depth(kgd);
+        bool kgs = mgpu::framewarp::show_kept();
+        if (ui_tip(ImGui::Checkbox("Show the steady area in pink##fw", &kgs),
+                   "Tints what is kept still, so you can set the cutoff.\n"
+                   "Shows only while turning. Not saved."))
+            mgpu::framewarp::set_show_kept(kgs);
+        ImGui::EndDisabled();
+        // HS1 (LR180): keep the HUD still (games where HUD-less mode works).
+        bool hs = mgpu::framewarp::hud_still();
+        if (ui_tip(ImGui::Checkbox("Keep HUD still##fw", &hs),
+                   "Only the scene turns; the HUD stays where it is, as in Reflex 2.\n"
+                   "Needs HUD-less mode working in this game (HudLess=1, the log says LOCKED).\n"
+                   "Works with both engines."))
+            mgpu::framewarp::set_hud_still(hs);
+        char fwst[300];
         mgpu::framewarp::status(fwst, sizeof fwst);
         ImGui::TextDisabled("status: %s", fwst);
         // FW2/FW3: calibration stays usable with Frame Warp off, so it can be
@@ -4708,8 +4771,8 @@ static bool po_handle(reshade::api::effect_runtime *runtime, bool open)
         mgpu::live_panel::set_live(true);
         mgpu::live_panel::note_opened_on(mgpu::live_panel::host_target(b), true);
         mgpu::live_panel::po_mark(true);
-        mgpu::diag::info("[MGPU][PO1] panel opened by itself on the neural picture (ReShade's menu stays "
-                         "closed; Shift+Home opens it). The game's input is blocked while it is drawn.");
+        mgpu::diag::info("[MGPU][PO1] Home: the MGPU panel opened on the neural picture (alone - ReShade's menu "
+                         "stays closed; Shift+Home opens it). The game's input is blocked while it is drawn.");
         return true;
     }
     if (mgpu::gpu1::bw_active() && b != nullptr && (mgpu::gpu1::bw_on_top() || mgpu::gpu1::bw_panel()))
@@ -4719,15 +4782,15 @@ static bool po_handle(reshade::api::effect_runtime *runtime, bool open)
         mgpu::gpu1::bw_set_panel(true);   // the picture window takes the mouse; the game's input is blocked
         mgpu::live_panel::set_picture_panel(b, true);
         mgpu::live_panel::po_mark(true);
-        mgpu::diag::info("[MGPU][PO1] panel opened by itself on the picture (ReShade's menu stays closed; "
-                         "Shift+Home opens it).");
+        mgpu::diag::info("[MGPU][PO1] Home: the MGPU panel opened on the picture (alone - ReShade's menu stays "
+                         "closed; Shift+Home opens it).");
         return true;
     }
     // Plain: on the game's own runtime.
     if (mgpu::live_panel::po_runtime() == r) { po_close_all(); return true; }
     mgpu::live_panel::po_set(r, true);
     mgpu::live_panel::po_mark(true);
-    mgpu::diag::info("[MGPU][PO1] panel opened by itself (ReShade's menu stays closed; Shift+Home opens it).");
+    mgpu::diag::info("[MGPU][PO1] Home: the MGPU panel opened (alone - ReShade's menu stays closed; Shift+Home opens it).");
     return true;
 }
 
@@ -5904,6 +5967,22 @@ static void draw_mgpu_osd(reshade::api::effect_runtime *rt)
 
 #endif
 
+static bool g_addon_registered = false;   // ED1: AddonInit acts only after DllMain registered us
+
+// ED1 (LR183). ReShade calls AddonInit right after LoadLibrary returns -
+// outside the loader lock, and (ReShade 6.8 with add-on support) from inside
+// the game's FIRST D3D12CreateDevice, before the game's device exists. That
+// is the one moment the neural card's device can be made first. Registration
+// stays in DllMain; this only adds the early device, and only when
+// EarlyNeuralDevice says so (early_dev.cpp). It always returns true: false
+// would make ReShade unload the add-on.
+extern "C" __declspec(dllexport) bool AddonInit(HMODULE addon_module, HMODULE reshade_module)
+{
+    if (g_addon_registered && addon_module == g_module)
+        mgpu::early_dev::at_addon_init(addon_module, reshade_module);
+    return true;
+}
+
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
 {
     switch (fdwReason)
@@ -5925,6 +6004,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
             OutputDebugStringA("[MGPU][T1] register_addon failed");
             break;
         }
+        g_addon_registered = true;   // ED1
         reshade::log::message(reshade::log::level::info,
             "[MGPU][T1] Atomic MGPU Bridge add-on registered - stock ReShade, add-on API version "
             MGPU_STR(RESHADE_API_VERSION));

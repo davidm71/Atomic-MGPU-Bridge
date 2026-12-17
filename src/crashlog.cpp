@@ -64,6 +64,7 @@ struct dw_ev
     const char   *base;
     SIZE_T        size;
     char          name[56];
+    DWORD         tid;           // NRT1 (LR181): the thread that loaded it
 };
 const unsigned DW_N = 256;
 dw_ev g_dw[DW_N] = {};
@@ -94,6 +95,13 @@ bool is_sl(const char *n)
     return k > 7 && _stricmp(n + k - 4, ".dll") == 0;
 }
 bool is_ngx_family(const char *n) { return is_sl(n) || _strnicmp(n, "nvngx", 5) == 0; }
+// NRT1 (LR181): also named during startup - the NGX core, NVAPI and CUDA, so the
+// log shows when each arrived in the process and on which thread.
+bool is_nv_runtime(const char *n)
+{
+    return _strnicmp(n, "_nvngx", 6) == 0 || _strnicmp(n, "nvapi", 5) == 0 || _strnicmp(n, "nvcuda", 6) == 0 ||
+           _strnicmp(n, "cudart", 6) == 0 || _strnicmp(n, "nvrtc", 5) == 0;
+}
 
 bool pin_enabled()
 {
@@ -176,6 +184,7 @@ VOID CALLBACK dw_cb(ULONG reason, const dw_data *d, PVOID)
     e.ms = GetTickCount64();
     e.base = (const char *)d->DllBase;
     e.size = d->SizeOfImage;
+    e.tid = GetCurrentThreadId();
     size_t k = 0;
     if (d->BaseDllName != nullptr && d->BaseDllName->Buffer != nullptr)
         for (; k + 1 < sizeof e.name && k < d->BaseDllName->Length / 2u; ++k)
@@ -1847,7 +1856,7 @@ void flush_dll_events()
         const dw_ev &e = g_dw[(unsigned)g_dw_r % DW_N];
         if (e.seq != g_dw_r + 1) break;   // still being written
         // PN1: Streamline and NGX loads are named even during startup.
-        if (e.kind == 1 && e.ms - g_dw_t0 < 30000ull && !is_ngx_family(e.name)) { ++startup_loads; continue; }
+        if (e.kind == 1 && e.ms - g_dw_t0 < 30000ull && !is_ngx_family(e.name) && !is_nv_runtime(e.name)) { ++startup_loads; continue; }
         if (!startup_said && e.ms - g_dw_t0 >= 30000ull)
         {
             startup_said = true;
@@ -1856,8 +1865,9 @@ void flush_dll_events()
             mgpu::diag::info(s0);
         }
         char l[200];
-        snprintf(l, sizeof l, "[MGPU][DW1] %s %s at 0x%p (%llu KB) t+%.1fs", e.kind == 2 ? "UNLOADED" : "loaded", e.name,
-                 (const void *)e.base, (unsigned long long)e.size / 1024ull, (double)(e.ms - g_dw_t0) / 1000.0);
+        snprintf(l, sizeof l, "[MGPU][DW1] %s %s at 0x%p (%llu KB) t+%.1fs tid=%lu", e.kind == 2 ? "UNLOADED" : "loaded", e.name,
+                 (const void *)e.base, (unsigned long long)e.size / 1024ull, (double)(e.ms - g_dw_t0) / 1000.0,
+                 (unsigned long)e.tid);
         mgpu::diag::info(l);
     }
 }

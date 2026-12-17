@@ -10,9 +10,9 @@
 
 #define MGPU_VER_MAJOR   3
 #define MGPU_VER_MINOR   0
-#define MGPU_LR_NUM      175
+#define MGPU_LR_NUM      200
 #define MGPU_VERSION_STR "3.0"
-#define MGPU_SOURCE_TAG  "LR175"
-#define MGPU_FILEVER_STR "3.0.175.0"
+#define MGPU_SOURCE_TAG  "LR200"
+#define MGPU_FILEVER_STR "3.0.200.0"
 
 #endif

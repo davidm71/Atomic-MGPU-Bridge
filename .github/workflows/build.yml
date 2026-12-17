@@ -130,13 +130,13 @@ jobs:
       - name: Verify artifact name
         shell: bash
         run: |
-          if find build -name 'mgpu_bridge.addon64.dll' -type f | grep -q .; then
-            echo "::error::Built mgpu_bridge.addon64.dll - SUFFIX appended to .dll instead of replacing it"
+          if find build -name 'nvngx.dll_mgpu_bridge.addon64.dll' -type f | grep -q .; then
+            echo "::error::Built nvngx.dll_mgpu_bridge.addon64.dll - SUFFIX appended to .dll instead of replacing it"
             exit 1
           fi
-          ADDON=$(find build -name 'mgpu_bridge.addon64' -type f | head -n1)
+          ADDON=$(find build -name 'nvngx.dll_mgpu_bridge.addon64' -type f | head -n1)   # LR179: built under the deployed name
           if [ -z "$ADDON" ]; then
-            echo "::error::mgpu_bridge.addon64 not produced"
+            echo "::error::nvngx.dll_mgpu_bridge.addon64 not produced"
             find build -maxdepth 3 -type f || true
             exit 1
           fi

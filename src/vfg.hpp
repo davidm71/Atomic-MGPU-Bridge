@@ -67,6 +67,10 @@ namespace vfg
 // instead of the default scoped loading.
 void configure(int quality, const wchar_t *path, const wchar_t *addon_dir, bool dll_directory);
 
+// LR200 (MF1): is NVIDIA's VFX runtime (NVVideoEffects.dll) installed where
+// VFG looks for it? File checks only - nothing is loaded. After configure().
+bool runtime_found();
+
 // Can VFG take frames of this format at all?
 bool format_ok(DXGI_FORMAT f);
 

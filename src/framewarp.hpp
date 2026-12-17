@@ -34,6 +34,10 @@
 //   FrameWarpLead=0        extra ms of mouse history to include (the game's own
 //                          input-to-handover time), 0-60
 //   FSRFov                 the game's horizontal FOV (shared with frame gen)
+//   FrameWarpKeepGun=0     KG1 (LR177): 1 = things very close to the camera (the
+//                          first-person gun and hands) are not turned; needs depth
+//   FrameWarpGunDepth=200  KG1: how close counts as "the gun", in thousandths of
+//                          depth nearness (higher = only the closest things)
 // ---------------------------------------------------------------------------
 #pragma once
 
@@ -63,6 +67,40 @@ int   scale();        void set_scale(int milli_deg_per_count);   // 1..500
 bool  invert_y();     void set_invert_y(bool on);
 int   lead_ms();      void set_lead_ms(int ms);                  // 0..60
 int   strength();     void set_strength(int pct);                // FW5: 0..100, default 20
+
+// ---- KG1 (LR177): keep the gun steady ----
+// The first-person weapon is attached to the camera, so a real turn leaves it
+// where it is on screen. With this on, pixels whose depth says "very near" are
+// shown unturned, and the turned background never samples them (no ghost gun).
+bool  keep_gun();     void set_keep_gun(bool on);                // FrameWarpKeepGun, default off
+int   gun_depth();    void set_gun_depth(int milli);             // FrameWarpGunDepth 1..999, default 200
+bool  show_kept();    void set_show_kept(bool on);               // session only: tint the kept area pink
+// Present path, before apply(): the newest real frame's depth nearness
+// (R32_FLOAT, 1 = at the camera, 0 = far; NON_PIXEL_SHADER_RESOURCE) on the
+// present device, or nullptr when there is none for this frame.
+void  set_depth(ID3D12Resource *nearness, unsigned w, unsigned h);
+
+// ---- NE1 (LR179): NVIDIA's Frame Warp as the warp engine (A/B) ----
+// FrameWarpEngine=0 the mod's own warp (default), 1 NVIDIA Reflex 2 Frame Warp
+// (nvngx_latewarp.dll in the mgpu folder, run on the neural card before the
+// picture is enlarged). Same mouse turn, strength and calibration either way;
+// anything NVIDIA's cannot do this frame falls back to the mod's warp.
+int   engine();       void set_engine(int e);
+void  engine_why(char *out, unsigned n);   // why NVIDIA's warp is not in use, "" when it is / not chosen
+// Present path: the turn for NVIDIA's warp this frame (radians; yaw and pitch
+// as apply() uses them) and the field of view to use. false = nothing to do
+// (Frame Warp off, engine 0, menu, still mouse, ...; counted as for apply).
+bool  engine_angles(unsigned long long content_qpc, float fov_h_in, float &yaw_rad, float &pitch_rad, float &fov_h_out);
+void  engine_done(bool nvidia, double yaw_rad, double pitch_rad);   // counts it; false = fell back to ours
+void  engine_status(const char *why);                               // set the panel's reason ("" = in use)
+
+// ---- HS1 (LR180): keep the HUD still ----
+// In games where HUD-less mode has the scene without the HUD (HudLess=1), the
+// HUD is taken off the shown picture, the scene alone is warped (either
+// engine, at the game's size before the picture is enlarged), and the HUD is
+// put back on top unmoved - as Reflex 2 does in games built for it.
+bool  hud_still();    void set_hud_still(bool on);               // FrameWarpHudStill, default off
+void  hud_still_done(bool kept);                                   // counts a warp with / without it
 
 // ---- FW2: calibration (panel button) ----
 // Click Calibrate, then turn the camera left and right steadily for a few

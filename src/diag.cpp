@@ -76,6 +76,13 @@ const char *const kRelease[] = {
     "[MGPU][LP2]",                         // LP2 (LR175): low-latency present set aside / paused for frame generation
     "[MGPU][GC1]",                         // GC1 (LR175): crash recorder on (GpuCrashInfo=1) and its report
     "[MGPU][RR1]",                         // RR1 (LR175): restart after a driver reset (RestartAfterReset=1)
+    "[MGPU][LWP1]",                        // LWP1 (LR176): the NVIDIA Frame Warp probe (LatewarpProbe=1)
+    "[MGPU][KG1]",                         // KG1 (LR177): Frame Warp keeps the gun steady
+    "[MGPU][NE1]",                         // NE1 (LR179): NVIDIA Frame Warp as the warp engine
+    "[MGPU][HS1]",                         // HS1 (LR180): Frame Warp keeps the HUD still
+    "[MGPU][NRT1]",                        // NRT1 (LR181): process state at our first NGX use
+    "[MGPU][ED1]",                         // ED1 (LR183): early neural device (EarlyNeuralDevice=)
+    "[MGPU][OF1]",                         // OF1 (LR187): MVec=estimated, the motion estimator
     "[MGPU][AS1]",                         // AS1: NR architecture answer (RTX 20/30/40)
 };
 bool release_line(const char *line)

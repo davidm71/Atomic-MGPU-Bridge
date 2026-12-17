@@ -98,6 +98,27 @@ makes the offload figure mean anything.
 - **LumeniteFX** — the shader suite used in the earlier pipeline stages.
 - **[ocornut/Dear ImGui](https://github.com/ocornut/imgui)** — the overlay
   panel. Fetched at configure time; no ImGui source is vendored here.
+- **[chasmlol/reflex2-framewarp-reshade](https://github.com/chasmlol/reflex2-framewarp-reshade)**
+  (MIT) — its `src/latewarp.h/.cpp` documents how NVIDIA's Reflex 2 Frame Warp
+  runtime (`nvngx_latewarp.dll`, NGX feature 15) is driven: the parameter names
+  and camera convention the LWP1 probe (LR176) uses. MIT notice:
+  "Copyright (c) 2026 chasmlol. Permission is hereby granted, free of charge, to
+  any person obtaining a copy of this software and associated documentation files
+  (the "Software"), to deal in the Software without restriction, including without
+  limitation the rights to use, copy, modify, merge, publish, distribute,
+  sublicense, and/or sell copies of the Software, and to permit persons to whom the
+  Software is furnished to do so, subject to the following conditions: The above
+  copyright notice and this permission notice shall be included in all copies or
+  substantial portions of the Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT
+  WARRANTY OF ANY KIND."
+- **[miterio100/Neural-coprocessor](https://github.com/miterio100/Neural-coprocessor)**
+  (MIT, a fork of Marcelo Guibout's Neural-coprocessor) and its nrcheck report
+  from an RTX 5080 + RTX 4090 PC: that NVIDIA's D3D12 interop
+  (`NvAPI_D3D12_IsFatbinPTXSupported`, interface ids `0x0150E828` /
+  `0x70C07832`) follows the first D3D12 device in the process, and that
+  making the neural card's device first from `AddonInit` lets DLSS-NR start.
+  The early neural device (ED1, LR183) is this project's own code built on
+  that finding; no code was copied.
 - **Lossless Scaling** — the prior art that made a dual-GPU split of
   post-processing work look plausible before any of this was attempted.
 - **[Unsloth](https://huggingface.co/unsloth)** and the **Qwen** team — the
@@ -177,7 +198,8 @@ please open an issue.
 
 No NVIDIA binaries are included in this repository or in any release package.
 `_nvngx.dll`, `nvngx_dlssnr.dll` and the DLSS-NR weights come from your own
-driver installation and are never redistributed here. Do not add them to a
+driver installation and are never redistributed here. The same goes for
+`nvngx_latewarp.dll` (Reflex 2 Frame Warp), which users copy from THE FINALS. Do not add them to a
 release package to make it work for someone else.
 
 ReShade is not vendored either; CI fetches the headers it needs at build time,

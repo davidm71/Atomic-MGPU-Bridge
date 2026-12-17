@@ -414,20 +414,11 @@ void preload(const std::wstring &dll_dir, unsigned &loaded, unsigned &seen)
     FindClose(h);
 }
 
-bool vfx_up(char *why, size_t wn)
+// LR200 (MF1): the folder holding NVVideoEffects.dll, searched in the order
+// below - VFGPath, mgpu\vfg, the installer's shared copy, NV_VIDEO_EFFECTS_PATH,
+// Program Files. File checks only: nothing is loaded.
+bool locate_runtime(const std::wstring &path, const std::wstring &addon, std::wstring &dir)
 {
-    if (g_fx_tried)
-    {
-        if (!g_fx_ok) snprintf(why, wn, "the VFX SDK runtime was not usable earlier in this run");
-        return g_fx_ok;
-    }
-    g_fx_tried = true;
-    std::wstring path, addon;
-    bool legacy = false;
-    {
-        std::lock_guard<std::mutex> lk(g_cfg_mx);
-        path = g_path; addon = g_addon; legacy = g_dll_dir;
-    }
     std::wstring roots[5];
     roots[0] = path;
     if (!addon.empty()) roots[1] = addon + L"mgpu\\vfg";
@@ -442,11 +433,29 @@ bool vfx_up(char *why, size_t wn)
     wchar_t pf[MAX_PATH] = {};
     const DWORD pn = GetEnvironmentVariableW(L"ProgramFiles", pf, MAX_PATH);
     if (pn > 0 && pn < MAX_PATH) roots[3] = std::wstring(pf) + L"\\NVIDIA Corporation\\NVIDIA Video Effects";
-    std::wstring dir;
     bool found = false;
     // Order: VFGPath, mgpu\vfg, the installer's shared copy, NV_VIDEO_EFFECTS_PATH, Program Files.
     static const int order[5] = { 0, 1, 4, 2, 3 };
     for (int i = 0; i < 5 && !found; ++i) found = find_dll(roots[order[i]], 4, dir);
+    return found;
+}
+
+bool vfx_up(char *why, size_t wn)
+{
+    if (g_fx_tried)
+    {
+        if (!g_fx_ok) snprintf(why, wn, "the VFX SDK runtime was not usable earlier in this run");
+        return g_fx_ok;
+    }
+    g_fx_tried = true;
+    std::wstring path, addon;
+    bool legacy = false;
+    {
+        std::lock_guard<std::mutex> lk(g_cfg_mx);
+        path = g_path; addon = g_addon; legacy = g_dll_dir;
+    }
+    std::wstring dir;
+    const bool found = locate_runtime(path, addon, dir);
     if (!found)
     {
         snprintf(why, wn, "NVIDIA's VFX runtime (NVVideoEffects.dll) was not found - set it up with the installer's "
@@ -791,6 +800,16 @@ void configure(int quality, const wchar_t *path, const wchar_t *addon_dir, bool 
     g_path = path != nullptr ? path : L"";
     g_addon = addon_dir != nullptr ? addon_dir : L"";
     g_dll_dir = dll_directory;
+}
+
+bool runtime_found()
+{
+    std::wstring path, addon, dir;
+    {
+        std::lock_guard<std::mutex> lk(g_cfg_mx);
+        path = g_path; addon = g_addon;
+    }
+    return locate_runtime(path, addon, dir);
 }
 
 bool format_ok(DXGI_FORMAT f)

@@ -38,6 +38,7 @@
 #include <mutex>
 #include <thread>   // FG2: the present thread
 #include <condition_variable>
+#include <psapi.h>   // NRT1 (LR181): K32EnumProcessModules
 #include <vector>   // FIX7: the present thread's retire list; R258: the calibration profiles
 #include <algorithm>   // LR131 (PD1): std::sort
 #include <atomic>    // R78: one counter, written from the game's render thread
@@ -48,6 +49,8 @@
 
 #include "adapter.hpp"
 #include "diag.hpp"
+#include "early_dev.hpp"   // ED1 (LR183)
+#include "flow_est.hpp"    // OF1 (LR187): MVec=estimated
 #include "gpu1_context.hpp"
 #include "archspoof.hpp"   // AS1
 #include "d3dc.hpp"   // FD1
@@ -260,6 +263,8 @@ namespace
     }
 }
 
+namespace { int ini_read_mvec_mode(); }   // LR189: defined below
+
 bool create_device(const adapter::selection_result &sel)
 {
     auto &S = st();
@@ -291,6 +296,7 @@ bool create_device(const adapter::selection_result &sel)
 
     // GC1 (LR175): the crash recorder must be on before the device is made.
     mgpu::dred::enable_if_asked(ui_ini_read("GpuCrashInfo", 0) == 1);
+    mgpu::early_dev::before_t3_create();   // ED1 (LR184): never reuse a removed early device
     ID3D12Device *dev = nullptr;
     HRESULT hr = D3D12CreateDevice(static_cast<IUnknown *>(sel.selected_adapter),
                                    D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev));
@@ -331,6 +337,10 @@ bool create_device(const adapter::selection_result &sel)
         return false;
     }
 
+    // ED1 (LR183): was an early neural device made, and is this it? Records
+    // the card when EarlyNeuralDevice=1. Logs only, changes nothing here.
+    mgpu::early_dev::on_t3_device(dev, sel.selected_adapter);
+
     // For the record only; P0 uses nothing cross-adapter. Whether this
     // driver advertises cross-adapter row-major texture support: a BOOL
     // member of D3D12_FEATURE_DATA_D3D12_OPTIONS, queried via
@@ -368,6 +378,12 @@ bool create_device(const adapter::selection_result &sel)
     // is the only moment where the answer is still free. If sl.interposer
     // wrapped it, every call we make from here re-enters Streamline.
     mgpu::slprobe::report(dev, nullptr);
+
+    // OF1 (LR189): with MVec=estimated, start building the estimator's
+    // shaders now, on a low-priority thread, while the game is still in its
+    // menus - not at the arm, where LR188's build competed with the stream's
+    // first seconds for the CPU. The arm's prepare() call finds it running.
+    if (ini_read_mvec_mode() == 2) mgpu::flowest::prepare(dev);
 
     return true;
 }
@@ -3013,6 +3029,15 @@ namespace
 // R108 / V26. Defined further down, beside the stream state: present_frame
 // sits above stream_state in this file and cannot reach str() from here.
 void present_screen_state(int &st_out, const char *&l1, const char *&l2);
+bool kg_present_depth(ID3D12Resource **tex, unsigned *w, unsigned *h);   // KG1 (LR177), beside LWP1
+ID3D12Resource *ne_warp(ID3D12Device *dev, ID3D12GraphicsCommandList *cl, ID3D12Resource *src,
+                        UINT w, UINT h, DXGI_FORMAT fmt, unsigned long long content_qpc, float fov_in,
+                        bool *skip_own);   // NE1 (LR179), beside KG1
+void ne_after(ID3D12GraphicsCommandList *cl);   // NE1: NVIDIA's picture back to its resting state
+ID3D12Resource *hs_present(ID3D12Device *dev, ID3D12GraphicsCommandList *cl, ID3D12Resource *src,
+                           UINT w, UINT h, DXGI_FORMAT fmt, unsigned long long content_qpc,
+                           float fov_in);   // HS1 (LR180), beside NE1
+void hs_after(ID3D12GraphicsCommandList *cl);   // HS1: the picture back to its resting state
 
 // V43. The recovery launch. Defined beside present_screen_state, declared
 // here because the idle-screen present path and ngx_probe both sit above it.
@@ -3544,8 +3569,39 @@ bool present_frame(float r, float g, float b)
             halfw = (UINT)sx;
         }
 
+        // NE1 (LR179): NVIDIA's Frame Warp (FrameWarpEngine=1) turns the picture
+        // here, at the game's size before it is enlarged; `pic` is what is shown.
+        // HS1 (LR180): with "Keep HUD still", the scene is warped here (either
+        // engine) and the HUD put back on top; the later warp is skipped.
+        ID3D12Resource *pic = nsrc;
+        bool ne_used = false, hs_used = false, fw_skip_own = false;
+        if (lsrc == nullptr && !g_ui_menu.load(std::memory_order_relaxed) && mgpu::framewarp::enabled())
+        {
+            // KG1: the newest real frame's depth nearness for the warp (here or below),
+            // when it covers the shown picture (same shape: mapped by screen position).
+            ID3D12Resource *kd = nullptr; unsigned kw = 0, kh = 0;
+            const bool kshape = (mgpu::framewarp::keep_gun() || mgpu::framewarp::engine() == 1) &&
+                                nw != 0u && nh != 0u && kg_present_depth(&kd, &kw, &kh) &&
+                                std::llabs((long long)kw * nh - (long long)kh * nw) * 100ll <= (long long)kh * nw &&
+                                std::llabs((long long)nw * bh - (long long)nh * bw) * 100ll <= (long long)nh * bw;
+            mgpu::framewarp::set_depth(kshape ? kd : nullptr, kw, kh);
+            const unsigned long long fw_content = (t_fg_src != nullptr) ? t_fg_content
+                                                                         : g_lat_cap_qpc.load(std::memory_order_relaxed);
+            const float fw_fov = g_fw_fov.load(std::memory_order_relaxed);
+            if (mgpu::framewarp::hud_still())
+            {
+                ID3D12Resource *hp = hs_present(dev, cl, nsrc, nw, nh, nfmt, fw_content, fw_fov);
+                if (hp != nullptr) { pic = hp; hs_used = true; fw_skip_own = true; }
+            }
+            if (!hs_used && mgpu::framewarp::engine() == 1)
+            {
+                ID3D12Resource *nw_pic = ne_warp(dev, cl, nsrc, nw, nh, nfmt, fw_content, fw_fov, &fw_skip_own);
+                if (nw_pic != nullptr) { pic = nw_pic; ne_used = true; }
+            }
+        }
+
         D3D12_TEXTURE_COPY_LOCATION ps{}, pd{};
-        ps.pResource = nsrc;
+        ps.pResource = pic;
         ps.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
         ps.SubresourceIndex = 0;
         pd.pResource = backbuffer[index];
@@ -3561,7 +3617,7 @@ bool present_frame(float r, float g, float b)
         bool split_done = false;   // SP2: the split was composed and enlarged here
         const bool want_scale = g_sc_active.load(std::memory_order_relaxed) && (nw != bw || nh != bh);
         if (lsrc == nullptr && want_scale)
-            scaled = mgpu::scaler::run(dev, cl, nsrc, D3D12_RESOURCE_STATE_COPY_SOURCE, nw, nh,
+            scaled = mgpu::scaler::run(dev, cl, pic, D3D12_RESOURCE_STATE_COPY_SOURCE, nw, nh,
                                        backbuffer[index], bw, bh, bbfmt, index);
         else if (lsrc != nullptr && want_scale)
         {
@@ -3637,6 +3693,8 @@ bool present_frame(float r, float g, float b)
         nb.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
         nb.Transition.StateAfter = nrest;
         cl->ResourceBarrier(1, &nb);
+        if (ne_used) ne_after(cl);   // NE1: NVIDIA's picture back to UNORDERED_ACCESS
+        if (hs_used) hs_after(cl);   // HS1: the HUD-still picture back to UNORDERED_ACCESS
 
         if (lsrc != nullptr && !(split_done && scaled))
         {
@@ -3664,15 +3722,23 @@ bool present_frame(float r, float g, float b)
         // content was made. Whole-frame views only (not split, not a crop).
         // Before the captures, so screenshots and video show what is on screen.
         if (lsrc == nullptr && (scaled || (cw == bw && ch == bh && nw == bw && nh == bh)) &&
-            !g_ui_menu.load(std::memory_order_relaxed))   // HL2: never warp a menu
+            !g_ui_menu.load(std::memory_order_relaxed) &&   // HL2: never warp a menu
+            !fw_skip_own)                                   // NE1: NVIDIA warped it (or no turn this frame)
+        {
+            // KG1: set_depth was called above, before the HUD-still / NVIDIA step.
             (void)mgpu::framewarp::apply(dev, cl, backbuffer[index], bw, bh, bbfmt,
                                          (t_fg_src != nullptr) ? t_fg_content
                                                                : g_lat_cap_qpc.load(std::memory_order_relaxed),
                                          g_fw_fov.load(std::memory_order_relaxed));
+        }
 
         // MC1: the game's pointer, drawn on the enlarged picture (after Frame
         // Warp, so it never swims with the camera correction).
-        if (scaled)
+        // MC11: also when DXGI does the stretch (Scaler=0, `fit`): the chain is
+        // at the game's size then and the pointer goes on at 1:1 - DXGI
+        // enlarges it with the picture. Mapping off (game fills its monitor)
+        // = the snapshot refuses and nothing is drawn.
+        if (scaled || (lsrc == nullptr && nw == bw && nh == bh))
             mgpu::scaler::draw_cursor(dev, cl, backbuffer[index], bw, bh, nw, nh, bbfmt);
 
         // SS1/VR1/BM1: screenshots, recording and the benchmark take the frame
@@ -4589,6 +4655,53 @@ namespace
     // ERROR 302); at 217-241 ms after entry (TR-13, TR-13b, TR-14) ->
     // Success. Bounded: a title that never inits NGX never waits, and a
     // game Init that never returns stops holding us after the bound.
+    // NRT1 (LR181): WHERE THE PROCESS STANDS WHEN WE FIRST TOUCH NGX. One block
+    // of lines: thread, time since the process started, our device and its
+    // adapter LUID, the game's adapter LUID, whether the game's NGX Init has
+    // been seen (R236 lines carry its calls), and every NVIDIA / NGX / CUDA /
+    // Streamline module already loaded, with its path. Logging only. The order
+    // check outside the game is tools/nrorder (NRO1).
+    void nrt1_snapshot(ID3D12Device *dev, const char *when)
+    {
+        char l[900];
+        FILETIME cr{}, ex{}, kt{}, ut{}, nowft{};
+        double up_ms = -1.0;
+        if (GetProcessTimes(GetCurrentProcess(), &cr, &ex, &kt, &ut))
+        {
+            GetSystemTimeAsFileTime(&nowft);
+            ULARGE_INTEGER a{}, b{};
+            a.LowPart = cr.dwLowDateTime; a.HighPart = cr.dwHighDateTime;
+            b.LowPart = nowft.dwLowDateTime; b.HighPart = nowft.dwHighDateTime;
+            up_ms = (double)(b.QuadPart - a.QuadPart) / 10000.0;
+        }
+        LUID ours{};
+        if (dev != nullptr) ours = dev->GetAdapterLuid();
+        mgpu::adapter::selection_result sel{};
+        mgpu::adapter::get_selection(sel);
+        snprintf(l, sizeof l, "[MGPU][NRT1] %s: tid=%lu, %.0f ms after the process started | our device %p on luid "
+                 "%08lX-%08lX | game adapter luid %08lX-%08lX | game NGX Init seen: %s%s",
+                 when, GetCurrentThreadId(), up_ms, (void *)dev, (unsigned long)ours.HighPart,
+                 (unsigned long)ours.LowPart, sel.valid ? (unsigned long)sel.game_luid.HighPart : 0ul,
+                 sel.valid ? (unsigned long)sel.game_luid.LowPart : 0ul,
+                 mgpu::calibrator::game_ngx_init_seen() ? "yes" : "no",
+                 mgpu::calibrator::game_ngx_init_in_flight() ? " (one is in flight now)" : "");
+        mgpu::diag::info(l);
+        HMODULE mods[1024]; DWORD need = 0;
+        if (!K32EnumProcessModules(GetCurrentProcess(), mods, sizeof mods, &need)) return;
+        const unsigned n = need / sizeof(HMODULE);
+        for (unsigned i = 0; i < n && i < 1024u; ++i)
+        {
+            wchar_t p[MAX_PATH * 2] = {};
+            if (GetModuleFileNameW(mods[i], p, MAX_PATH * 2) == 0) continue;
+            const wchar_t *b = wcsrchr(p, L'\\'); b = b ? b + 1 : p;
+            const bool nv = _wcsnicmp(b, L"nv", 2) == 0 || _wcsnicmp(b, L"_nv", 3) == 0 ||
+                            _wcsnicmp(b, L"cu", 2) == 0 || _wcsnicmp(b, L"sl.", 3) == 0;
+            if (!nv) continue;
+            snprintf(l, sizeof l, "[MGPU][NRT1]   loaded: %ls @%p", p, (void *)mods[i]);
+            mgpu::diag::info(l);
+        }
+    }
+
     void ngx_wait_for_game_init(const char *tag)
     {
         if (!mgpu::calibrator::game_ngx_init_in_flight()) return;
@@ -5550,6 +5663,7 @@ bool ngx_probe(UINT width, UINT height, const ngx_input_frame *ext)
              (void *)mods.core, core_how, (void *)mods.snippet, snip_how,
              (snip_where[0] != '\0') ? " path=" : "", snip_where);
     mgpu::diag::info(line);
+    nrt1_snapshot(dev, "P1.0c (our first NGX use, before core Init)");   // NRT1 (LR181)
 
     // THE LINE TO READ FIRST IN ANY 0.2.0 BUG REPORT.
     if (beside_exe)
@@ -6496,6 +6610,7 @@ bool ngx_probe(UINT width, UINT height, const ngx_input_frame *ext)
                  (unsigned)width, (unsigned)height, ms);
         mgpu::diag::info(line);
         mgpu::archspoof::report();   // AS1: was the architecture asked, and rewritten?
+        mgpu::early_dev::on_nr_create((unsigned)r, dev);   // ED1 (LR183)
 
         if (r != NVSDK_NGX_Result_Success)
         {
@@ -12117,6 +12232,12 @@ namespace
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT mvec_fp{};
         UINT64 mvec_bytes = 0;
         int   mvec_mode = 0;
+        // LR200 (MF1): MVecFallback, read at the arm request (MVec=3 only).
+        // What stands in when the game gives no motion vectors: 0 the old
+        // synthetic field (MVec=1), 1 the estimator for NR and frame generation,
+        // 2 the estimator for NR and NVIDIA VFG for frame generation (only when
+        // VFG's files were found at the request; otherwise as 1).
+        int   mvec_fb = 0;
 
         // ---- R78: THE REAL MOTION VECTOR TRANSPORT, MVec=3 ----
         //
@@ -12139,6 +12260,10 @@ namespace
         UINT64 mvec_bytes2 = 0;
         UINT64 mvec_off    = 0;      // offset WITHIN the slot, 512-aligned
         unsigned mvec_w = 0, mvec_h = 0, mvec_format = 0;
+        // OF1 (LR190): MVecEstFG=1 - the estimator's vectors (tex_mvec, output
+        // size, R32G32_FLOAT, pixels) also feed frame generation. Mode 2 only.
+        bool mvec_est_fg = false;
+        unsigned long long fg_est_frames = 0;   // frames generation was given estimated vectors
 
         // depth_slot_valid's twin, for the same reason and read under the same
         // mutex: the consumer unpacks before the seal readback exists, so it
@@ -12559,6 +12684,20 @@ namespace
         unsigned long long resync = 0;   // seals rejected, next gap check suppressed
         bool skip_next_gap = false;
     };
+
+    // OF1 (LR190): the vectors frame generation reads. The game's own pair
+    // (tex_mvec_r, at the game's velocity size and format) as before; with
+    // MVec=estimated and MVecEstFG=1, the estimator's output instead - one
+    // texture at the output size, R32G32_FLOAT, in pixels, previous - current,
+    // spanning exactly the NR frame pair the generator interpolates. Every
+    // generator reads its vectors through these four, so mode 3 is unchanged.
+    inline bool fgmv_est(const stream_state &s) { return s.mvec_mode == 2 && s.mvec_est_fg; }
+    inline ID3D12Resource *fgmv_res(const stream_state &s, unsigned ii)
+    { return fgmv_est(s) ? s.tex_mvec : s.tex_mvec_r[ii]; }
+    inline unsigned fgmv_w(const stream_state &s) { return fgmv_est(s) ? s.width : s.mvec_w; }
+    inline unsigned fgmv_h(const stream_state &s) { return fgmv_est(s) ? s.height : s.mvec_h; }
+    inline unsigned fgmv_fmt(const stream_state &s)
+    { return fgmv_est(s) ? (unsigned)DXGI_FORMAT_R32G32_FLOAT : s.mvec_format; }
 
     // The rungs, largest R first. 67% is roughly DLSS Quality, 50% Performance,
     // 33% Ultra Performance - named by what they RESEMBLE, not taken from
@@ -13544,6 +13683,66 @@ namespace
         return (v < 0) ? 0 : ((v > 3) ? 3 : v);
     }
 
+    // LR200 (MF1): MVecFallback. Read once at the arm request, after VFG's
+    // paths are configured (vfg_read_ini) - the VFG check looks for its files
+    // on disk, which the arm hold (game thread, s.cs held) must never do.
+    // Absent = 1: with MVec=3, a game that gives no motion vectors gets the
+    // estimator instead of the synthetic field.
+    void mvec_fallback_read(stream_state &s)
+    {
+        s.mvec_fb = 0;
+        if (s.mvec_mode != 3) return;   // only MVec=3 has something to fall back from
+        int fb = ini_read_sr_int("MVecFallback", 1, 0, 2);
+        const char *what = "off - the synthetic field (MVec=1), as before LR200";
+        if (fb == 2)
+        {
+            if (s.fg_on == 0u)
+            {
+                fb = 1;
+                what = "VFG asked (2), but frame generation is off (FrameGen=0) - the estimator for NR only";
+            }
+            else if (!mgpu::vfg::runtime_found())
+            {
+                fb = 1;
+                what = "VFG asked (2), but NVIDIA's VFG files (NVVideoEffects.dll) were not found - the estimator "
+                       "for NR and frame generation instead (set up VFG with the installer, or VFGPath=)";
+            }
+            else
+                what = "the estimator for NR, NVIDIA VFG for frame generation (VFG's files found)";
+        }
+        else if (fb == 1)
+            what = "the estimator for NR and frame generation";
+        s.mvec_fb = fb;
+        char l[520];
+        snprintf(l, sizeof l, "[MGPU][MF1] MVecFallback=%d: if this game gives no motion vectors, %s. A game that has its "
+                 "own vectors (MVec=3) is not affected.", fb, what);
+        mgpu::diag::info(l);
+    }
+
+    // LR200 (MF1): the game has no motion vectors (R227 / LEARN2). Replaces the
+    // old `s.mvec_mode = 1`. Runs in the arm hold, before the stream and NR arm,
+    // so everything sized at the NR arm (tex_mvec, frame generation) is made for
+    // the mode set here. No disk access here (game thread, s.cs held).
+    const char *mvec_fallback_apply(stream_state &s)
+    {
+        if (s.mvec_fb == 0)
+        {
+            s.mvec_mode = 1;
+            return "Using the synthetic field (MVec=1)";
+        }
+        s.mvec_mode = 2;
+        s.mvec_scale_x = s.mvec_scale_y = 1.0f;   // estimated vectors are in pixels (as LR190)
+        s.fg_est_frames = 0;
+        if (s.mvec_fb == 2)
+        {
+            s.mvec_est_fg = false;                                        // frame generation sees no vectors ...
+            g_vfg_fb_on.store(1, std::memory_order_relaxed);              // ... and VFG stands in for it
+            return "Using the estimator for NR and NVIDIA VFG for frame generation (MVecFallback=2)";
+        }
+        s.mvec_est_fg = true;
+        return "Using the estimator for NR and frame generation (MVecFallback=1)";
+    }
+
     // P8.1. PassReset= 0 | 1 | 2. See stream_state::pass_reset.
     int ini_read_pass_reset()
     {
@@ -14251,8 +14450,8 @@ bool dg_ensure(stream_state &s, ID3D12GraphicsCommandList *cl, ID3D12Resource *l
         snprintf(line, sizeof line, "[MGPU][FL1] FG Lite %s (FGLite=%d)", lite ? "requested" : "off", lite);
         mgpu::diag::info(line);
     }
-    p->Set("DLSSG.InternalWidth", s.mvec_w != 0u ? s.mvec_w : g_dg.w);
-    p->Set("DLSSG.InternalHeight", s.mvec_h != 0u ? s.mvec_h : g_dg.h);
+    p->Set("DLSSG.InternalWidth", fgmv_w(s) != 0u ? fgmv_w(s) : g_dg.w);
+    p->Set("DLSSG.InternalHeight", fgmv_h(s) != 0u ? fgmv_h(s) : g_dg.h);
     p->Set("DLSSG.DynamicResolution", 0u);
     LARGE_INTEGER t0{}, t1{}, fq{};
     QueryPerformanceCounter(&t0);
@@ -14260,7 +14459,7 @@ bool dg_ensure(stream_state &s, ID3D12GraphicsCommandList *cl, ID3D12Resource *l
     QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&fq);
     snprintf(line, sizeof line,
              "[MGPU][%s] CreateFeature(FrameGeneration) on the neural card at %ux%u fmt=%u (vectors/depth %ux%u): "
-             "0x%08X (%s) in %.0f ms", who, g_dg.w, g_dg.h, (unsigned)g_dg.fmt, s.mvec_w, s.mvec_h,
+             "0x%08X (%s) in %.0f ms", who, g_dg.w, g_dg.h, (unsigned)g_dg.fmt, fgmv_w(s), fgmv_h(s),
              (unsigned)r, ngx_result_name(r),
              fq.QuadPart ? (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)fq.QuadPart : 0.0);
     if (r != NVSDK_NGX_Result_Success || g_dg.handle == nullptr)
@@ -14303,12 +14502,12 @@ NVSDK_NGX_Result dg_evaluate(stream_state &s, ID3D12GraphicsCommandList *cl, uns
     const float pm[16] = { xs,0,0,0,  0,ys,0,0,  0,0,A,1,  0,0,B,0 };
     for (int i = 0; i < 16; ++i) g_dg.v2c[i] = pm[i];
     if (!dg_inv4(g_dg.v2c, g_dg.c2v)) for (int i = 0; i < 16; ++i) g_dg.c2v[i] = g_dg.ident[i];
-    const float mw = (float)(s.mvec_w != 0u ? s.mvec_w : g_dg.w), mh = (float)(s.mvec_h != 0u ? s.mvec_h : g_dg.h);
+    const float mw = (float)(fgmv_w(s) != 0u ? fgmv_w(s) : g_dg.w), mh = (float)(fgmv_h(s) != 0u ? fgmv_h(s) : g_dg.h);
     const float sgn = s.fg_invert ? -1.0f : 1.0f;
 
     NVSDK_NGX_Parameter *p = g_dg.params;
     p->Set("DLSSG.Backbuffer", backbuffer);
-    p->Set("DLSSG.MVecs", s.tex_mvec_r[ii]);
+    p->Set("DLSSG.MVecs", fgmv_res(s, ii));
     p->Set("DLSSG.Depth", s.tex_depth[ii]);
     p->Set("DLSSG.HUDLess", (ID3D12Resource *)nullptr);
     p->Set("DLSSG.UI", (ID3D12Resource *)nullptr);
@@ -14716,7 +14915,7 @@ void dgp_frame(stream_state &s, ID3D12GraphicsCommandList *cl, unsigned ii, ID3D
     g_dg.cur = nxt;
     ++g_dg.frame_id;
 
-    if (!mv_ok || !depth_ok || s.tex_mvec_r[ii] == nullptr || s.tex_depth[ii] == nullptr)
+    if (!mv_ok || !depth_ok || fgmv_res(s, ii) == nullptr || s.tex_depth[ii] == nullptr)
     {
         ++g_dg.gaps; g_dg.preset = true; g_dg.have_prev = true;
         return;
@@ -14786,6 +14985,1110 @@ void dgp_release()
 bool ext_up(const stream_state &s) { return s.fsr_up || g_dg.up; }
 bool ext_record(stream_state &s, ID3D12GraphicsCommandList *cl, unsigned ii, ID3D12Resource *real, float mv_el);
 }   // namespace (DGP1/DLSSG1)
+
+// ===========================================================================
+// LWP1 (LR176) - NVIDIA Reflex 2 FRAME WARP ("latewarp") ON THE NEURAL CARD: the
+// one-shot feasibility probe (LatewarpProbe=1, off by default).
+//
+// Frame Warp ships as nvngx_latewarp.dll, NGX feature 15. Its parameter names
+// are the ones documented by chasmlol's MIT-licensed reflex2-framewarp-reshade
+// (src/latewarp.h/.cpp; see ACKNOWLEDGEMENTS.md). The DLL is NVIDIA's and is
+// never shipped: the user copies it from THE FINALS into the mgpu folder.
+//
+// From stream frame 600, LWP_EVALS frames: this frame's picture (nr_final) is
+// copied, then warped twice on the neural card with the game's depth -
+//   A: target camera == rendered camera (the picture should come back as it was)
+//   B: target camera turned 2 degrees (the picture should move, near things more)
+// The camera is ESTIMATED from FSRFov / FSRNear / FSRFar as for DLSSG. The last
+// frame's input, A and B are written as BMPs to <addon>\mgpu\latewarpprobe\ and
+// the GPU time of evaluate B is logged. Nothing is shown on screen.
+// ===========================================================================
+namespace
+{
+struct lw_state
+{
+    int  want = -1;                 // -1 unread, 0 off, 1 on
+    int  stage = 0;                 // 0 not started, 1 running, 2 capture pending, 3 done, -1 stopped
+    bool tried = false, up = false;
+    bool inited = false, init_failed = false, create_failed = false;   // NE1 (LR179): lw_open
+    UINT fail_w = 0, fail_h = 0;
+    char fail_why[200] = {};
+    HMODULE snippet = nullptr;
+    ngx_pf_create_feature   create = nullptr;
+    ngx_pf_evaluate_feature eval = nullptr;
+    ngx_pf_release_feature  release = nullptr;
+    NVSDK_NGX_Parameter    *params = nullptr;
+    NVSDK_NGX_Handle       *handle = nullptr;
+    UINT w = 0, h = 0; DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+    ID3D12Resource *in = nullptr, *outA = nullptr, *outB = nullptr;
+    ID3D12Resource *rb[3] = {};
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+    ID3D12QueryHeap *tsh = nullptr;
+    ID3D12Resource  *tsr = nullptr;
+    unsigned evals = 0, okA = 0, okB = 0, fails = 0, gaps = 0, wait = 0;
+    unsigned frame_id = 0;
+    float rv[16] = {}, rp[16] = {}, tv[16] = {};   // rendered view, projection (shared), target view (turned)
+};
+lw_state g_lw;
+const unsigned LWP_EVALS = 60;
+const unsigned LWP_TS = 32;          // timestamp pairs kept (the last 32 evaluates of B)
+
+void lwp_stop(const char *what)
+{
+    g_lw.stage = -1;
+    char l[400];
+    snprintf(l, sizeof l, "[MGPU][LWP1] STOPPED: %s. Nothing else in the stream is affected.", what);
+    mgpu::diag::error(l);
+}
+
+void lw_sub(NVSDK_NGX_Parameter *p, const char *key, UINT w, UINT h)
+{
+    char k[128];
+    snprintf(k, sizeof k, "%s.Subrect.Base.X", key); p->Set(k, 0u);
+    snprintf(k, sizeof k, "%s.Subrect.Base.Y", key); p->Set(k, 0u);
+    snprintf(k, sizeof k, "%s.Subrect.Width", key);  p->Set(k, w);
+    snprintf(k, sizeof k, "%s.Subrect.Height", key); p->Set(k, h);
+}
+
+// NE1 (LR179): opens NGX and creates feature 15 at w x h on `dev`, recorded into
+// `cl`. The DLL, entry points, parameters and Init_Ext happen once per process;
+// the feature is (re)created when it is missing or the size changed. Used by
+// the probe (LWP1) and by the Frame Warp engine (NE1). `why` gets the reason
+// on failure.
+bool lw_open(ID3D12Device *dev, ID3D12GraphicsCommandList *cl, UINT w, UINT h, DXGI_FORMAT fmt,
+             char *why, size_t why_n, const char *tag)
+{
+    char line[900];
+    if (dev == nullptr || cl == nullptr || w == 0u || h == 0u) { snprintf(why, why_n, "no device"); return false; }
+    if (g_lw.handle != nullptr && g_lw.w == w && g_lw.h == h && g_lw.fmt == fmt) return true;
+    if (g_lw.init_failed) { snprintf(why, why_n, "%s", g_lw.fail_why); return false; }
+    if (g_lw.create_failed && g_lw.fail_w == w && g_lw.fail_h == h) { snprintf(why, why_n, "%s", g_lw.fail_why); return false; }
+    if (!g_lw.inited)
+    {
+        auto init_fail = [&](const char *msg) {
+            g_lw.init_failed = true;
+            snprintf(g_lw.fail_why, sizeof g_lw.fail_why, "%s", msg);
+            snprintf(why, why_n, "%s", msg);
+            snprintf(line, sizeof line, "[MGPU][%s] %s", tag, msg);
+            mgpu::diag::error(line);
+            return false;
+        };
+        ngx_modules mods;
+        mods.core = ngx_find_core(nullptr);
+        char where[MAX_PATH * 2] = {};
+        mods.snippet = load_private_snippet(L"nvngx_latewarp.dll", where, sizeof where);
+        if (mods.core == nullptr) return init_fail("the NGX core (_nvngx.dll) was not found");
+        if (mods.snippet == nullptr)
+            return init_fail("no nvngx_latewarp.dll in the mgpu folder (NVIDIA's Frame Warp runtime is not shipped "
+                             "with the mod: copy it from THE FINALS into the mgpu folder)");
+        {
+            char ver[32] = "unknown";
+            (void)mgpu::slprobe::file_version(mods.snippet, ver, sizeof ver);
+            wchar_t fw[MAX_PATH] = {};
+            unsigned long long bytes = 0;
+            if (GetModuleFileNameW(mods.snippet, fw, MAX_PATH) != 0)
+            {
+                WIN32_FILE_ATTRIBUTE_DATA fa{};
+                if (GetFileAttributesExW(fw, GetFileExInfoStandard, &fa))
+                    bytes = ((unsigned long long)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
+            }
+            snprintf(line, sizeof line, "[MGPU][%s] nvngx_latewarp.dll in use: %s | version %s | %llu bytes. The tested "
+                     "file is 310.7.0 (THE FINALS, 2026-12-10), SHA-256 4CD075C1602458F731480DB39C8C84965FB15C36E77C5ECC3304A6C199A893D2 "
+                     "- check yours with: certutil -hashfile <path> SHA256", tag, where, ver, bytes);
+            mgpu::diag::info(line);
+        }
+        g_lw.snippet = mods.snippet;
+        char wr[7][160] = {};
+        g_lw.create  = (ngx_pf_create_feature)  ngx_resolve(mods, "NVSDK_NGX_D3D12_CreateFeature",   ngx_prefer::snippet, wr[0], sizeof wr[0]);
+        g_lw.eval    = (ngx_pf_evaluate_feature)ngx_resolve(mods, "NVSDK_NGX_D3D12_EvaluateFeature", ngx_prefer::snippet, wr[1], sizeof wr[1]);
+        g_lw.release = (ngx_pf_release_feature) ngx_resolve(mods, "NVSDK_NGX_D3D12_ReleaseFeature",  ngx_prefer::snippet, wr[2], sizeof wr[2]);
+        ngx_pf_init_ext p_iext = (ngx_pf_init_ext)ngx_resolve_strict(mods.snippet, "NVSDK_NGX_D3D12_Init_Ext", wr[3], sizeof wr[3]);
+        ngx_pf_populate_params p_pop = (ngx_pf_populate_params)ngx_resolve_strict(mods.snippet, "NVSDK_NGX_D3D12_PopulateParameters_Impl", wr[4], sizeof wr[4]);
+        typedef NVSDK_NGX_Result (NVSDK_CONV *pfn_alloc)(NVSDK_NGX_Parameter **);
+        pfn_alloc p_alloc = (pfn_alloc)ngx_resolve(mods, "NVSDK_NGX_D3D12_AllocateParameters", ngx_prefer::core, wr[5], sizeof wr[5]);
+        snprintf(line, sizeof line, "[MGPU][%s] snippet %s | CreateFeature %s, Evaluate %s, Release %s, Init_Ext %s, "
+                 "Populate %s, AllocateParameters %s", tag, where, wr[0], wr[1], wr[2], wr[3], wr[4], wr[5]);
+        mgpu::diag::info(line);
+        if (g_lw.create == nullptr || g_lw.eval == nullptr || p_alloc == nullptr)
+            return init_fail("the Frame Warp entry points did not resolve");
+        NVSDK_NGX_Result ra = p_alloc(&g_lw.params);
+        if (ra != NVSDK_NGX_Result_Success || g_lw.params == nullptr)
+        {
+            g_lw.params = nullptr;
+            char m[160];
+            snprintf(m, sizeof m, "AllocateParameters returned 0x%08X (%s)", (unsigned)ra, ngx_result_name(ra));
+            return init_fail(m);
+        }
+        wchar_t data_path[MAX_PATH] = L".";
+        (void)GetCurrentDirectoryW(MAX_PATH, data_path);
+        NVSDK_NGX_Result ri = NVSDK_NGX_Result_Success;
+        if (p_iext != nullptr) ri = p_iext(ngx_app_id(), data_path, dev, NVSDK_NGX_Version_API, g_lw.params);
+        if (p_pop != nullptr) (void)p_pop(g_lw.params);
+        snprintf(line, sizeof line, "[MGPU][%s] Init_Ext 0x%08X (%s)", tag, (unsigned)ri, ngx_result_name(ri));
+        mgpu::diag::info(line);
+        g_lw.inited = true;
+    }
+    if (g_lw.handle != nullptr)   // a new size: the old feature goes
+    {
+        if (g_lw.release != nullptr) (void)g_lw.release(g_lw.handle);
+        g_lw.handle = nullptr;
+    }
+    NVSDK_NGX_Parameter *p = g_lw.params;
+    p->Set("CreationNodeMask", 1u);
+    p->Set("VisibilityNodeMask", 1u);
+    p->Set("Latewarp.Output.Width", w);
+    p->Set("Latewarp.Output.Height", h);
+    LARGE_INTEGER t0{}, t1{}, fq{};
+    QueryPerformanceCounter(&t0);
+    NVSDK_NGX_Result r = g_lw.create(cl, (NVSDK_NGX_Feature)15, p, &g_lw.handle);
+    QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&fq);
+    snprintf(line, sizeof line, "[MGPU][%s] CreateFeature(Frame Warp, NGX 15) on the neural card at %ux%u fmt=%u: "
+             "0x%08X (%s) in %.0f ms", tag, w, h, (unsigned)fmt, (unsigned)r, ngx_result_name(r),
+             fq.QuadPart ? (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)fq.QuadPart : 0.0);
+    if (r != NVSDK_NGX_Result_Success || g_lw.handle == nullptr)
+    {
+        g_lw.handle = nullptr;
+        g_lw.create_failed = true; g_lw.fail_w = w; g_lw.fail_h = h;
+        snprintf(g_lw.fail_why, sizeof g_lw.fail_why, "CreateFeature returned 0x%08X (%s)", (unsigned)r, ngx_result_name(r));
+        snprintf(why, why_n, "%s", g_lw.fail_why);
+        mgpu::diag::error(line);
+        return false;
+    }
+    g_lw.create_failed = false;
+    g_lw.w = w; g_lw.h = h; g_lw.fmt = fmt;
+    mgpu::diag::info(line);
+    return true;
+}
+
+// Loads mgpu\nvngx_latewarp.dll, opens NGX on the neural card and creates
+// feature 15 at the size of `like`. Recorded into `cl`. Once per session.
+bool lw_ensure(stream_state &s, ID3D12GraphicsCommandList *cl, ID3D12Resource *like)
+{
+    if (g_lw.up) return true;
+    if (g_lw.tried) return false;
+    g_lw.tried = true;
+    char line[900];
+    if (s.ndev_b == nullptr || like == nullptr) return false;
+    const D3D12_RESOURCE_DESC cd = like->GetDesc();
+    char why[200] = {};
+    if (!lw_open(s.ndev_b, cl, (UINT)cd.Width, cd.Height, cd.Format, why, sizeof why, "LWP1")) return false;
+    // The estimated camera, row-major, row-vector (clip = world * view * proj), as DLSSG uses.
+    const float aspect = (g_lw.h != 0u) ? (float)g_lw.w / (float)g_lw.h : 16.0f / 9.0f;
+    const float hrad = s.fsr_fov_h * 3.14159265f / 180.0f;
+    const float vfov = 2.0f * atanf(tanf(hrad * 0.5f) / aspect);
+    const float ys = 1.0f / tanf(vfov * 0.5f), xs = ys / aspect;
+    const float n = s.fsr_near, fa = s.fsr_far;
+    float A, B;
+    if (s.depth_inverted != 0u) { A = n / (n - fa); B = -fa * n / (n - fa); }
+    else                        { A = fa / (fa - n); B = -n * fa / (fa - n); }
+    const float pm[16] = { xs,0,0,0,  0,ys,0,0,  0,0,A,1,  0,0,B,0 };
+    const float c = cosf(2.0f * 3.14159265f / 180.0f), sn = sinf(2.0f * 3.14159265f / 180.0f);
+    const float tv[16] = { c,0,-sn,0,  0,1,0,0,  sn,0,c,0,  0,0,0,1 };   // a 2 degree turn about the up axis
+    for (int i = 0; i < 16; ++i) { g_lw.rp[i] = pm[i]; g_lw.rv[i] = (i % 5 == 0) ? 1.0f : 0.0f; g_lw.tv[i] = tv[i]; }
+    snprintf(line, sizeof line, "[MGPU][LWP1] estimated camera: horizontal FOV %.1f deg (FSRFov), near %.3f, far %.0f, "
+             "depth %s.", s.fsr_fov_h, n, fa, s.depth_inverted != 0u ? "inverted (reverse-Z)" : "not inverted");
+    mgpu::diag::info(line);
+    g_lw.up = true;
+    return true;
+}
+
+NVSDK_NGX_Result lw_evaluate(stream_state &s, ID3D12GraphicsCommandList *cl, unsigned ii, ID3D12Resource *out, bool turned)
+{
+    NVSDK_NGX_Parameter *p = g_lw.params;
+    p->Set("Latewarp.Backbuffer", (ID3D12Resource *)nullptr);
+    p->Set("Latewarp.HudlessColor", g_lw.in);
+    p->Set("Latewarp.UIColorAlpha", (ID3D12Resource *)nullptr);
+    p->Set("Depth", s.tex_depth[ii]);
+    p->Set("MotionVectors", (ID3D12Resource *)nullptr);
+    p->Set("Latewarp.NoWarpMask", (ID3D12Resource *)nullptr);
+    p->Set("Output", out);
+    lw_sub(p, "Latewarp.HudlessColor", g_lw.w, g_lw.h);
+    lw_sub(p, "Latewarp.Depth", s.depth_w != 0u ? s.depth_w : g_lw.w, s.depth_h != 0u ? s.depth_h : g_lw.h);
+    lw_sub(p, "Latewarp.Output", g_lw.w, g_lw.h);
+    lw_sub(p, "Latewarp.Backbuffer", g_lw.w, g_lw.h);
+    lw_sub(p, "Latewarp.UIColorAlpha", g_lw.w, g_lw.h);
+    lw_sub(p, "Latewarp.NoWarpMask", 0u, 0u);
+    p->Set("Latewarp.MatrixBuffer", (void *)nullptr);
+    p->Set("Latewarp.WorldToViewMatrix", (void *)(turned ? g_lw.tv : g_lw.rv));
+    p->Set("Latewarp.ViewToClipMatrix", (void *)g_lw.rp);
+    p->Set("Latewarp.PrevRenderedWorldToViewMatrix", (void *)g_lw.rv);
+    p->Set("Latewarp.PrevRenderedViewToClipMatrix", (void *)g_lw.rp);
+    p->Set("Latewarp.DepthInverted", (unsigned int)(s.depth_inverted != 0u ? 1u : 0u));
+    p->Set("Latewarp.EvalFlags", 0u);
+    p->Set("Latewarp.UsePremultiplyUIAlpha", 0u);
+    p->Set("Latewarp.IsRenderedFrame", 0u);
+    p->Set("Latewarp.FrameID", ++g_lw.frame_id);
+    return g_lw.eval(cl, g_lw.handle, p, nullptr);
+}
+
+// From the NR pass, next to DGP1: `cur` = this frame's final picture in
+// UNORDERED_ACCESS; this frame's depth readable as for DLSSG.
+void lwp_frame(stream_state &s, ID3D12GraphicsCommandList *cl, unsigned ii, ID3D12Resource *cur,
+               bool depth_ok, unsigned long long f)
+{
+    char line[700];
+    if (g_lw.want < 0)
+    {
+        g_lw.want = ini_read_flag("LatewarpProbe") ? 1 : 0;
+        if (g_lw.want)
+            mgpu::diag::warn("[MGPU][LWP1] LatewarpProbe=1: the NVIDIA Frame Warp probe runs once in this session "
+                             "(from stream frame 600, 60 frames, nothing shown on screen).");
+    }
+    if (g_lw.want != 1 || g_lw.stage < 0 || g_lw.stage == 3 || cur == nullptr || cl == nullptr) return;
+
+    if (g_lw.stage == 2)
+    {
+        if (g_lw.wait > 0) { --g_lw.wait; return; }   // let the GPU finish the captured frame
+        wchar_t dir[MAX_PATH * 2] = {};
+        if (!addon_dir_w(dir, MAX_PATH * 2)) { lwp_stop("add-on folder not resolved"); return; }
+        wcscat_s(dir, L"mgpu\\");
+        (void)CreateDirectoryW(dir, nullptr);
+        wcscat_s(dir, L"latewarpprobe\\");
+        (void)CreateDirectoryW(dir, nullptr);
+        static const wchar_t *names[3] = { L"1_input.bmp", L"2_warp_no_turn.bmp", L"3_warp_2deg_turn.bmp" };
+        unsigned written = 0;
+        for (unsigned i = 0; i < 3u; ++i)
+        {
+            unsigned char *pm = nullptr;
+            D3D12_RANGE rr{ 0, (SIZE_T)(g_lw.fp.Footprint.RowPitch * g_lw.h) };
+            if (FAILED(g_lw.rb[i]->Map(0, &rr, (void **)&pm)) || pm == nullptr) continue;
+            wchar_t path[MAX_PATH * 2] = {};
+            _snwprintf_s(path, MAX_PATH * 2, _TRUNCATE, L"%s%s", dir, names[i]);
+            if (dg_write_bmp(path, pm, g_lw.w, g_lw.h, g_lw.fp.Footprint.RowPitch, g_lw.fmt)) ++written;
+            D3D12_RANGE none{ 0, 0 }; g_lw.rb[i]->Unmap(0, &none);
+        }
+        double ms_sum = 0.0, ms_max = 0.0; unsigned ms_n = 0;
+        if (g_lw.tsr != nullptr && s.ts_freq != 0)
+        {
+            UINT64 *t = nullptr;
+            D3D12_RANGE rr{ 0, (SIZE_T)LWP_TS * 16u };
+            if (SUCCEEDED(g_lw.tsr->Map(0, &rr, (void **)&t)) && t != nullptr)
+            {
+                const unsigned have = g_lw.okB < LWP_TS ? g_lw.okB : LWP_TS;
+                for (unsigned k = 0; k < have; ++k)
+                    if (t[2 * k + 1] > t[2 * k])
+                    {
+                        const double ms = (double)(t[2 * k + 1] - t[2 * k]) * 1000.0 / (double)s.ts_freq;
+                        if (ms < 1000.0) { ms_sum += ms; if (ms > ms_max) ms_max = ms; ++ms_n; }
+                    }
+                D3D12_RANGE none{ 0, 0 }; g_lw.tsr->Unmap(0, &none);
+            }
+        }
+        snprintf(line, sizeof line,
+                 "[MGPU][LWP1] DONE: %u frames, evaluate A (no turn) %u ok, B (2 deg turn) %u ok, %u failed, %u gaps "
+                 "(no depth). Frame Warp GPU time on the neural card: %s%.2f ms mean, %.2f ms max over %u evaluates. "
+                 "%u of 3 images written to <addon dir>\\mgpu\\latewarpprobe\\ (1_input, 2_warp_no_turn should match it, "
+                 "3_warp_2deg_turn should be turned, near things moving more). Camera ESTIMATED.",
+                 g_lw.evals, g_lw.okA, g_lw.okB, g_lw.fails, g_lw.gaps, ms_n ? "" : "(not measured) ",
+                 ms_n ? ms_sum / ms_n : 0.0, ms_max, ms_n, written);
+        mgpu::diag::info(line);
+        g_lw.stage = 3;
+        return;
+    }
+
+    if (f < DGP_START_F) return;
+    if (g_lw.stage == 0)
+    {
+        if (!lw_ensure(s, cl, cur)) { lwp_stop("Frame Warp (NGX 15) could not be created on the neural card"); return; }
+        ID3D12Device *dev = s.ndev_b;
+        HRESULT hr = make_tex(dev, g_lw.w, g_lw.h, g_lw.fmt, D3D12_RESOURCE_FLAG_NONE,
+                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, &g_lw.in);
+        if (SUCCEEDED(hr))
+            hr = make_tex(dev, g_lw.w, g_lw.h, g_lw.fmt, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &g_lw.outA);
+        if (SUCCEEDED(hr))
+            hr = make_tex(dev, g_lw.w, g_lw.h, g_lw.fmt, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &g_lw.outB);
+        UINT64 total = 0;
+        if (SUCCEEDED(hr))
+        {
+            D3D12_RESOURCE_DESC od = g_lw.outA->GetDesc();
+            dev->GetCopyableFootprints(&od, 0, 1, 0, &g_lw.fp, nullptr, nullptr, &total);
+            for (unsigned i = 0; i < 3u && SUCCEEDED(hr); ++i)
+                hr = make_buf(dev, total, D3D12_HEAP_TYPE_READBACK, &g_lw.rb[i]);
+        }
+        if (FAILED(hr)) { lwp_stop("texture/readback creation failed"); return; }
+        if (s.ts_ok && s.ts_freq != 0)   // timing is optional: a failure only leaves it unmeasured
+        {
+            D3D12_QUERY_HEAP_DESC qh{};
+            qh.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+            qh.Count = LWP_TS * 2u;
+            if (SUCCEEDED(dev->CreateQueryHeap(&qh, IID_PPV_ARGS(&g_lw.tsh))) &&
+                FAILED(make_buf(dev, (UINT64)LWP_TS * 16u, D3D12_HEAP_TYPE_READBACK, &g_lw.tsr)))
+            { g_lw.tsh->Release(); g_lw.tsh = nullptr; }
+        }
+        g_lw.stage = 1;
+    }
+
+    if (!depth_ok || s.tex_depth[ii] == nullptr) { ++g_lw.gaps; if (g_lw.gaps > LWP_EVALS * 4u) lwp_stop("no depth reached the neural card"); return; }
+    barrier(cl, cur, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    barrier(cl, g_lw.in, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    cl->CopyResource(g_lw.in, cur);
+    barrier(cl, g_lw.in, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    barrier(cl, cur, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    const NVSDK_NGX_Result ra = lw_evaluate(s, cl, ii, g_lw.outA, false);
+    const unsigned slot = g_lw.okB % LWP_TS;
+    if (g_lw.tsh != nullptr) cl->EndQuery(g_lw.tsh, D3D12_QUERY_TYPE_TIMESTAMP, slot * 2u);
+    const NVSDK_NGX_Result rbb = lw_evaluate(s, cl, ii, g_lw.outB, true);
+    if (g_lw.tsh != nullptr)
+    {
+        cl->EndQuery(g_lw.tsh, D3D12_QUERY_TYPE_TIMESTAMP, slot * 2u + 1u);
+        cl->ResolveQueryData(g_lw.tsh, D3D12_QUERY_TYPE_TIMESTAMP, slot * 2u, 2u, g_lw.tsr, (UINT64)slot * 16u);
+    }
+    ++g_lw.evals;
+    if (ra == NVSDK_NGX_Result_Success) ++g_lw.okA;
+    if (rbb == NVSDK_NGX_Result_Success) ++g_lw.okB;
+    if (ra != NVSDK_NGX_Result_Success || rbb != NVSDK_NGX_Result_Success)
+    {
+        ++g_lw.fails;
+        if (g_lw.fails <= 3)
+        {
+            snprintf(line, sizeof line, "[MGPU][LWP1] EvaluateFeature(Frame Warp) f=%llu: A 0x%08X (%s), B 0x%08X (%s)",
+                     f, (unsigned)ra, ngx_result_name(ra), (unsigned)rbb, ngx_result_name(rbb));
+            mgpu::diag::error(line);
+        }
+        if (g_lw.fails >= 10 && g_lw.okA == 0 && g_lw.okB == 0) { lwp_stop("10 evaluates failed and none succeeded"); return; }
+    }
+    if (g_lw.evals == 1u)
+    {
+        snprintf(line, sizeof line, "[MGPU][LWP1] first evaluates f=%llu: A 0x%08X (%s), B 0x%08X (%s).",
+                 f, (unsigned)ra, ngx_result_name(ra), (unsigned)rbb, ngx_result_name(rbb));
+        mgpu::diag::info(line);
+    }
+    if (g_lw.evals >= LWP_EVALS && ra == NVSDK_NGX_Result_Success && rbb == NVSDK_NGX_Result_Success)
+    {
+        ID3D12Resource *srcs[3] = { g_lw.in, g_lw.outA, g_lw.outB };
+        const D3D12_RESOURCE_STATES st[3] = { D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                              D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                              D3D12_RESOURCE_STATE_UNORDERED_ACCESS };
+        for (unsigned i = 0; i < 3u; ++i)
+        {
+            barrier(cl, srcs[i], st[i], D3D12_RESOURCE_STATE_COPY_SOURCE);
+            D3D12_TEXTURE_COPY_LOCATION sl{}, dl{};
+            sl.pResource = srcs[i]; sl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; sl.SubresourceIndex = 0;
+            dl.pResource = g_lw.rb[i]; dl.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dl.PlacedFootprint = g_lw.fp;
+            cl->CopyTextureRegion(&dl, 0, 0, 0, &sl, nullptr);
+            barrier(cl, srcs[i], D3D12_RESOURCE_STATE_COPY_SOURCE, st[i]);
+        }
+        g_lw.stage = 2;
+        g_lw.wait = 4;
+    }
+    else if (g_lw.evals >= LWP_EVALS * 3u)
+        lwp_stop("no frame where both evaluates succeeded to capture");
+}
+
+// From stream_release, next to dgp_release (the NR queue is drained there).
+void lwp_release()
+{
+    if (g_lw.handle != nullptr && g_lw.release != nullptr) (void)g_lw.release(g_lw.handle);
+    g_lw.handle = nullptr;
+    g_lw.up = false;
+    if (g_lw.in)   { g_lw.in->Release();   g_lw.in = nullptr; }
+    if (g_lw.outA) { g_lw.outA->Release(); g_lw.outA = nullptr; }
+    if (g_lw.outB) { g_lw.outB->Release(); g_lw.outB = nullptr; }
+    for (unsigned i = 0; i < 3u; ++i) if (g_lw.rb[i]) { g_lw.rb[i]->Release(); g_lw.rb[i] = nullptr; }
+    if (g_lw.tsh) { g_lw.tsh->Release(); g_lw.tsh = nullptr; }
+    if (g_lw.tsr) { g_lw.tsr->Release(); g_lw.tsr = nullptr; }
+    if (g_lw.stage == 1 || g_lw.stage == 2)
+    {
+        g_lw.stage = -1;
+        mgpu::diag::warn("[MGPU][LWP1] the stream ended before the probe finished; it does not run again this session.");
+    }
+}
+}   // namespace (LWP1)
+
+// ===========================================================================
+// KG1 (LR177) - FRAME WARP KEEPS THE GUN STEADY (FrameWarpKeepGun=1, off by default).
+//
+// Frame Warp (framewarp.cpp) turns the whole shown picture by the newest mouse
+// movement. The first-person weapon is fixed to the camera, so in a real turn it
+// does not move on screen - turned with the rest it swims and snaps back (seen in
+// the LR176 RoboCop probe pictures). Here, on the neural card in the frame's own
+// list, each real frame's depth is turned into "nearness" (1 = at the camera,
+// 0 = far; reverse-Z or not) in one R32_FLOAT texture at the depth's size. The
+// present path hands it to Frame Warp, which shows pixels nearer than the cutoff
+// unturned. Generated frames use the newest real frame's nearness (the gun sits
+// in the same place on screen in both). Only while Frame Warp and the setting
+// are both on; nothing is recorded otherwise.
+// ===========================================================================
+static DXGI_FORMAT fd_srv_format(DXGI_FORMAT f);   // FD1, defined below
+namespace
+{
+const char *kKgHLSL =
+    "Texture2D<float> gD : register(t0);\n"
+    "RWTexture2D<float> oN : register(u0);\n"
+    "cbuffer C : register(b0) { uint2 gSz; uint gInv; uint gPad; };\n"
+    "[numthreads(8,8,1)]\n"
+    "void main(uint3 id : SV_DispatchThreadID)\n"
+    "{\n"
+    "  if (id.x >= gSz.x || id.y >= gSz.y) return;\n"
+    "  float d = saturate(gD.Load(int3(id.xy, 0)));\n"
+    "  oN[id.xy] = (gInv != 0) ? d : 1.0f - d;\n"
+    "}\n";
+
+struct kg_state
+{
+    ID3D12Device *dev = nullptr;          // not AddRef'd: the stream's neural device
+    ID3D12RootSignature  *rs = nullptr;
+    ID3D12PipelineState  *pso = nullptr;
+    ID3D12DescriptorHeap *heap = nullptr; // per ring slot i: SRV of tex_depth[i] at 2i, UAV of tex at 2i+1
+    UINT inc = 0;
+    ID3D12Resource *tex = nullptr;        // nearness, R32_FLOAT, rests in NON_PIXEL_SHADER_RESOURCE
+    ID3D12Resource *src[2] = {};          // the tex_depth each SRV was written for
+    std::vector<ID3D12Resource *> old;    // replaced by a depth resize; released with the stream
+    UINT w = 0, h = 0;
+    bool failed = false;
+};
+kg_state g_kg;
+std::mutex g_kg_mx;                       // the present thread reads tex/w/h/valid
+bool g_kg_valid = false;                  // the newest real frame wrote tex
+
+void kg_write_views(unsigned i, ID3D12Resource *depth)
+{
+    D3D12_CPU_DESCRIPTOR_HANDLE h = g_kg.heap->GetCPUDescriptorHandleForHeapStart();
+    h.ptr += (SIZE_T)(i * 2u) * g_kg.inc;
+    D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+    sv.Format = fd_srv_format(depth->GetDesc().Format);
+    sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    sv.Texture2D.MipLevels = 1;
+    g_kg.dev->CreateShaderResourceView(depth, &sv, h);
+    h.ptr += g_kg.inc;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
+    uv.Format = DXGI_FORMAT_R32_FLOAT;
+    uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    g_kg.dev->CreateUnorderedAccessView(g_kg.tex, nullptr, &uv, h);
+    g_kg.src[i] = depth;
+}
+
+bool kg_build(ID3D12Device *dev, UINT w, UINT h)
+{
+    if (g_kg.failed) return false;
+    if (g_kg.pso != nullptr && g_kg.dev == dev && g_kg.w == w && g_kg.h == h) return true;
+    char line[500];
+    if (g_kg.pso == nullptr || g_kg.dev != dev)
+    {
+        g_kg.dev = dev;
+        pfn_d3dcompile_t cmp = mgpu::d3dcompile();
+        if (cmp == nullptr) { g_kg.failed = true; mgpu::diag::error("[MGPU][KG1] d3dcompiler_47.dll not available - the gun is not kept steady."); return false; }
+        ID3DBlob *cs = nullptr, *err = nullptr;
+        HRESULT hr = cmp(kKgHLSL, strlen(kKgHLSL), "kg1", nullptr, nullptr, "main", "cs_5_1", 0, 0, &cs, &err);
+        if (err != nullptr) { err->Release(); err = nullptr; }
+        if (FAILED(hr) || cs == nullptr) { g_kg.failed = true; mgpu::diag::error("[MGPU][KG1] the depth shader did not compile - the gun is not kept steady."); return false; }
+        D3D12_DESCRIPTOR_RANGE rng[2] = {};
+        rng[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; rng[0].NumDescriptors = 1; rng[0].OffsetInDescriptorsFromTableStart = 0;
+        rng[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV; rng[1].NumDescriptors = 1; rng[1].OffsetInDescriptorsFromTableStart = 1;
+        D3D12_ROOT_PARAMETER rp[2] = {};
+        rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        rp[0].DescriptorTable.NumDescriptorRanges = 2; rp[0].DescriptorTable.pDescriptorRanges = rng;
+        rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        rp[1].Constants.Num32BitValues = 4;
+        D3D12_ROOT_SIGNATURE_DESC rsd{};
+        rsd.NumParameters = 2; rsd.pParameters = rp;
+        ID3DBlob *sig = nullptr;
+        hr = D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err);
+        if (err != nullptr) { err->Release(); err = nullptr; }
+        if (SUCCEEDED(hr)) hr = dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&g_kg.rs));
+        if (sig != nullptr) sig->Release();
+        if (SUCCEEDED(hr))
+        {
+            D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+            pd.pRootSignature = g_kg.rs;
+            pd.CS.pShaderBytecode = cs->GetBufferPointer();
+            pd.CS.BytecodeLength = cs->GetBufferSize();
+            hr = dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g_kg.pso));
+        }
+        cs->Release();
+        if (SUCCEEDED(hr))
+        {
+            D3D12_DESCRIPTOR_HEAP_DESC hd{};
+            hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            hd.NumDescriptors = 4;
+            hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+            hr = dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_kg.heap));
+        }
+        if (FAILED(hr))
+        {
+            g_kg.failed = true;
+            snprintf(line, sizeof line, "[MGPU][KG1] setup failed (0x%08X) - the gun is not kept steady.", (unsigned)hr);
+            mgpu::diag::error(line);
+            return false;
+        }
+        g_kg.inc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    }
+    // (Re)make the nearness texture at the depth's size. A replaced one may still
+    // be read by a present list in flight, so it is kept until the stream ends.
+    ID3D12Resource *nt = nullptr;
+    if (FAILED(make_tex(dev, w, h, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, &nt)) || nt == nullptr)
+    {
+        g_kg.failed = true;
+        mgpu::diag::error("[MGPU][KG1] the depth nearness texture could not be made - the gun is not kept steady.");
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lk(g_kg_mx);
+        if (g_kg.tex != nullptr) g_kg.old.push_back(g_kg.tex);
+        g_kg.tex = nt; g_kg.w = w; g_kg.h = h; g_kg_valid = false;
+    }
+    g_kg.src[0] = g_kg.src[1] = nullptr;   // views are rewritten for the new texture
+    snprintf(line, sizeof line, "[MGPU][KG1] depth nearness %ux%u on the neural card for Frame Warp (keep gun steady / "
+             "NVIDIA engine).", w, h);
+    mgpu::diag::info(line);
+    return true;
+}
+
+// From the NR pass, beside LWP1: depth[ii] in NON_PIXEL_SHADER_RESOURCE.
+void kg_frame(stream_state &s, ID3D12GraphicsCommandList *cl, unsigned ii, bool depth_ok)
+{
+    if (!mgpu::framewarp::enabled() || cl == nullptr ||
+        (!mgpu::framewarp::keep_gun() && mgpu::framewarp::engine() != 1)) return;   // NE1: the engine's depth too
+    if (!depth_ok || ii > 1u || s.tex_depth[ii] == nullptr || s.ndev_b == nullptr || s.depth_w < 8u || s.depth_h < 8u)
+    {
+        std::lock_guard<std::mutex> lk(g_kg_mx);
+        g_kg_valid = false;
+        return;
+    }
+    if (!kg_build(s.ndev_b, s.depth_w, s.depth_h)) return;
+    if (g_kg.src[ii] != s.tex_depth[ii]) kg_write_views(ii, s.tex_depth[ii]);
+    barrier(cl, g_kg.tex, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ID3D12DescriptorHeap *heaps[1] = { g_kg.heap };
+    cl->SetDescriptorHeaps(1, heaps);
+    cl->SetComputeRootSignature(g_kg.rs);
+    cl->SetPipelineState(g_kg.pso);
+    D3D12_GPU_DESCRIPTOR_HANDLE gh = g_kg.heap->GetGPUDescriptorHandleForHeapStart();
+    gh.ptr += (UINT64)(ii * 2u) * g_kg.inc;
+    cl->SetComputeRootDescriptorTable(0, gh);
+    const UINT c[4] = { g_kg.w, g_kg.h, s.depth_inverted != 0u ? 1u : 0u, 0u };
+    cl->SetComputeRoot32BitConstants(1, 4, c, 0);
+    cl->Dispatch((g_kg.w + 7u) / 8u, (g_kg.h + 7u) / 8u, 1u);
+    barrier(cl, g_kg.tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    std::lock_guard<std::mutex> lk(g_kg_mx);
+    g_kg_valid = true;
+}
+
+// From stream_release, next to lwp_release (the NR queue is drained there).
+void kg_release()
+{
+    std::lock_guard<std::mutex> lk(g_kg_mx);
+    g_kg_valid = false;
+    if (g_kg.tex != nullptr) { g_kg.tex->Release(); g_kg.tex = nullptr; }
+    for (ID3D12Resource *o : g_kg.old) o->Release();
+    g_kg.old.clear();
+    if (g_kg.heap != nullptr) { g_kg.heap->Release(); g_kg.heap = nullptr; }
+    if (g_kg.pso != nullptr)  { g_kg.pso->Release();  g_kg.pso = nullptr; }
+    if (g_kg.rs != nullptr)   { g_kg.rs->Release();   g_kg.rs = nullptr; }
+    g_kg.src[0] = g_kg.src[1] = nullptr;
+    g_kg.dev = nullptr; g_kg.w = g_kg.h = 0; g_kg.failed = false;
+}
+}   // namespace (KG1)
+
+// KG1: for present_frame - the newest real frame's depth nearness, if any.
+// (Still inside this file's unnamed namespace; kg_present_depth below forwards.)
+bool kg_present_depth_impl(ID3D12Resource **tex, unsigned *w, unsigned *h)
+{
+    std::lock_guard<std::mutex> lk(g_kg_mx);
+    if (!g_kg_valid || g_kg.tex == nullptr) return false;
+    *tex = g_kg.tex; *w = g_kg.w; *h = g_kg.h;
+    return true;
+}
+
+// ===========================================================================
+// NE1 (LR179) - NVIDIA'S FRAME WARP AS THE FRAME WARP ENGINE (FrameWarpEngine=1,
+// off by default; panel: Frame Warp > Warp engine).
+//
+// The same turn Frame Warp computes from the mouse (framewarp::engine_angles) is
+// handed to NVIDIA's Frame Warp (nvngx_latewarp.dll, NGX feature 15) on the
+// neural card, at the game's size, BEFORE the picture is enlarged. Depth is
+// KG1's nearness texture (reverse-Z by construction, so DepthInverted = 1). The
+// camera is a rotation only: rendered view = identity, target view = the turn.
+// Signs follow the LR176 probe: a +angle about the up axis moved the picture
+// RIGHT; our yaw > 0 moves it LEFT, so NVIDIA gets -yaw (and -pitch).
+// Anything that stops it this frame (no DLL, no depth, a size mismatch, a failed
+// evaluate, LatewarpProbe=1) falls back to the mod's warp and says why.
+// ===========================================================================
+struct ne_state
+{
+    ID3D12Device   *dev = nullptr;        // not AddRef'd: the present device (the neural card)
+    ID3D12Resource *in = nullptr;         // copy of the picture, rests NON_PIXEL_SHADER_RESOURCE
+    ID3D12Resource *out = nullptr;        // NVIDIA's warp, rests UNORDERED_ACCESS
+    std::vector<ID3D12Resource *> old;    // replaced by a size change; released with the stream
+    UINT w = 0, h = 0;
+    DXGI_FORMAT fmt = DXGI_FORMAT_UNKNOWN;
+    unsigned frame_id = 0;
+    int probe = -1;                       // LatewarpProbe, read once
+    char last_why[200] = {};
+};
+ne_state g_ne;
+
+void ne_why(const char *why)
+{
+    if (std::strcmp(g_ne.last_why, why) != 0)
+    {
+        snprintf(g_ne.last_why, sizeof g_ne.last_why, "%s", why);
+        char l[400];
+        if (why[0] != '\0')
+            snprintf(l, sizeof l, "[MGPU][NE1] NVIDIA Frame Warp not used: %s - the mod's own warp runs instead.", why);
+        else
+            snprintf(l, sizeof l, "[MGPU][NE1] NVIDIA Frame Warp is warping the picture (FrameWarpEngine=1).");
+        if (why[0] != '\0') mgpu::diag::warn(l); else mgpu::diag::info(l);
+    }
+    mgpu::framewarp::engine_status(why);
+}
+
+// Present path, src in COPY_SOURCE. Returns NVIDIA's warped picture in
+// COPY_SOURCE (put it back with ne_after) or nullptr. *skip_own = true means the
+// mod's warp must not run this frame (NVIDIA warped it, or there is no turn to
+// make); false = the mod's warp runs as usual (engine off, or a fallback).
+ID3D12Resource *ne_warp_impl(ID3D12Device *dev, ID3D12GraphicsCommandList *cl, ID3D12Resource *src,
+                             UINT w, UINT h, DXGI_FORMAT fmt, unsigned long long content_qpc, float fov_in,
+                             bool *skip_own)
+{
+    *skip_own = false;
+    if (!mgpu::framewarp::enabled() || mgpu::framewarp::engine() != 1 || src == nullptr) return nullptr;
+    if (g_ne.probe < 0) g_ne.probe = ini_read_flag("LatewarpProbe") ? 1 : 0;
+    if (g_ne.probe == 1) { ne_why("LatewarpProbe=1 is set (turn the probe off to use the engine)"); return nullptr; }
+    if (mgpu::framewarp::keep_gun()) { ne_why("Keep gun steady is on (it works with the mod's warp only)"); return nullptr; }
+    auto fallback = [&](const char *why) -> ID3D12Resource * {
+        ne_why(why);
+        mgpu::framewarp::engine_done(false, 0.0, 0.0);
+        return nullptr;
+    };
+    // WP1 (LR182): NVIDIA's warp and its textures are set up on the first frame
+    // that could use them (the stream's first presents, usually a loading screen),
+    // not on the first mouse turn - its start-up (~0.3 s) was a hitch in play.
+    ID3D12Resource *dt = nullptr; unsigned dw = 0, dh = 0;
+    const bool depth_in = kg_present_depth_impl(&dt, &dw, &dh);
+    const bool depth_fits = depth_in && dw == w && dh == h;
+    char why[200] = {};
+    bool ready = false;
+    if (depth_fits && lw_open(dev, cl, w, h, fmt, why, sizeof why, "NE1"))
+    {
+        ready = true;
+        if (g_ne.in == nullptr || g_ne.dev != dev || g_ne.w != w || g_ne.h != h || g_ne.fmt != fmt)
+        {
+            if (g_ne.in != nullptr)  g_ne.old.push_back(g_ne.in);
+            if (g_ne.out != nullptr) g_ne.old.push_back(g_ne.out);
+            g_ne.in = g_ne.out = nullptr;
+            HRESULT hr = make_tex(dev, w, h, fmt, D3D12_RESOURCE_FLAG_NONE,
+                                  D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, &g_ne.in);
+            if (SUCCEEDED(hr))
+                hr = make_tex(dev, w, h, fmt, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                              D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &g_ne.out);
+            if (FAILED(hr))
+            {
+                if (g_ne.in != nullptr) { g_ne.in->Release(); g_ne.in = nullptr; }
+                g_ne.out = nullptr;
+                snprintf(why, sizeof why, "its textures could not be made");
+                ready = false;
+            }
+            else { g_ne.dev = dev; g_ne.w = w; g_ne.h = h; g_ne.fmt = fmt; }
+        }
+    }
+    float yaw = 0.0f, pitch = 0.0f, fov = 90.0f;
+    if (!mgpu::framewarp::engine_angles(content_qpc, fov_in, yaw, pitch, fov)) { *skip_own = true; return nullptr; }
+    if (!depth_in) return fallback("no depth for this frame (needs Depth=1)");
+    if (!depth_fits) return fallback("the game's depth is a different size from the picture");
+    if (!ready) return fallback(why);
+    // the picture, copied (NGX reads it as a shader resource)
+    barrier(cl, g_ne.in, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    cl->CopyResource(g_ne.in, src);
+    barrier(cl, g_ne.in, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+    // the camera: projection from the field of view in use, rotation only
+    float rp[16], rv[16], tv[16];
+    {
+        const float aspect = (float)w / (float)h;
+        const float hrad = fov * 3.14159265f / 180.0f;
+        const float vfov = 2.0f * atanf(tanf(hrad * 0.5f) / aspect);
+        const float ys = 1.0f / tanf(vfov * 0.5f), xs = ys / aspect;
+        const float n = 0.1f, fa = 10000.0f;   // reverse-Z (nearness); a pure turn does not depend on them
+        const float A = n / (n - fa), B = -fa * n / (n - fa);
+        const float pm[16] = { xs,0,0,0,  0,ys,0,0,  0,0,A,1,  0,0,B,0 };
+        const float y = -yaw, p = -pitch;
+        const float cy = cosf(y), sy = sinf(y), cp = cosf(p), sp = sinf(p);
+        // row-vector: v = world * Ry * Rx (the probe's yaw matrix, then pitch about x)
+        const float ry[16] = { cy,0,-sy,0,  0,1,0,0,  sy,0,cy,0,  0,0,0,1 };
+        const float rx[16] = { 1,0,0,0,  0,cp,sp,0,  0,-sp,cp,0,  0,0,0,1 };
+        for (int r = 0; r < 4; ++r)
+            for (int c = 0; c < 4; ++c)
+            {
+                float acc = 0.0f;
+                for (int k = 0; k < 4; ++k) acc += ry[r * 4 + k] * rx[k * 4 + c];
+                tv[r * 4 + c] = acc;
+            }
+        for (int i = 0; i < 16; ++i) { rp[i] = pm[i]; rv[i] = (i % 5 == 0) ? 1.0f : 0.0f; }
+    }
+    NVSDK_NGX_Parameter *pr = g_lw.params;
+    pr->Set("Latewarp.Backbuffer", (ID3D12Resource *)nullptr);
+    pr->Set("Latewarp.HudlessColor", g_ne.in);
+    pr->Set("Latewarp.UIColorAlpha", (ID3D12Resource *)nullptr);
+    pr->Set("Depth", dt);
+    pr->Set("MotionVectors", (ID3D12Resource *)nullptr);
+    pr->Set("Latewarp.NoWarpMask", (ID3D12Resource *)nullptr);
+    pr->Set("Output", g_ne.out);
+    lw_sub(pr, "Latewarp.HudlessColor", w, h);
+    lw_sub(pr, "Latewarp.Depth", dw, dh);
+    lw_sub(pr, "Latewarp.Output", w, h);
+    lw_sub(pr, "Latewarp.Backbuffer", w, h);
+    lw_sub(pr, "Latewarp.UIColorAlpha", w, h);
+    lw_sub(pr, "Latewarp.NoWarpMask", 0u, 0u);
+    pr->Set("Latewarp.MatrixBuffer", (void *)nullptr);
+    pr->Set("Latewarp.WorldToViewMatrix", (void *)tv);
+    pr->Set("Latewarp.ViewToClipMatrix", (void *)rp);
+    pr->Set("Latewarp.PrevRenderedWorldToViewMatrix", (void *)rv);
+    pr->Set("Latewarp.PrevRenderedViewToClipMatrix", (void *)rp);
+    pr->Set("Latewarp.DepthInverted", 1u);
+    pr->Set("Latewarp.EvalFlags", 0u);
+    pr->Set("Latewarp.UsePremultiplyUIAlpha", 0u);
+    pr->Set("Latewarp.IsRenderedFrame", 0u);
+    pr->Set("Latewarp.FrameID", ++g_ne.frame_id);
+    const NVSDK_NGX_Result r = g_lw.eval(cl, g_lw.handle, pr, nullptr);
+    if (r != NVSDK_NGX_Result_Success)
+    {
+        snprintf(why, sizeof why, "Evaluate returned 0x%08X (%s)", (unsigned)r, ngx_result_name(r));
+        return fallback(why);
+    }
+    barrier(cl, g_ne.out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    ne_why("");
+    mgpu::framewarp::engine_done(true, yaw, pitch);
+    *skip_own = true;
+    return g_ne.out;
+}
+
+void ne_after_impl(ID3D12GraphicsCommandList *cl)
+{
+    if (g_ne.out != nullptr)
+        barrier(cl, g_ne.out, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+}
+
+// From stream_release, beside kg_release.
+void ne_release()
+{
+    if (g_ne.in != nullptr)  { g_ne.in->Release();  g_ne.in = nullptr; }
+    if (g_ne.out != nullptr) { g_ne.out->Release(); g_ne.out = nullptr; }
+    for (ID3D12Resource *o : g_ne.old) o->Release();
+    g_ne.old.clear();
+    g_ne.dev = nullptr; g_ne.w = g_ne.h = 0; g_ne.fmt = DXGI_FORMAT_UNKNOWN;
+}
+
+// ===========================================================================
+// HS1 (LR180) - FRAME WARP KEEPS THE HUD STILL (FrameWarpHudStill=1, off by
+// default; panel: Frame Warp > Keep HUD still). Needs HUD-less mode (HL1).
+//
+// HL1 puts the HUD back as dst += full - hl (the game's frame with the HUD minus
+// its HUD-less scene). On the real frame's pass (ui_apply, set 0) that same
+// difference is kept in one R16G16B16A16_FLOAT texture, alpha 1 where the HUD
+// is. At present, before the picture is enlarged: the picture is copied, the
+// difference taken off (the scene alone), the scene warped by either engine,
+// and the difference added back - so the HUD does not move. Menus and frames
+// without the HUD-less copy are not touched (the usual warp runs).
+// ===========================================================================
+const char *kHsMakeHLSL =
+    "Texture2D<float4> hl : register(t0);\n"
+    "Texture2D<float4> full : register(t1);\n"
+    "RWTexture2D<float4> o : register(u0);\n"
+    "cbuffer C : register(b0) { uint w; uint h; float sgn; uint p; };\n"
+    "[numthreads(8, 8, 1)]\n"
+    "void main(uint3 id : SV_DispatchThreadID)\n"
+    "{\n"
+    "    if (id.x >= w || id.y >= h) return;\n"
+    "    float3 d = full[id.xy].rgb - hl[id.xy].rgb;\n"
+    "    o[id.xy] = float4(d, all(abs(d) < 0.25 / 1023.0) ? 0.0 : 1.0);\n"
+    "}\n";
+// dst.rgb += sgn * hud, where there is HUD (t1 unused; bound for one root signature).
+const char *kHsApplyHLSL =
+    "Texture2D<float4> hud : register(t0);\n"
+    "Texture2D<float4> unused : register(t1);\n"
+    "RWTexture2D<float4> o : register(u0);\n"
+    "cbuffer C : register(b0) { uint w; uint h; float sgn; uint p; };\n"
+    "[numthreads(8, 8, 1)]\n"
+    "void main(uint3 id : SV_DispatchThreadID)\n"
+    "{\n"
+    "    if (id.x >= w || id.y >= h) return;\n"
+    "    float4 d = hud[id.xy];\n"
+    "    if (d.a < 0.5) return;\n"
+    "    float4 x = o[id.xy];\n"
+    "    x.rgb = saturate(x.rgb + sgn * d.rgb);\n"
+    "    o[id.xy] = x;\n"
+    "}\n";
+
+struct hs_state
+{
+    ID3D12Device *dev = nullptr;              // the neural card (stream and present share it)
+    ID3D12RootSignature *rs = nullptr;
+    ID3D12PipelineState *make = nullptr, *apply = nullptr;
+    ID3D12DescriptorHeap *mheap = nullptr;    // stream thread: per ring half, hl / full / hud
+    ID3D12DescriptorHeap *pheap = nullptr;    // present thread: hud, (null), work
+    UINT inc = 0;
+    ID3D12Resource *hud = nullptr;            // R16G16B16A16_FLOAT, rests NON_PIXEL_SHADER_RESOURCE
+    ID3D12Resource *work = nullptr;           // present: the picture being worked on, rests UNORDERED_ACCESS
+    ID3D12Resource *pview_hud = nullptr, *pview_work = nullptr;   // what pheap's views show
+    std::vector<ID3D12Resource *> old;
+    UINT w = 0, h = 0;                        // hud's size
+    UINT ww = 0, wh = 0; DXGI_FORMAT wfmt = DXGI_FORMAT_UNKNOWN;   // work's
+    bool failed = false;
+};
+hs_state g_hs;
+std::mutex g_hs_mx;            // hud / w / h / valid between the stream and present threads
+bool g_hs_valid = false;       // the newest real frame left its HUD in g_hs.hud
+
+std::mutex g_hs_build_mx;      // hs_build: the stream (hs_make) and present threads both call it
+bool hs_build(ID3D12Device *dev)
+{
+    std::lock_guard<std::mutex> blk(g_hs_build_mx);
+    if (g_hs.failed) return false;
+    if (g_hs.rs != nullptr && g_hs.dev == dev) return true;
+    if (g_hs.rs != nullptr) return false;     // another device: not this session
+    auto fail = [&](const char *why, HRESULT hr) {
+        char l[300];
+        snprintf(l, sizeof l, "[MGPU][HS1] %s (0x%08X) - the HUD moves with Frame Warp as before.", why, (unsigned)hr);
+        mgpu::diag::error(l);
+        g_hs.failed = true;
+        return false;
+    };
+    pfn_d3dcompile_t cmp = mgpu::d3dcompile();
+    if (cmp == nullptr) return fail("d3dcompiler_47.dll not available", E_FAIL);
+    ID3DBlob *cs[2] = {}, *err = nullptr;
+    const char *src[2] = { kHsMakeHLSL, kHsApplyHLSL };
+    for (int i = 0; i < 2; ++i)
+    {
+        HRESULT hr = cmp(src[i], strlen(src[i]), "hs1", nullptr, nullptr, "main", "cs_5_1", 0, 0, &cs[i], &err);
+        if (err != nullptr) { err->Release(); err = nullptr; }
+        if (FAILED(hr) || cs[i] == nullptr) { if (cs[0]) cs[0]->Release(); return fail("shader compile", hr); }
+    }
+    D3D12_DESCRIPTOR_RANGE rng[2] = {};
+    rng[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV; rng[0].NumDescriptors = 2; rng[0].OffsetInDescriptorsFromTableStart = 0;
+    rng[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV; rng[1].NumDescriptors = 1; rng[1].OffsetInDescriptorsFromTableStart = 2;
+    D3D12_ROOT_PARAMETER rp[2] = {};
+    rp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rp[0].DescriptorTable.NumDescriptorRanges = 2; rp[0].DescriptorTable.pDescriptorRanges = rng;
+    rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    rp[1].Constants.Num32BitValues = 4;
+    D3D12_ROOT_SIGNATURE_DESC rsd{};
+    rsd.NumParameters = 2; rsd.pParameters = rp;
+    ID3DBlob *sig = nullptr;
+    HRESULT hr = D3D12SerializeRootSignature(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err);
+    if (err != nullptr) { err->Release(); err = nullptr; }
+    if (SUCCEEDED(hr)) hr = dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&g_hs.rs));
+    if (sig != nullptr) sig->Release();
+    ID3D12PipelineState **pso[2] = { &g_hs.make, &g_hs.apply };
+    for (int i = 0; i < 2 && SUCCEEDED(hr); ++i)
+    {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+        pd.pRootSignature = g_hs.rs;
+        pd.CS.pShaderBytecode = cs[i]->GetBufferPointer();
+        pd.CS.BytecodeLength = cs[i]->GetBufferSize();
+        hr = dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(pso[i]));
+    }
+    cs[0]->Release(); cs[1]->Release();
+    D3D12_DESCRIPTOR_HEAP_DESC hd{};
+    hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    hd.NumDescriptors = 6;
+    if (SUCCEEDED(hr)) hr = dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_hs.mheap));
+    hd.NumDescriptors = 3;
+    if (SUCCEEDED(hr)) hr = dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_hs.pheap));
+    if (FAILED(hr)) return fail("setup failed", hr);
+    g_hs.inc = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    g_hs.dev = dev;
+    mgpu::diag::info("[MGPU][HS1] Frame Warp keeps the HUD still: ready on the neural card (needs HudLess=1).");
+    return true;
+}
+
+// Stream thread, at the KG1 point of every real frame: a frame without the
+// HUD-less copy (or in a menu) leaves no HUD to keep.
+void hs_frame_begin(bool hud_frame)
+{
+    if (hud_frame) return;
+    std::lock_guard<std::mutex> lk(g_hs_mx);
+    g_hs_valid = false;
+}
+
+// From ui_apply, the real frame's pass (set 0): hl / full in NON_PIXEL_SHADER_RESOURCE.
+void hs_make(ID3D12Device *dev, ID3D12GraphicsCommandList *cl, ID3D12Resource *hl, ID3D12Resource *full,
+             unsigned ii, UINT w, UINT h, bool menu)
+{
+    if (!mgpu::framewarp::enabled() || !mgpu::framewarp::hud_still() || ii > 1u || menu ||
+        dev == nullptr || cl == nullptr || hl == nullptr || full == nullptr)
+    {
+        std::lock_guard<std::mutex> lk(g_hs_mx);
+        g_hs_valid = false;
+        return;
+    }
+    if (!hs_build(dev)) return;
+    if (g_hs.hud == nullptr || g_hs.w != w || g_hs.h != h)
+    {
+        ID3D12Resource *nt = nullptr;
+        if (FAILED(make_tex(dev, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, &nt)) || nt == nullptr)
+        {
+            g_hs.failed = true;
+            mgpu::diag::error("[MGPU][HS1] the HUD texture could not be made - the HUD moves with Frame Warp as before.");
+            return;
+        }
+        std::lock_guard<std::mutex> lk(g_hs_mx);
+        if (g_hs.hud != nullptr) g_hs.old.push_back(g_hs.hud);
+        g_hs.hud = nt; g_hs.w = w; g_hs.h = h; g_hs_valid = false;
+    }
+    D3D12_CPU_DESCRIPTOR_HANDLE c = g_hs.mheap->GetCPUDescriptorHandleForHeapStart();
+    c.ptr += (SIZE_T)ii * 3u * g_hs.inc;
+    D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+    sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; sv.Texture2D.MipLevels = 1;
+    sv.Format = hl->GetDesc().Format;   dev->CreateShaderResourceView(hl, &sv, c);   c.ptr += g_hs.inc;
+    sv.Format = full->GetDesc().Format; dev->CreateShaderResourceView(full, &sv, c); c.ptr += g_hs.inc;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
+    uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D; uv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    dev->CreateUnorderedAccessView(g_hs.hud, nullptr, &uv, c);
+    barrier(cl, g_hs.hud, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    ID3D12DescriptorHeap *hs[1] = { g_hs.mheap };
+    cl->SetDescriptorHeaps(1, hs);
+    cl->SetComputeRootSignature(g_hs.rs);
+    cl->SetPipelineState(g_hs.make);
+    D3D12_GPU_DESCRIPTOR_HANDLE g = g_hs.mheap->GetGPUDescriptorHandleForHeapStart();
+    g.ptr += (UINT64)ii * 3u * g_hs.inc;
+    cl->SetComputeRootDescriptorTable(0, g);
+    const UINT k[4] = { w, h, 0u, 0u };
+    cl->SetComputeRoot32BitConstants(1, 4, k, 0);
+    cl->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
+    barrier(cl, g_hs.hud, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    std::lock_guard<std::mutex> lk(g_hs_mx);
+    g_hs_valid = true;
+}
+
+// Present thread: work (UNORDERED_ACCESS) rgb += sgn * HUD.
+void hs_apply(ID3D12GraphicsCommandList *cl, float sgn)
+{
+    ID3D12DescriptorHeap *hs[1] = { g_hs.pheap };
+    cl->SetDescriptorHeaps(1, hs);
+    cl->SetComputeRootSignature(g_hs.rs);
+    cl->SetPipelineState(g_hs.apply);
+    cl->SetComputeRootDescriptorTable(0, g_hs.pheap->GetGPUDescriptorHandleForHeapStart());
+    UINT k[4] = { g_hs.ww, g_hs.wh, 0u, 0u };
+    std::memcpy(&k[2], &sgn, sizeof sgn);
+    cl->SetComputeRoot32BitConstants(1, 4, k, 0);
+    cl->Dispatch((g_hs.ww + 7u) / 8u, (g_hs.wh + 7u) / 8u, 1u);
+    D3D12_RESOURCE_BARRIER ub{};
+    ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    ub.UAV.pResource = g_hs.work;
+    cl->ResourceBarrier(1, &ub);
+}
+
+// Present thread, src (the picture, game size) in COPY_SOURCE. Returns the
+// picture with the scene warped and the HUD where it was, in COPY_SOURCE (put
+// back with hs_after), or nullptr: then nothing was recorded and the usual
+// warp runs. *warped tells whether a warp happened.
+ID3D12Resource *hs_present_impl(ID3D12Device *dev, ID3D12GraphicsCommandList *cl, ID3D12Resource *src,
+                                UINT w, UINT h, DXGI_FORMAT fmt, unsigned long long content_qpc, float fov_in)
+{
+    if (!mgpu::framewarp::enabled() || !mgpu::framewarp::hud_still() || src == nullptr) return nullptr;
+    ID3D12Resource *hud = nullptr;
+    {
+        std::lock_guard<std::mutex> lk(g_hs_mx);
+        if (g_hs_valid && g_hs.hud != nullptr && g_hs.w == w && g_hs.h == h && g_hs.dev == dev) hud = g_hs.hud;
+    }
+    // No HUD this frame (menu, no HUD-less copy): the scene and HUD are warped
+    // together, as without the setting - but here too, so Frame Warp keeps one
+    // working size while the setting is on (its shader is not rebuilt).
+    if (hud == nullptr) mgpu::framewarp::hud_still_done(false);
+    if (!hs_build(dev)) return nullptr;
+    if (g_hs.work == nullptr || g_hs.ww != w || g_hs.wh != h || g_hs.wfmt != fmt)
+    {
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT fs{};
+        fs.Format = fmt;
+        if (FAILED(dev->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &fs, sizeof fs)) ||
+            (fs.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD) == 0 ||
+            (fs.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) == 0)
+        {
+            g_hs.failed = true;
+            mgpu::diag::error("[MGPU][HS1] the picture's format cannot be edited in place on this card - the HUD moves as before.");
+            return nullptr;
+        }
+        ID3D12Resource *nt = nullptr;
+        if (FAILED(make_tex(dev, w, h, fmt, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &nt)) || nt == nullptr)
+        {
+            g_hs.failed = true;
+            mgpu::diag::error("[MGPU][HS1] the work texture could not be made - the HUD moves as before.");
+            return nullptr;
+        }
+        if (g_hs.work != nullptr) g_hs.old.push_back(g_hs.work);
+        g_hs.work = nt; g_hs.ww = w; g_hs.wh = h; g_hs.wfmt = fmt;
+    }
+    if (hud != nullptr && (g_hs.pview_hud != hud || g_hs.pview_work != g_hs.work))
+    {
+        D3D12_CPU_DESCRIPTOR_HANDLE c = g_hs.pheap->GetCPUDescriptorHandleForHeapStart();
+        D3D12_SHADER_RESOURCE_VIEW_DESC sv{};
+        sv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        sv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D; sv.Texture2D.MipLevels = 1;
+        sv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        dev->CreateShaderResourceView(hud, &sv, c); c.ptr += g_hs.inc;
+        dev->CreateShaderResourceView(hud, &sv, c); c.ptr += g_hs.inc;   // t1, unused
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uv{};
+        uv.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D; uv.Format = fmt;
+        dev->CreateUnorderedAccessView(g_hs.work, nullptr, &uv, c);
+        g_hs.pview_hud = hud; g_hs.pview_work = g_hs.work;
+    }
+    // 1. the scene: the picture with the HUD taken off
+    barrier(cl, g_hs.work, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+    cl->CopyResource(g_hs.work, src);
+    barrier(cl, g_hs.work, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if (hud != nullptr) hs_apply(cl, -1.0f);
+    // 2. warp the scene: NVIDIA's (into its own texture) or the mod's (in place)
+    bool warped = false;
+    ID3D12Resource *res = g_hs.work;
+    barrier(cl, g_hs.work, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    bool skip_own = false;
+    ID3D12Resource *nv = (mgpu::framewarp::engine() == 1)
+        ? ne_warp_impl(dev, cl, g_hs.work, w, h, fmt, content_qpc, fov_in, &skip_own) : nullptr;
+    if (nv != nullptr)
+    {
+        // NVIDIA's picture back into work (so one texture carries on)
+        barrier(cl, g_hs.work, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        cl->CopyResource(g_hs.work, nv);
+        ne_after_impl(cl);
+        warped = true;
+    }
+    else
+    {
+        barrier(cl, g_hs.work, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+        if (!skip_own)
+            warped = mgpu::framewarp::apply(dev, cl, g_hs.work, w, h, fmt, content_qpc, fov_in);
+    }
+    // 3. the HUD back on top, where it was
+    barrier(cl, g_hs.work, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    if (hud != nullptr) hs_apply(cl, 1.0f);
+    barrier(cl, g_hs.work, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    if (warped && hud != nullptr) mgpu::framewarp::hud_still_done(true);
+    return res;
+}
+
+void hs_after_impl(ID3D12GraphicsCommandList *cl)
+{
+    if (g_hs.work != nullptr)
+        barrier(cl, g_hs.work, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+}
+
+// From stream_release, beside ne_release (the present thread is drained there
+// the same way it is for nr_final).
+void hs_release()
+{
+    std::lock_guard<std::mutex> lk(g_hs_mx);
+    g_hs_valid = false;
+    if (g_hs.hud != nullptr)  { g_hs.hud->Release();  g_hs.hud = nullptr; }
+    if (g_hs.work != nullptr) { g_hs.work->Release(); g_hs.work = nullptr; }
+    for (ID3D12Resource *o : g_hs.old) o->Release();
+    g_hs.old.clear();
+    if (g_hs.mheap != nullptr) { g_hs.mheap->Release(); g_hs.mheap = nullptr; }
+    if (g_hs.pheap != nullptr) { g_hs.pheap->Release(); g_hs.pheap = nullptr; }
+    if (g_hs.make != nullptr)  { g_hs.make->Release();  g_hs.make = nullptr; }
+    if (g_hs.apply != nullptr) { g_hs.apply->Release(); g_hs.apply = nullptr; }
+    if (g_hs.rs != nullptr)    { g_hs.rs->Release();    g_hs.rs = nullptr; }
+    g_hs.pview_hud = g_hs.pview_work = nullptr;
+    g_hs.dev = nullptr; g_hs.w = g_hs.h = g_hs.ww = g_hs.wh = 0; g_hs.wfmt = DXGI_FORMAT_UNKNOWN; g_hs.failed = false;
+}
 
 
 static bool fsr_load_dll(char *where, size_t where_n)
@@ -15094,7 +16397,7 @@ static bool fd_build(stream_state &s, ID3D12Device *dev)
         hr = dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&s.fd_heap));
     }
     for (unsigned i = 0; i < 2 && SUCCEEDED(hr); ++i)
-        hr = make_tex(dev, s.mvec_w, s.mvec_h, DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        hr = make_tex(dev, fgmv_w(s), fgmv_h(s), DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, &s.fd_depth[i]);
     if (FAILED(hr))
     {
@@ -15116,7 +16419,7 @@ static bool fd_build(stream_state &s, ID3D12Device *dev)
     }
     s.fd_on = true;
     snprintf(line, sizeof line, "[MGPU][FD1] depth %ux%u is resampled to the motion vectors' %ux%u for AMD frame "
-             "generation, which needs both at one size.", s.depth_w, s.depth_h, s.mvec_w, s.mvec_h);
+             "generation, which needs both at one size.", s.depth_w, s.depth_h, fgmv_w(s), fgmv_h(s));
     mgpu::diag::warn(line);
     return true;
 }
@@ -15141,9 +16444,9 @@ static ID3D12Resource *fd_depth_for(stream_state &s, ID3D12GraphicsCommandList *
     D3D12_GPU_DESCRIPTOR_HANDLE gh = s.fd_heap->GetGPUDescriptorHandleForHeapStart();
     gh.ptr += (UINT64)(ii * 2u) * s.fd_inc;
     cl->SetComputeRootDescriptorTable(0, gh);
-    const UINT c[4] = { s.depth_w, s.depth_h, s.mvec_w, s.mvec_h };
+    const UINT c[4] = { s.depth_w, s.depth_h, fgmv_w(s), fgmv_h(s) };
     cl->SetComputeRoot32BitConstants(1, 4, c, 0);
-    cl->Dispatch((s.mvec_w + 7u) / 8u, (s.mvec_h + 7u) / 8u, 1u);
+    cl->Dispatch((fgmv_w(s) + 7u) / 8u, (fgmv_h(s) + 7u) / 8u, 1u);
     barrier(cl, s.fd_depth[ii], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     return s.fd_depth[ii];
 }
@@ -15176,17 +16479,17 @@ static bool fsr_create(stream_state &s, ID3D12Device *dev, const D3D12_RESOURCE_
         return false;
     }
 
-    if ((s.depth_w != s.mvec_w || s.depth_h != s.mvec_h) && !fd_build(s, dev))   // FD1
+    if ((s.depth_w != fgmv_w(s) || s.depth_h != fgmv_h(s)) && !fd_build(s, dev))   // FD1
     {
         snprintf(line, sizeof line,
                  "[MGPU][FSR] depth is %ux%u but the motion vectors are %ux%u. AMD frame "
                  "generation needs both at one size, and the depth could not be resampled. "
                  "Falling back to BUILT-IN frame generation (FrameGen=1) for this run.",
-                 s.depth_w, s.depth_h, s.mvec_w, s.mvec_h);
+                 s.depth_w, s.depth_h, fgmv_w(s), fgmv_h(s));
         mgpu::diag::error(line);
         return false;
     }
-    if (s.mvec_w == 0u || s.mvec_h == 0u || out_desc.Width == 0 || out_desc.Height == 0 ||
+    if (fgmv_w(s) == 0u || fgmv_h(s) == 0u || out_desc.Width == 0 || out_desc.Height == 0 ||
         ffxApiGetSurfaceFormatDX12(out_desc.Format) == FFX_API_SURFACE_FORMAT_UNKNOWN)
     {
         mgpu::diag::error("[MGPU][FSR] the NR output format or the vector extent is not one "
@@ -15211,9 +16514,9 @@ static bool fsr_create(stream_state &s, ID3D12Device *dev, const D3D12_RESOURCE_
         cd.flags |= FFX_FRAMEGENERATION_ENABLE_HIGH_DYNAMIC_RANGE;
     cd.displaySize.width  = (uint32_t)out_desc.Width;
     cd.displaySize.height = (uint32_t)out_desc.Height;
-    cd.maxRenderSize.width  = s.mvec_w;
-    cd.maxRenderSize.height = s.mvec_h;
-    if (s.mvec_w == (unsigned)out_desc.Width && s.mvec_h == out_desc.Height)
+    cd.maxRenderSize.width  = fgmv_w(s);
+    cd.maxRenderSize.height = fgmv_h(s);
+    if (fgmv_w(s) == (unsigned)out_desc.Width && fgmv_h(s) == out_desc.Height)
         cd.flags |= FFX_FRAMEGENERATION_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS;
     cd.backBufferFormat = ffxApiGetSurfaceFormatDX12(out_desc.Format);
 
@@ -15321,7 +16624,7 @@ static bool fsr_create(stream_state &s, ID3D12Device *dev, const D3D12_RESOURCE_
              "%.3f m/unit, transfer %s. No AMD swapchain: the mod's present thread paces the frames. AMD's "
              "licence for the DLL ships beside it as LICENSE-AMD-FSR.txt.",
              (pv.versionName != nullptr) ? pv.versionName : "unknown", where,
-             (unsigned long long)out_desc.Width, out_desc.Height, s.mvec_w, s.mvec_h,
+             (unsigned long long)out_desc.Width, out_desc.Height, fgmv_w(s), fgmv_h(s),
              (cd.flags & FFX_FRAMEGENERATION_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS) ? " (display res)" : "",
              s.depth_inverted ? "reverse-Z infinite" : "standard",
              s.fsr_fov_h, s.fsr_near, s.fsr_far, s.fsr_units_m,
@@ -15506,8 +16809,8 @@ static ffxReturnCode_t fsr_run(stream_state &s, ID3D12GraphicsCommandList *cl, u
         pr.frameID = fid;
         pr.flags = FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY;
         pr.commandList = cl;
-        pr.renderSize.width = s.mvec_w;
-        pr.renderSize.height = s.mvec_h;
+        pr.renderSize.width = fgmv_w(s);
+        pr.renderSize.height = fgmv_h(s);
         pr.jitterOffset.x = 0.0f; pr.jitterOffset.y = 0.0f;   // the game's vectors are unjittered
         // Same contract as DLSS: pixels, current -> previous. Scaled by the
         // game frames between this NR frame and the last one, as NR is
@@ -15521,7 +16824,7 @@ static ffxReturnCode_t fsr_run(stream_state &s, ID3D12GraphicsCommandList *cl, u
         pr.cameraFovAngleVertical = vfov;
         pr.viewSpaceToMetersFactor = s.fsr_units_m;
         pr.depth = ffxApiGetResourceDX12(fd_depth_for(s, cl, ii), FFX_API_RESOURCE_STATE_COMPUTE_READ);   // FD1
-        pr.motionVectors = ffxApiGetResourceDX12(s.tex_mvec_r[ii], FFX_API_RESOURCE_STATE_COMPUTE_READ);
+        pr.motionVectors = ffxApiGetResourceDX12(fgmv_res(s, ii), FFX_API_RESOURCE_STATE_COMPUTE_READ);
         rc = f.dispatch(&ctx, &pr.header);
     }
     if (rc == FFX_API_RETURN_OK)
@@ -16128,6 +17431,10 @@ static bool g0_stage_release(stream_state &s, bool game_q_done)
         vfg_list_release(sf_keep);
         if (!sf_keep) fsr_destroy(s);   // FSR1: the AMD context goes before the resources it saw
         if (!sf_keep) dgp_release();    // DGP1: the probe's feature and textures, same point
+        if (!sf_keep) lwp_release();    // LWP1 (LR176): the Frame Warp probe, same point
+        if (!sf_keep) kg_release();     // KG1 (LR177): Frame Warp's depth nearness, same point
+        if (!sf_keep) ne_release();     // NE1 (LR179): NVIDIA Frame Warp engine textures, same point
+        if (!sf_keep) hs_release();     // HS1 (LR180): Frame Warp's HUD layer, same point
         if (s.fsr_out != nullptr) { if (!sf_keep) s.fsr_out->Release(); s.fsr_out = nullptr; }
         if (s.fsrb_q != nullptr) { if (!sf_keep) s.fsrb_q->Release(); s.fsrb_q = nullptr; }   // AC3
         if (s.fsrb_t != nullptr) { if (!sf_keep) s.fsrb_t->Release(); s.fsrb_t = nullptr; }
@@ -16147,6 +17454,7 @@ static bool g0_stage_release(stream_state &s, bool game_q_done)
         if (s.mvec_up != nullptr && s.mvec_cpu != nullptr) { s.mvec_up->Unmap(0, nullptr); }
         s.mvec_cpu = nullptr;
         if (s.mvec_up  != nullptr) { if (!sf_keep) s.mvec_up->Release();  s.mvec_up = nullptr; }
+        mgpu::flowest::release(sf_keep);   // OF1 (LR187): before tex_mvec, which it writes
         if (s.tex_mvec != nullptr) { if (!sf_keep) s.tex_mvec->Release(); s.tex_mvec = nullptr; }
         // R78: the mode-3 pair, released the same way tex_depth is.
         for (unsigned mi = 0; mi < 2; ++mi)
@@ -17027,7 +18335,7 @@ namespace
                  "%ux%u, depth %ux%u, MV sign %s. One generated frame per NR frame, shown by a "
                  "separate present thread half an interval before the real one, so the NR loop "
                  "never waits for it (FG2). HUD: GENERATED line (%s).",
-                 (unsigned long long)rd.Width, rd.Height, (int)rd.Format, s.mvec_w, s.mvec_h,
+                 (unsigned long long)rd.Width, rd.Height, (int)rd.Format, fgmv_w(s), fgmv_h(s),
                  s.depth_w, s.depth_h, s.fg_invert ? "INVERTED (FGInvertMV=1)" : "as NR",
                  mgpu::hotkeys::name_now(mgpu::hotkeys::A_FPS_HUD));   // HK15
         mgpu::diag::info(line);
@@ -17350,6 +18658,10 @@ namespace
         cl->SetComputeRootUnorderedAccessView(3, (s.ui_tiles != nullptr) ? s.ui_tiles->GetGPUVirtualAddress()
                                                                          : s.ui_cnt->GetGPUVirtualAddress());
         cl->Dispatch(tw, th, 1);
+        // HS1 (LR180): the real frame's HUD, kept for Frame Warp's "Keep HUD still".
+        // Same inputs, same list; it sets its own pipeline, so it goes after this
+        // pass's dispatch (its root bindings are not used again below).
+        if (set == 0u) hs_make(dev, cl, hl, full, ii, (UINT)dd.Width, dd.Height, s.ui_menu);
         D3D12_RESOURCE_BARRIER ub[2] = {};
         ub[0].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
         ub[0].UAV.pResource = dst;
@@ -17750,8 +19062,8 @@ namespace
         dev->CreateShaderResourceView(prev, &sv, h); h.ptr += s.fg_inc;
         sv.Format = cd.Format;
         dev->CreateShaderResourceView(curr, &sv, h); h.ptr += s.fg_inc;
-        sv.Format = (DXGI_FORMAT)s.mvec_format;
-        dev->CreateShaderResourceView(s.tex_mvec_r[ii], &sv, h); h.ptr += s.fg_inc;
+        sv.Format = (DXGI_FORMAT)fgmv_fmt(s);
+        dev->CreateShaderResourceView(fgmv_res(s, ii), &sv, h); h.ptr += s.fg_inc;
         sv.Format = depth_ok ? s.tex_depth[ii]->GetDesc().Format : DXGI_FORMAT_R32_FLOAT;
         dev->CreateShaderResourceView(depth_ok ? s.tex_depth[ii] : nullptr, &sv, h);
         h.ptr += s.fg_inc;
@@ -17788,7 +19100,7 @@ namespace
         if (!s.fg_mask_valid) flags |= 32u;      // FG4: the mask read side is not written yet
         UINT c[10];
         c[0] = (UINT)cd.Width; c[1] = (UINT)cd.Height;
-        c[2] = s.mvec_w; c[3] = s.mvec_h;
+        c[2] = fgmv_w(s); c[3] = fgmv_h(s);
         c[4] = depth_ok ? s.depth_w : 1u; c[5] = depth_ok ? s.depth_h : 1u;
         memcpy(&c[6], &sx, 4); memcpy(&c[7], &sy, 4); memcpy(&c[8], &tm, 4);
         c[9] = flags;
@@ -19459,8 +20771,15 @@ namespace
         // allocation would stall the first time it was turned on.
         if (SUCCEEDED(h))
             h = make_tex(ndev, s.width, s.height, DXGI_FORMAT_R32G32_FLOAT,
-                         D3D12_RESOURCE_FLAG_NONE,
+                         // OF1 (LR187): the estimator writes it from a shader. Every
+                         // other mode keeps the texture exactly as before.
+                         // LR200 (MF1): also when MVec=3 may fall back to the estimator.
+                         (s.mvec_mode == 2 || (s.mvec_mode == 3 && s.mvec_fb != 0))
+                             ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE,
                          D3D12_RESOURCE_STATE_COPY_DEST, &s.tex_mvec);
+        // OF1 (LR188): build the estimator's shaders in the background now, so the
+        // first frames never wait for them (LR187 compiled on the first frame: ~1 s).
+        if (SUCCEEDED(h) && s.mvec_mode == 2) mgpu::flowest::prepare(ndev);
         if (SUCCEEDED(h))
         {
             const D3D12_RESOURCE_DESC md = s.tex_mvec->GetDesc();
@@ -19572,7 +20891,8 @@ namespace
                      "field - two of the four buffers Streamline registers as required. Grep "
                      "P9.0 across titles for the format table.",
                      exe, s.width, s.height, (int)s.format, (int)nrfmt, (int)infmt, bits,
-                     (s.mvec_mode == 0) ? "no" : "synthetic");
+                     (s.mvec_mode == 0) ? "no" : (s.mvec_mode == 2) ? "estimated (OF1)"
+                     : (s.mvec_mode == 3) ? "the game's own" : "synthetic");
             mgpu::diag::info(line);
         }
         if (FAILED(h))
@@ -19692,6 +21012,7 @@ namespace
                          (fq.QuadPart > 0) ? ((double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)fq.QuadPart) : 0.0);
                 mgpu::diag::info(line);
                 if (i == 0) mgpu::archspoof::report();   // AS1
+                if (i == 0) mgpu::early_dev::on_nr_create((unsigned)r, ndev);   // ED1 (LR183)
                 if (r != NVSDK_NGX_Result_Success || s.nr_handle[i] == nullptr) break;
             }
             // Survived NGX. Whether the RESULT was a success does not matter
@@ -22731,6 +24052,27 @@ int hud_status_lines(char (*out)[48], int max)
     if (capl[0] != '\0' && c < max) memcpy(out[c++], capl, 48);
     return c;
 }
+
+// KG1 (LR177): declared beside present_screen_state; defined out here, where
+// only mgpu::gpu1 is open, so the linker finds it (LR177 first build: LNK2019).
+bool kg_present_depth(ID3D12Resource **tex, unsigned *w, unsigned *h)
+{
+    return kg_present_depth_impl(tex, w, h);
+}
+// NE1 (LR179): the same arrangement for NVIDIA's Frame Warp engine.
+ID3D12Resource *ne_warp(ID3D12Device *dev, ID3D12GraphicsCommandList *cl, ID3D12Resource *src,
+                        UINT w, UINT h, DXGI_FORMAT fmt, unsigned long long content_qpc, float fov_in, bool *skip_own)
+{
+    return ne_warp_impl(dev, cl, src, w, h, fmt, content_qpc, fov_in, skip_own);
+}
+void ne_after(ID3D12GraphicsCommandList *cl) { ne_after_impl(cl); }
+// HS1 (LR180): the same arrangement for keeping the HUD still.
+ID3D12Resource *hs_present(ID3D12Device *dev, ID3D12GraphicsCommandList *cl, ID3D12Resource *src,
+                           UINT w, UINT h, DXGI_FORMAT fmt, unsigned long long content_qpc, float fov_in)
+{
+    return hs_present_impl(dev, cl, src, w, h, fmt, content_qpc, fov_in);
+}
+void hs_after(ID3D12GraphicsCommandList *cl) { hs_after_impl(cl); }
 
 void present_screen_state(int &st_out, const char *&l1, const char *&l2)
 {
@@ -26949,17 +28291,32 @@ void stream_request()
     // 38.6 s, TR-11). The arm HOLDS for vectors as on D3D12, bounded by MVecHold
     // frames; the degrade, with the R227 line, happens in the hold itself.
     s.mvec_hold = ini_read_mvec_hold();
-    if (s.mvec_mode == 2)
-    {
-        mgpu::diag::warn("[MGPU][P8.0] MVec=estimated requested, but this build has no flow "
-                         "estimator (that is P8.1). Falling back to OFF. Use MVec=1 for the "
-                         "synthetic control field.");
-        s.mvec_mode = 0;
-    }
+    if (s.mvec_mode == 2)   // OF1 (LR187): the estimator exists now (flow_est.cpp)
+        mgpu::diag::info("[MGPU][OF1] MVec=estimated: motion vectors are estimated from the picture on the neural "
+                         "card (experimental). The game's own vectors are not used in this mode.");
+    // OF1 (LR190): MVecEstFG=1 - frame generation reads the estimated vectors too.
+    s.mvec_est_fg = (s.mvec_mode == 2) && ini_read_flag("MVecEstFG");
+    s.fg_est_frames = 0;
+    if (s.mvec_est_fg)
+        mgpu::diag::info("[MGPU][OF1] MVecEstFG=1: frame generation uses the estimated vectors (output size, pixels, "
+                         "scale 1, not multiplied by skipped game frames). Experimental: compare against MVec=3 in a "
+                         "game that has its own vectors.");
+    else if (s.mvec_mode != 2 && ini_read_flag("MVecEstFG"))
+        mgpu::diag::info("[MGPU][OF1] MVecEstFG=1 is set but MVec is not 'estimated' - it does nothing in this run.");
     s.mvec_dx      = ini_read_named_float("MVecDX", 0.0f);
     s.mvec_dy      = ini_read_named_float("MVecDY", 0.0f);
     s.mvec_scale_x = ini_read_named_float("MVecScaleX", 1.0f);
     s.mvec_scale_y = ini_read_named_float("MVecScaleY", 1.0f);
+    if (s.mvec_mode == 2 && (s.mvec_scale_x != 1.0f || s.mvec_scale_y != 1.0f))
+    {
+        // OF1 (LR190): estimated vectors are in output pixels by construction;
+        // a scale meant for a game's own vectors would only distort them.
+        char ol[200];
+        snprintf(ol, sizeof ol, "[MGPU][OF1] MVecScaleX/Y=%.3f/%.3f ignored with MVec=estimated - its vectors are "
+                 "already in pixels (scale 1).", (double)s.mvec_scale_x, (double)s.mvec_scale_y);
+        mgpu::diag::info(ol);
+        s.mvec_scale_x = s.mvec_scale_y = 1.0f;
+    }
     s.mvec_dirty   = true;
     {
         const int cqm = ini_read_copy_queue();
@@ -27068,6 +28425,7 @@ void stream_request()
             s.rs_room       = (unsigned)ini_read_sr_int("ResizeRoom", 1, 0, 1); // LR1
             s.fg_on         = (unsigned)ini_read_sr_int("FrameGen", 0, 0, 5);    // FG1: 2 = motion view, 3 = AMD FSR 3, 4 = NVIDIA DLSS FG, 5 = NVIDIA VFG
             vfg_read_ini(s.fg_on);                                                // LR138 (VF1/VF2)
+            mvec_fallback_read(s);                                                // LR200 (MF1): after VFG's paths are known
 #ifdef MGPU_PRODUCTION
             if (s.fg_on == 2u) s.fg_on = 1u;   // MV1: no motion view in the release build (FrameGen=2 left in an old mgpu.ini)
 #endif
@@ -30352,15 +31710,15 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
             g_mvec_tap_live.store(0, std::memory_order_relaxed);
             learnable = false;
             (void)ui_ini_write("MVecLearned", 99);
-            char gl[560];
+            const char *fbw = mvec_fallback_apply(s);   // LR200 (MF1): was s.mvec_mode = 1
+            char gl[700];
             snprintf(gl, sizeof gl,
                      "[MGPU][LEARN2] the first-launch learning found no motion-vector buffer in %llu frames, and the "
-                     "game's DLSS was not seen. The picture starts now without the game's motion (MVec=1); "
+                     "game's DLSS was not seen. The picture starts now without the game's motion. %s. "
                      "MVecLearned=99 is written so the next launch starts at once. If the game has DLSS, switch it on "
                      "in the game's graphics settings: the game's own vectors are used whenever its DLSS runs.",
-                     s.mvec_arm_waits);
+                     s.mvec_arm_waits, fbw);
             mgpu::diag::warn(gl);
-            s.mvec_mode = 1;
         }
         const bool can_tap = (tap_k == 1 || tap_k == 2) || learnable;   // R277: 2 is the D3D12 tap with the common assumption
         // NG1. REPORTED 2026-11-17 (Shadow of the Tomb Raider, IN29): the
@@ -30392,20 +31750,20 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
             // no-contract title (Skyrim) never reads as 'the add-on is not
             // working'. The hold stays for a contract seen but not created yet.
             const bool no_contract = !mgpu::calibrator::game_ngx_init_seen() && !can_tap;   // R256
-            char nv[520];
+            const char *fbw = mvec_fallback_apply(s);   // LR200 (MF1): was s.mvec_mode = 1
+            char nv[700];
             if (no_contract)
                 snprintf(nv, sizeof nv,
                          "[MGPU][R227] MVec=3 requested but this title never initialised NGX (no DLSS contract, R236): "
-                         "nothing on this path can deliver real vectors, so there is no hold. Using the synthetic field "
-                         "(MVec=1) now. The picture is NR without the game's motion; that is the state, not a fault.");
+                         "nothing on this path can deliver real vectors, so there is no hold. %s now. The game's own "
+                         "motion is not available; that is the state, not a fault.", fbw);
             else
                 snprintf(nv, sizeof nv,
                          "[MGPU][R227] MVec=3 requested, the arm held %llu frame(s) for the game's vectors and none "
-                         "arrived (%s). Using the synthetic field (MVec=1) for this run. The picture is NR without the "
-                         "game's motion; that is the state, not a fault. MVecHold= in mgpu.ini sets the hold.",
-                         s.mvec_arm_waits, g_no_real_vectors_why);
+                         "arrived (%s). %s for this run. The game's own motion is not available; that is the state, "
+                         "not a fault. MVecHold= in mgpu.ini sets the hold.",
+                         s.mvec_arm_waits, g_no_real_vectors_why, fbw);
             mgpu::diag::warn(nv);
-            s.mvec_mode = 1;
         }
         if (s.mvec_mode == 3 && (mvec_handle == 0 || s.mvec_stable < STABLE_NEED))
         {
@@ -35891,7 +37249,9 @@ void stream_poll()
                 // matters is whether EvaluateFeature itself gets more expensive
                 // with MVec bound, and mark 2->3 already measures that. No new
                 // timestamp mark is needed and none is added.
-                if ((s.mvec_mode == 1 || s.mvec_mode == 2) &&
+                // OF1: MVec=estimated is recorded further down, just before the NR
+                // passes, and only on frames NR evaluates (LR188).
+                if (s.mvec_mode == 1 &&
                     s.tex_mvec != nullptr && s.mvec_cpu != nullptr &&
                     s.mvec_dirty)
                 {
@@ -36259,6 +37619,56 @@ void stream_poll()
                 }
                 else if (s.fov_base_h != 0u) { s.fov_base_h = 0u; s.fov_base_reset = true; }
 
+                // OF1 (LR187; LR188 moved here): MVec=estimated - the estimator writes
+                // tex_mvec from this frame's picture and the previous one. LR188: only
+                // on frames NR evaluates (not a reused frame, not region-only), so its
+                // "previous frame" is always the one NR saw last; and an NR reset
+                // (nr_first) starts it over too. While its shaders still build in the
+                // background it returns 0 and MVec stays unbound (see the bind sites).
+                if (s.mvec_mode == 2 && nr_run && !fv_only && s.tex_mvec != nullptr && s.tex_in[ii] != nullptr)
+                {
+                    if (s.sr_ready)
+                    {
+                        // The reduced-resolution path evaluates sr_color, not tex_in, at
+                        // another size: estimated vectors are not made for it yet.
+                        s.mvec_mode = 0;
+                        if (s.nr_params != nullptr) s.nr_params->Set("DLSSNR.MVec", (ID3D12Resource *)nullptr);
+                        mgpu::diag::warn("[MGPU][OF1] MVec=estimated does not run with the reduced-resolution "
+                                         "(SR) path yet - this run continues without motion vectors (as MVec=0).");
+                    }
+                    else
+                    {
+                        const DXGI_FORMAT inf = s.tex_in[ii]->GetDesc().Format;
+                        unsigned of_tf = 0u;
+                        if (inf == DXGI_FORMAT_R16G16B16A16_FLOAT || inf == DXGI_FORMAT_R11G11B10_FLOAT ||
+                            inf == DXGI_FORMAT_R32G32B32A32_FLOAT) of_tf = 2u;
+                        else if (s.fsr_transfer == 1u) of_tf = 1u;
+                        if (s.nr_first) mgpu::flowest::forget_previous();   // a reset frame has no usable previous one
+                        const int of_r = mgpu::flowest::record(s.ndev_b, s.nl, s.tex_in[ii], nr_linear_format(inf), of_tf,
+                                                               s.tex_mvec,
+                                                               s.mvec_in_read ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                                                                              : D3D12_RESOURCE_STATE_COPY_DEST,
+                                                               s.ts_ok ? s.ts_freq : 0ull,
+                                                               // LR193: this frame's depth, when it arrived (it is in
+                                                               // NON_PIXEL_SHADER_RESOURCE since the unpack above)
+                                                               depth_here ? s.tex_depth[ii] : nullptr,
+                                                               s.depth_inverted != 0);
+                        if (of_r > 0)
+                        {
+                            s.mvec_in_read = true;
+                            ++s.mvec_fills;
+                        }
+                        else if (of_r < 0)
+                        {
+                            s.mvec_mode = 0;   // the bind sites then leave DLSSNR.MVec unbound
+                            if (s.nr_params != nullptr) s.nr_params->Set("DLSSNR.MVec", (ID3D12Resource *)nullptr);
+                            mgpu::diag::warn("[MGPU][OF1] MVec=estimated could not start (see the line above) - this run "
+                                             "continues without motion vectors (as MVec=0).");
+                        }
+                        // of_r == 0: still building - tex_mvec untouched, mvec_in_read still false
+                    }
+                }
+
                 bool final_pass_ok = false;
                 bool tc_nr_reset = false;   // TC1: NR reset its own history this frame
                 for (unsigned pi = 0; nr_run && !fv_only && pi < np; ++pi)   // NO1; NE1: not on a reused frame; LR112: not region only; LR113: np
@@ -36365,13 +37775,15 @@ void stream_poll()
                         s.nr_params->Set("DLSSNR.MVec", (ID3D12Resource *)nullptr);
                         if (pi == 0) ++s.mvec_skipped;
                     }
+                    else if (s.mvec_mode == 2 && !s.mvec_in_read)   // OF1 (LR188): not written yet (still building)
+                        s.nr_params->Set("DLSSNR.MVec", (ID3D12Resource *)nullptr);
                     else if (s.mvec_mode != 0 && s.tex_mvec != nullptr)
                     {
                         s.nr_params->Set("DLSSNR.MVec", s.tex_mvec);
-                        mgpu::calibrator::override_scale(s.mvec_scale_x, s.mvec_scale_y);   // R105
+                        if (s.mvec_mode != 2) mgpu::calibrator::override_scale(s.mvec_scale_x, s.mvec_scale_y);   // R105; LR190: not for estimated vectors
                         s.nr_params->Set("DLSSNR.MVecScaleX", s.mvec_scale_x);
                         s.nr_params->Set("DLSSNR.MVecScaleY", s.mvec_scale_y);
-                        mgpu::calibrator::apply_jitter_offset(s.nr_params, s.mvec_scale_x, s.mvec_scale_y);   // R104
+                        if (s.mvec_mode != 2) mgpu::calibrator::apply_jitter_offset(s.nr_params, s.mvec_scale_x, s.mvec_scale_y);   // R104
                         s.nr_params->Set("DLSSNR.MVecSubrectBaseX", 0u);
                         s.nr_params->Set("DLSSNR.MVecSubrectBaseY", 0u);
                         s.nr_params->Set("DLSSNR.MVecSubrectWidth",  (unsigned int)s.width);
@@ -36713,13 +38125,15 @@ void stream_poll()
                         }
                         else if (s.mvec_mode == 3)
                             s.nr_params->Set("DLSSNR.MVec", (ID3D12Resource *)nullptr);
+                        else if (s.mvec_mode == 2 && !s.mvec_in_read)   // OF1 (LR188): not written yet
+                            s.nr_params->Set("DLSSNR.MVec", (ID3D12Resource *)nullptr);
                         else if (s.mvec_mode != 0 && s.tex_mvec != nullptr)
                         {
                             s.nr_params->Set("DLSSNR.MVec", s.tex_mvec);
-                            mgpu::calibrator::override_scale(s.mvec_scale_x, s.mvec_scale_y);
+                            if (s.mvec_mode != 2) mgpu::calibrator::override_scale(s.mvec_scale_x, s.mvec_scale_y);   // LR190
                             s.nr_params->Set("DLSSNR.MVecScaleX", s.mvec_scale_x);
                             s.nr_params->Set("DLSSNR.MVecScaleY", s.mvec_scale_y);
-                            mgpu::calibrator::apply_jitter_offset(s.nr_params, s.mvec_scale_x, s.mvec_scale_y);
+                            if (s.mvec_mode != 2) mgpu::calibrator::apply_jitter_offset(s.nr_params, s.mvec_scale_x, s.mvec_scale_y);
                         }
                         if (s.depth_mode == 1 && s.tex_depth[ii] != nullptr && fr_depth)
                         {
@@ -37269,6 +38683,11 @@ void stream_poll()
                 // 1.0 returns before any GPU work.
                 if (final_pass_ok && !s.profile && s.nr_final != nullptr)
                     (void)cs_apply(s, s.nl, s.nr_final, ii);
+                // OF1 (LR187): MVecEstView=1 paints the estimated motion over the
+                // output (nr_final is in UNORDERED_ACCESS here, as for CS1).
+                if (final_pass_ok && !s.profile && s.nr_final != nullptr && s.mvec_mode == 2 &&
+                    mgpu::flowest::view_wanted())
+                    mgpu::flowest::draw_view(s.nl, s.nr_final);
 
                 // TC1: temporal stabilisation (TemporalStab, off by default -
                 // then one relaxed load). Here, on the REAL frame's list, after
@@ -37342,6 +38761,14 @@ void stream_poll()
                               s.mvec_mode == 3 && s.tex_mvec_r[ii] != nullptr && s.mvec_bytes2 != 0 && fr_mvec,
                               s.depth_mode != 0 && s.tex_depth[ii] != nullptr && fr_depth,
                               mv_el, f);
+                // LWP1 (LR176): the NVIDIA Frame Warp probe (LatewarpProbe=1 only), same picture and states.
+                if (final_pass_ok && !s.profile && s.present_mode == 0)
+                    lwp_frame(s, s.nl, ii, s.nr_final,
+                              s.depth_mode != 0 && s.tex_depth[ii] != nullptr && fr_depth, f);
+                // KG1 (LR177): depth nearness for Frame Warp's steady gun (FrameWarpKeepGun=1 only).
+                if (final_pass_ok && !s.profile)
+                    kg_frame(s, s.nl, ii, s.depth_mode != 0 && s.tex_depth[ii] != nullptr && fr_depth);
+                hs_frame_begin(fr_hud && final_pass_ok && !s.profile);   // HS1 (LR180): no HUD-less copy, no HUD to keep
                 // FG1: the in-between frame, while this frame's vectors and
                 // depth are still readable. Only when the final pass wrote.
                 // LR156-psc9 (HC1): end the first package here - everything that reads tex_ui
@@ -37417,11 +38844,16 @@ void stream_poll()
                     // NB1: the frame generation stage, whichever generator - for
                     // NVIDIA this is its own evaluate(s) plus the composition.
                     if (s.gb_heap != nullptr) { s.nl->EndQuery(s.gb_heap, D3D12_QUERY_TYPE_TIMESTAMP, 6); s.gb_x_marked |= 2u; }
+                    // OF1 (LR190): estimated vectors span exactly this NR frame
+                    // pair, so they are never scaled by the game frames between.
+                    const bool fg_est_ok = fgmv_est(s) && s.mvec_in_read && s.tex_mvec != nullptr;
                     ui_done = fg_record(s, s.nl, ii,
-                              s.mvec_mode == 3 && s.tex_mvec_r[ii] != nullptr &&
-                                  s.mvec_bytes2 != 0 && fr_mvec,
+                              (s.mvec_mode == 3 && s.tex_mvec_r[ii] != nullptr &&
+                                  s.mvec_bytes2 != 0 && fr_mvec) || fg_est_ok,
                               s.depth_mode != 0 && s.tex_depth[ii] != nullptr && fr_depth,
-                              mv_el, f, fr_hud);
+                              fgmv_est(s) ? 1.0f : mv_el, f, fr_hud);
+                    if (fg_est_ok && ++s.fg_est_frames == 1ull)
+                        mgpu::diag::info("[MGPU][OF1] frame generation is now using the estimated vectors (MVecEstFG=1).");
                     if (s.gb_heap != nullptr) { s.nl->EndQuery(s.gb_heap, D3D12_QUERY_TYPE_TIMESTAMP, 7); s.gb_x_marked |= 4u; }
                 }
                 else if (s.fg_on != 0u)

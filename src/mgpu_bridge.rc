@@ -33,7 +33,7 @@ BEGIN
             VALUE "FileDescription", "Atomic MGPU Bridge - ReShade add-on (" MGPU_SOURCE_TAG ", " MGPU_RC_FLAVOUR ")"
             VALUE "FileVersion", MGPU_FILEVER_STR
             VALUE "InternalName", "mgpu_bridge"
-            VALUE "OriginalFilename", "mgpu_bridge.addon64"
+            VALUE "OriginalFilename", "nvngx.dll_mgpu_bridge.addon64"
             VALUE "ProductName", "Atomic MGPU Bridge"
             VALUE "ProductVersion", MGPU_VERSION_STR " " MGPU_SOURCE_TAG " " MGPU_RC_FLAVOUR
             VALUE "LegalCopyright", "MIT licence - a fork of MGPU Bridge by Marcelo Guibout"

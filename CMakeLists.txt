@@ -1,6 +1,7 @@
 # MGPU Bridge - Cross-Adapter Bridge, Milestone 0 (Gate P0)
 #
-# Target: mgpu_bridge.addon64  (a ReShade 64-bit add-on, API 20)
+# Target: nvngx.dll_mgpu_bridge.addon64  (a ReShade 64-bit add-on, API 20)
+# LR179: built under its deployed name - no rename after building.
 #
 # The .addon64 extension REPLACES .dll - the output is NOT
 # mgpu_bridge.addon64.dll. ReShade loads *.addon64 files; a file with the
@@ -106,6 +107,10 @@ add_library(mgpu_bridge SHARED
     src/gamepresent.cpp
     src/tray.cpp
     src/crashlog.cpp
+    # ED1 (LR183): the early neural device (EarlyNeuralDevice=auto|0|1).
+    src/early_dev.cpp
+    # OF1 (LR187): MVec=estimated, motion estimated from colour on the neural card.
+    src/flow_est.cpp
     # SH1: a one-time report of how Steam's overlay hooks Present.
     src/steam_hooks.cpp
     src/scaler.cpp
@@ -168,11 +173,14 @@ endif()
 
 set_target_properties(mgpu_bridge PROPERTIES
     PREFIX ""
+    # LR179: the deployed name straight from the build (it was renamed by hand
+    # or by CI). The name must contain "nvngx.dll" - see ARCHITECTURE.md.
+    OUTPUT_NAME "nvngx.dll_mgpu_bridge"
     SUFFIX ".addon64"
     # $<1:...> suppresses the per-configuration subdirectory that
     # multi-config generators (including "Visual Studio 17 2022", which
     # CI uses) would otherwise append to RUNTIME_OUTPUT_DIRECTORY: the
-    # output is build/mgpu_bridge.addon64, not build/Release/...
+    # output is build/nvngx.dll_mgpu_bridge.addon64, not build/Release/...
     # CI locates the artifact by name regardless; this makes the stated
     # path true.
     RUNTIME_OUTPUT_DIRECTORY "$<1:${CMAKE_BINARY_DIR}>"
@@ -245,6 +253,14 @@ if(MGPU_BUILD_TESTS)
     )
     add_test(NAME mgpu_adapter_selection_test
              COMMAND mgpu_adapter_selection_test)
+    # ED1 (LR183): early neural device decisions (portable).
+    add_executable(mgpu_early_dev_logic_test tests/early_dev_logic_test.cpp)
+    target_include_directories(mgpu_early_dev_logic_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_early_dev_logic_test COMMAND mgpu_early_dev_logic_test)
+    # OF1 (LR188): the motion estimator's CPU twin on synthetic frames.
+    add_executable(mgpu_flow_ref_test tests/flow_ref_test.cpp)
+    target_include_directories(mgpu_flow_ref_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_flow_ref_test COMMAND mgpu_flow_ref_test)
     # SO2: the Steam overlay guard's decisions (portable; also builds with g++/clang).
     add_executable(mgpu_steam_guard_test tests/steam_guard_test.cpp)
     target_include_directories(mgpu_steam_guard_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
