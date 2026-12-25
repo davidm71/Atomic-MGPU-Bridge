@@ -1,28 +1,23 @@
 // ---------------------------------------------------------------------------
-// archspoof.cpp - AS1: let the DLSS-NR runtime create on RTX 20/30/40 cards.
+// nr_compat.cpp - NC1: NR runtime compatibility for RTX 20/30/40 neural cards.
 //
-// REPORTED 2026-11-19 (an RTX 4090 neural card, IN46): every setup step of
-// DLSS-NR succeeded and CreateFeature(Reserved18) failed, with the same
-// modified 310.9.16 nvngx_dlssnr.dll that works on an RTX 5060 Ti. Public
-// write-ups of another project that runs this runtime (its TECHNICAL.md)
-// describe why: the DLL asks NVIDIA's NvAPI for the GPU's architecture
-// (NvAPI_GPU_GetArchInfo, reached through nvapi_QueryInterface) and refuses
-// feature 18 below Blackwell ("Unsupported GPU architecture 0x%x, minimum
-// required 0x%x"), even in the builds that carry kernels for older cards.
+// The NR runtime asks NvAPI for the GPU's architecture (NvAPI_GPU_GetArchInfo,
+// reached through nvapi_QueryInterface) and declines to create its feature
+// below Blackwell. For the bridge's own NR DLL instance only, that one answer
+// is reported as Blackwell when the card is older. Nothing on disk is changed,
+// every other NvAPI call goes to NVIDIA untouched, and RTX 50 cards already
+// answer Blackwell, so nothing is changed there.
 //
-// This file is our own implementation of that idea (no code was taken):
-// only inside the NR DLL's own process view, the answer to that one question
-// is rewritten to "Blackwell" when the real card is older. Nothing on disk is
-// changed, every other NvAPI call goes to NVIDIA untouched, and on an RTX 50
-// card the real answer is already Blackwell, so nothing is rewritten.
+// Our own implementation (no third-party code), written from a public
+// description of how the runtime makes this check.
 //
 // How the NR DLL is reached: its import of GetProcAddress (the route it uses
 // to find nvapi_QueryInterface) is pointed at us, and - in case it looked
 // those up already, e.g. in its DllMain - its writable data is searched for
 // the real nvapi_QueryInterface and GetArchInfo addresses, which are
-// replaced with ours. ArchSpoof=0 in mgpu.ini turns all of this off.
+// replaced with ours. NRCompat=0 in mgpu.ini turns all of this off.
 // ---------------------------------------------------------------------------
-#include "archspoof.hpp"
+#include "nr_compat.hpp"
 #include "diag.hpp"
 
 #include <windows.h>
@@ -30,7 +25,7 @@
 #include <cstdio>
 #include <cstring>
 
-namespace mgpu::archspoof
+namespace mgpu::nrcompat
 {
 namespace
 {
@@ -47,7 +42,7 @@ pf_gpa               g_real_gpa = nullptr;
 std::atomic<unsigned> g_rewrites{0}, g_calls{0};
 std::atomic<bool>    g_said{false};
 
-int __cdecl as_arch(void *gpu, void *info)
+int __cdecl nc_arch(void *gpu, void *info)
 {
     pf_arch real = g_real_arch.load(std::memory_order_relaxed);
     const int st = real ? real(gpu, info) : -1;
@@ -64,8 +59,7 @@ int __cdecl as_arch(void *gpu, void *info)
             if (!g_said.exchange(true))
             {
                 char l[260];
-                snprintf(l, sizeof l, "[MGPU][AS1] the NR runtime asked for the GPU architecture: real 0x%X, "
-                         "answered 0x%X (Blackwell) so it will create on this card. ArchSpoof=0 turns this off.",
+                snprintf(l, sizeof l, "[MGPU][NC1] NR runtime compatibility: architecture 0x%X reported as 0x%X.",
                          was, kBlackwell2);
                 mgpu::diag::info(l);
             }
@@ -74,26 +68,26 @@ int __cdecl as_arch(void *gpu, void *info)
     return st;
 }
 
-void *__cdecl as_qi(unsigned int id)
+void *__cdecl nc_qi(unsigned int id)
 {
     pf_qi real = g_real_qi.load(std::memory_order_relaxed);
     void *p = real ? real(id) : nullptr;
     if (p != nullptr && id == kGetArchInfoId)
     {
         g_real_arch.store((pf_arch)p, std::memory_order_relaxed);
-        return (void *)&as_arch;
+        return (void *)&nc_arch;
     }
     return p;
 }
 
-FARPROC WINAPI as_gpa(HMODULE m, LPCSTR name)
+FARPROC WINAPI nc_gpa(HMODULE m, LPCSTR name)
 {
     FARPROC real = g_real_gpa ? g_real_gpa(m, name) : nullptr;
     if (real != nullptr && name != nullptr && ((ULONG_PTR)name >> 16) != 0 &&
         std::strcmp(name, "nvapi_QueryInterface") == 0)
     {
         g_real_qi.store((pf_qi)real, std::memory_order_relaxed);
-        return (FARPROC)&as_qi;
+        return (FARPROC)&nc_qi;
     }
     return real;
 }
@@ -166,16 +160,16 @@ bool ini_off()
     wchar_t *slash = wcsrchr(path, L'\\');
     if (slash == nullptr) return false;
     wcscpy_s(slash + 1, (size_t)(path + MAX_PATH * 2 - (slash + 1)), L"mgpu.ini");
-    // First "ArchSpoof=" line wins, like the rest of mgpu.ini.
+    // First "NRCompat=" line wins, like the rest of mgpu.ini.
     HANDLE f = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE) return false;
     char buf[32768] = {};
     DWORD got = 0;
     ReadFile(f, buf, sizeof buf - 1, &got, nullptr);
     CloseHandle(f);
-    for (const char *c = buf; (c = strstr(c, "ArchSpoof=")) != nullptr; c += 10)
+    for (const char *c = buf; (c = strstr(c, "NRCompat=")) != nullptr; c += 9)
         if (c == buf || c[-1] == '\n' || c[-1] == '\r')
-            return c[10] == '0';
+            return c[9] == '0';
     return false;
 }
 }   // namespace
@@ -187,7 +181,7 @@ void apply(HMODULE nr_dll, const char *site)
     if (s_done.load() == nr_dll) return;
     if (ini_off())
     {
-        mgpu::diag::info("[MGPU][AS1] ArchSpoof=0: the NR runtime sees the card's real architecture.");
+        mgpu::diag::info("[MGPU][NC1] NRCompat=0: off.");
         s_done.store(nr_dll);
         return;
     }
@@ -196,7 +190,7 @@ void apply(HMODULE nr_dll, const char *site)
     pf_qi qi = nvapi ? (pf_qi)GetProcAddress(nvapi, "nvapi_QueryInterface") : nullptr;
     if (qi == nullptr)
     {
-        mgpu::diag::warn("[MGPU][AS1] nvapi64.dll / nvapi_QueryInterface not found - architecture answer left alone.");
+        mgpu::diag::warn("[MGPU][NC1] nvapi64.dll / nvapi_QueryInterface not found - not applied.");
         return;
     }
     g_real_qi.store(qi);
@@ -204,17 +198,16 @@ void apply(HMODULE nr_dll, const char *site)
     if (arch != nullptr) g_real_arch.store((pf_arch)arch);
 
     void *gpa_orig = nullptr;
-    const unsigned slots = patch_iat(nr_dll, "GetProcAddress", (void *)&as_gpa, &gpa_orig);
+    const unsigned slots = patch_iat(nr_dll, "GetProcAddress", (void *)&nc_gpa, &gpa_orig);
     if (gpa_orig != nullptr && g_real_gpa == nullptr) g_real_gpa = (pf_gpa)gpa_orig;
     if (g_real_gpa == nullptr) g_real_gpa = &GetProcAddress;
-    const unsigned d_qi   = scan_data(nr_dll, (void *)qi, (void *)&as_qi);
-    const unsigned d_arch = scan_data(nr_dll, arch, (void *)&as_arch);
+    const unsigned d_qi   = scan_data(nr_dll, (void *)qi, (void *)&nc_qi);
+    const unsigned d_arch = scan_data(nr_dll, arch, (void *)&nc_arch);
     s_done.store(nr_dll);
 
     char l[300];
-    snprintf(l, sizeof l, "[MGPU][AS1] %s: NR runtime's architecture question routed through the bridge "
-             "(GetProcAddress import slots %u, cached nvapi_QueryInterface %u, cached GetArchInfo %u). "
-             "Older cards are reported as Blackwell to it; RTX 50 is untouched.",
+    snprintf(l, sizeof l, "[MGPU][NC1] %s: NR runtime compatibility ready "
+             "(import slots %u, cached entries %u/%u).",
              site, slots, d_qi, d_arch);
     mgpu::diag::info(l);
 }
@@ -222,8 +215,8 @@ void apply(HMODULE nr_dll, const char *site)
 void report()
 {
     char l[200];
-    snprintf(l, sizeof l, "[MGPU][AS1] GetArchInfo seen %u time(s), rewritten %u time(s).",
+    snprintf(l, sizeof l, "[MGPU][NC1] architecture queries %u, adjusted %u.",
              g_calls.load(), g_rewrites.load());
     mgpu::diag::info(l);
 }
-}   // namespace mgpu::archspoof
+}   // namespace mgpu::nrcompat

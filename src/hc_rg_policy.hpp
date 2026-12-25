@@ -104,6 +104,13 @@ inline pick choose(const ctx_view *c, unsigned n)
         if (!c[i].used) return { (int)i, true };
     return { -1, false };
 }
+// PS5 (LR244): own-window mode - is the game's window completely behind the picture, so its Present can be
+// skipped? The panel is drawn ON the picture, which stays on top. Not while the game runs at another size:
+// then the picture is up only for the panel and the game's frames are not being handed over.
+inline bool picture_covers(bool on_top, bool panel, bool skip_with_panel, bool size_differs)
+{
+    return on_top && (!panel || (skip_with_panel && !size_differs));
+}
 } // namespace gppolicy
 
 // ---------------------------------------------------------------------------
@@ -150,6 +157,114 @@ struct measured
     copy_end end;     // how the measurement ended (done when ok)
     double spread;    // % (slowest - fastest) / fastest, when ok
     double score = 0.0; // LR161: absolute cost, zero = legacy selection
+    bool unproven = false; // RG7 (LR226): uneven, but no slot was proven slow - kept
+    bool close = false; // RB3 (LR219): the slowest and the fastest slot are too close in ms to matter
+};
+
+// RB3: 3 % of a 9 ms copy is 0.27 ms, 3 % of a 0.57 ms copy is 0.02 ms - below what timing can tell apart.
+// A gap under min_us microseconds counts as even whatever its percentage. 0 = percentage only.
+inline bool gap_is_close(double fastest_ms, double slowest_ms, int min_us)
+{
+    return min_us > 0 && fastest_ms > 0.0 && slowest_ms >= fastest_ms && (slowest_ms - fastest_ms) * 1000.0 < (double)min_us;
+}
+// RB3: the two settings with an automatic value (-1): on for a ring made in the background (RingBackground=1,
+// where the game runs beside the timing), as before for a ring made on the game's thread.
+// GPU time: 0 CPU, 1 CPU + GPU in the log, 2 GPU (needs timestamps), 3 GPU where the card has them, else CPU.
+inline int gpu_time_mode(int key, bool background)
+{
+    if (key == 1 || key == 2) return key;
+    return key < 0 && background ? 3 : 0;
+}
+inline int min_gap_us(int key, bool background)
+{
+    if (key < 0) return background ? 100 : 0;
+    return key > 1000 ? 1000 : key;
+}
+
+// LR221: one slot's time from its three timed passes. A slot that is really slow (its memory) is slow in every
+// pass; a game running beside the check can only make a pass slower. So for a ring made in the background the
+// fastest pass counts; on the game's thread, where nothing runs beside it, the median as before.
+inline double slot_ms(double a, double b, double c, bool background)
+{
+    const double lo = a < b ? (a < c ? a : c) : (b < c ? b : c);
+    if (background) return lo;
+    const double hi = a > b ? (a > c ? a : c) : (b > c ? b : c);
+    return (a != lo && a != hi) ? a : (b != lo && b != hi) ? b : (c != lo && c != hi) ? c : (a == b || a == c) ? a : b;
+}
+
+// RG6 (LR225, RingRecheckConfirm=1, rings made in the background only): the slots an uneven check would blame.
+// The three passes run in the same order at a steady pace, and so does the game beside them: the same slot can meet
+// the game's copy in every pass and look slow without being slow. Those slots alone are timed again, out of step;
+// a slot whose memory is slow stays slow. Returns how many are over the limit; mark[k] says which.
+inline unsigned slow_slots(const double *ms, unsigned n, double pct, int min_us, bool *mark)
+{
+    double lo = 0.0;
+    for (unsigned k = 0; k < n; ++k) { mark[k] = false; if (ms[k] > 0.0 && (lo == 0.0 || ms[k] < lo)) lo = ms[k]; }
+    unsigned c = 0;
+    if (lo <= 0.0) return 0;
+    for (unsigned k = 0; k < n; ++k)
+        if (ms[k] > lo * (1.0 + pct / 100.0) && !gap_is_close(lo, ms[k], min_us)) { mark[k] = true; ++c; }
+    return c;
+}
+
+// RG7 (LR226): when may a ring be given up? LR225 timed a slow slot again once or twice and still blamed two good
+// rings in RoboCop: the card was busy with our own start-up and the game's loading, so most copies of ANY slot were
+// slow. A slot is now blamed only on evidence: the fastest slot is timed just before and just after it, and the
+// round counts against the slot only if both of those were at full speed. STRIKES such rounds without one
+// full-speed copy = its memory is slow. One full-speed copy clears it at any time. Neither within the time there
+// is = not proven: the ring is kept (the ring's own slot choice, ARSM, goes on watching it in play).
+class slow_proof
+{
+    static const unsigned N = 64;
+    unsigned strikes_[N] = {};
+    double pct_; int min_us_;
+public:
+    static const unsigned STRIKES = 4;
+    slow_proof(double pct, int min_us) : pct_(pct), min_us_(min_us) {}
+    bool at_speed(double ms, double best, double slack) const
+    {
+        return ms > 0.0 && (ms <= best * (1.0 + slack * pct_ / 100.0) || gap_is_close(best, ms, min_us_));
+    }
+    // One round for slot k. True: proven slow.
+    bool round(unsigned k, double before, double slot, double after, double best)
+    {
+        if (k >= N || best <= 0.0 || slot <= 0.0) return false;
+        if (at_speed(slot, best, 1.0)) { strikes_[k] = 0; return false; }
+        if (at_speed(before, best, 2.0) && at_speed(after, best, 2.0)) ++strikes_[k];   // a quiet moment, and still slow
+        return strikes_[k] >= STRIKES;
+    }
+    unsigned strikes(unsigned k) const { return k < N ? strikes_[k] : 0u; }
+};
+// How long the evidence may take: nobody waits while the arm is still held for the game's vectors.
+inline unsigned long long proof_ms(bool arm_waits) { return arm_waits ? 300ull : 1500ull; }
+
+// RG8 (LR227): a ring kept without proof is judged later from the timings ARSM takes of the real frames anyway - no
+// extra copies. A slot whose memory is slow is slow in every window, so the calmest window tells. Only a verdict for
+// the log; moving a slow slot out of use is ARSM's job, with its own limits.
+class later
+{
+    bool on_ = false; unsigned n_ = 0; double spread_ = 1e30, gap_ = 1e30;
+public:
+    static const unsigned WINDOWS = 10;
+    void arm() { *this = later(); on_ = true; }
+    // The medians of one complete window. True once: the verdict is in.
+    bool window(const double *ms, unsigned n)
+    {
+        if (!on_ || n < 2) return false;
+        double lo = ms[0], hi = ms[0];
+        for (unsigned k = 1; k < n; ++k) { if (ms[k] < lo) lo = ms[k]; if (ms[k] > hi) hi = ms[k]; }
+        if (!(lo > 0.0)) return false;
+        const double sp = 100.0 * (hi - lo) / lo;
+        if (sp < spread_) { spread_ = sp; gap_ = hi - lo; }
+        if (++n_ < WINDOWS) return false;
+        on_ = false;
+        return true;
+    }
+    double spread() const { return spread_; }
+    double gap_ms() const { return gap_; }
+    bool even() const { return spread_ <= 3.0 || gap_ * 1000.0 < 100.0; }
+    // LR228: bad enough for a line on the picture: over 15 % and a millisecond in the calmest window.
+    bool worth_saying() const { return spread_ > 15.0 && spread_ < 1e29 && gap_ > 1.0; }
 };
 
 const unsigned MAX_RINGS = 8;
@@ -165,6 +280,8 @@ struct plan
     bool measured_ok[MAX_RINGS];
     double spread[MAX_RINGS];
     double score[MAX_RINGS];
+    bool unproven[MAX_RINGS];     // RG7
+    bool settled[MAX_RINGS];      // even, or not proven uneven
 };
 
 // The ring check. mode 1 = measure only, 2 = replace an uneven ring (up to 3 new),
@@ -202,7 +319,8 @@ plan check_rings(int mode, double pct, Make make, Measure measure)
         p.spread[i] = m.ok ? m.spread : 1e30;
         p.score[i] = m.ok && std::isfinite(m.score) && m.score > 0.0 ? m.score : 0.0;
         if (!m.ok) break;                                  // measuring is not possible here: stop
-        const bool even = m.spread <= pct;
+        const bool even = m.close || m.spread <= pct || m.unproven;
+        p.unproven[i] = m.unproven; p.settled[i] = even;
         if ((even && !force) || mode == 1 || last) break;
     }
     if (!p.removed)
@@ -216,6 +334,8 @@ plan check_rings(int mode, double pct, Make make, Measure measure)
             // Preserve the legacy spread policy for old callers / unavailable scores.
             if (p.measured_ok[i] != p.measured_ok[c]) {
                 if (p.measured_ok[i]) p.chosen = (int)i;
+            } else if ((p.unproven[i] || p.unproven[c]) && p.settled[i] != p.settled[c]) {
+                if (p.settled[i]) p.chosen = (int)i;       // RG7: a ring proven slow never wins on its number
             } else if (p.score[i] > 0.0 && p.score[c] > 0.0) {
                 if (p.score[i] < p.score[c] || (p.score[i] == p.score[c] && p.spread[i] < p.spread[c])) p.chosen = (int)i;
             } else if (p.spread[i] < p.spread[c]) p.chosen = (int)i;

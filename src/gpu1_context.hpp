@@ -47,18 +47,29 @@ namespace mgpu::gpu1
     // mgpu.ini DcompOverlay=1. Read at present-chain creation and at window
     // creation, nowhere else.
     bool dcomp_overlay_mode();
+    bool making_present_chain();   // RF1: this thread is inside the creation of the bridge's own swap chain
     // HW1: the bridge window is still hidden, waiting for something to show
     // (DcompOverlay off, BridgeShowIdle=0). The idle loop paces itself then,
     // because a hidden window's Present does not wait for vsync.
     bool bridge_window_hidden();
 
-// SU1 (IN95): the bridge's start-up stage, for the line in ReShade's OSD on the
-// game while the picture is still hidden. Stages only move forward.
-enum { SU_ARMING = 1, SU_WAITING = 2, SU_LOADING = 3, SU_UPSCALING = 4 };
+// SU1 (IN95) / LR206 (SU3): the bridge's start-up stage. Every stage is shown in
+// the order it happens, each for at least 1 s, then "Running" for 3 s once the
+// picture is up. Draw on the game while bridge_window_hidden(), on the bridge after.
+enum { SU_ARMING = 1, SU_WAITING = 2, SU_LOADING = 3, SU_UPSCALING = 4, SU_RUNNING = 5 };
 void su_set_stage(int stage);
-// "MGPU:  Starting Atomic Bridge  -  <stage>" - false once the picture is up,
-// before anything started, or with StartupHud=0.
+// The line to show now - false before anything started, after "Running" had its
+// time, or with StartupHud=0.
 bool startup_hud_text(char *out, size_t n);
+void ring_reserve_start(unsigned w, unsigned h, unsigned pixel_bytes, bool d3d11);   // RV1 (LR228)
+// SD1 (LR239). SmallDepth: 0 off, 1 the depth travels at the game's size and is stretched on the neural card for NR,
+// 2 NR gets the small one. DepthEdges: 0 blended, 1 nearest. The region: what the depth tap drew this frame, w<<16|h, 0 = all.
+int  ui_small_depth(); void ui_set_small_depth(int v);
+int  ui_depth_edges(); void ui_set_depth_edges(int v);
+void set_depth_region(unsigned packed); unsigned depth_region();
+const char *ui_small_depth_state();   // one line for the panel
+void set_small_depth_state(int v);    // 0 off, 1 waiting, 2 the game's depth is full size already, 3 active, 4 old shader file, 5 needs LiveResize
+int startup_hud_mode();   // LR202 (SU2): 0 off, 1 in ReShade's fps box, 2 own box
 // RC3 (IN91): the picture is hidden because the game runs at a size the
 // stream was not started at (RC2). The present loop paces itself as for HW1.
 bool picture_hidden_for_resize();
@@ -123,7 +134,10 @@ bool picture_hidden_for_resize();
     // needs the loader lock this caller holds.
     void stream_shutdown(unsigned lock_timeout_ms = 0);
 
-    void shutdown();
+    void shutdown(bool release_dev = true);
+    // XD1 (LR216-rs691): the GPU 1 device's last reference, released only after
+    // everything made on it (scaler, Frame Warp) is gone. See gpu1_context.cpp.
+    void release_device();
 
     bool has_device();
 
@@ -391,6 +405,8 @@ void tap_copy_scope(bool on);
 int mvec_tap_live();   // R278b: tap mode the first-launch learning turned on (0 = none)
 void set_mvec_neighbours(int cur, int next_same, int next_class);   // R278f: from probe, via dllmain
 int mvec_candidate_request();   // R278f: the learning's live switch (-1 = none)
+bool stream_sized();       // DXR2 (LR229): the ring exists, its sizes are fixed (game thread)
+bool stream_over();        // DXR1 (LR229): this launch's one stream has ended
 bool stream_producing();   // R278f-r: the stream has sealed a frame (lock-free)
 bool ngx_probe_at_start();                  // NgxProbeAtStart=1 (default 0: deferred)
 void note_game_d3d12();                     // R282: dllmain, the LUID-proved D3D12 game chain
@@ -554,6 +570,17 @@ struct ui_state
     float ll_recent_pct = -1.0f;   // last ~1200 frames; -1 not yet known
 };
 void ui_read(ui_state &out);
+// LR212 (NW1): while one of these lives on the calling thread, the panel's
+// getters (ui_read, ui_frame_gen, ...) never wait for the bridge's stream lock:
+// they return the last values they read. The overlay callbacks and the tray
+// menu hold one. PanelNoWait=0 turns it off.
+struct ui_nowait
+{
+    ui_nowait();
+    ~ui_nowait();
+    ui_nowait(const ui_nowait &) = delete;
+    ui_nowait &operator=(const ui_nowait &) = delete;
+};
 
 // OPT2: late-latch, live from the next frame. Also written to mgpu.ini by the
 // panel so the next launch starts the same way. Age is clamped to 0..4.
@@ -728,6 +755,7 @@ void bw_set_aside(bool on);
 bool bw_mouse(HWND self, UINT msg, WPARAM wp, LPARAM lp, LRESULT *res);
 bool bw_on_top();
 bool bw_panel();            // BT5: the ReShade panel is open on the picture's runtime
+bool size_differs();        // RC2: the game runs at another size than the stream (PS5, LR244)
 // LR156-psc6 (MB1): both cards' memory against Windows' budget, every 30 s while PacingProbe or
 // RingResidency is on. Bridge thread only, holding no lock (DXGI calls - DEFECT E).
 void mem_report_tick();
@@ -742,7 +770,10 @@ void ui_nb_totals(unsigned long long *nr_us, unsigned long long *nr_n,   // NB3:
 int  ui_bridge_state();   // PA1: 0 waiting, 1 starting, 2 running, 3 failed/off (never blocks)
 bool ui_res_changed();                          // RC1: the game changed resolution mid-stream
 int  ui_res_change_kind();                      // LR1 (LR97): 1 = size, 2 = motion-vector format only
+void rc2_source(bool differs, const char *why);   // RC4 (LR234): the D3D11 producer says so (its own texture never changes size)
 void rc2_poll();                                // RC2: every game Present - hide our picture while the size differs
+int ui_nr_loading();       // NL1 (LR225): 1 = not loaded (yet), 2 = could not be loaded
+bool ui_nr_unavailable();   // LR203 (DRV2): NR locked off (driver too old for DLSS 5)
 unsigned ui_driver_version();                    // DRV1: 61742 = 617.42, 0 unknown
 void sc_unzoom_now();   // SC9: undo the console zoom (unload path)
 // PF1: detailed log (repeating diagnostic lines) on/off. Live.
@@ -884,6 +915,7 @@ void ui_set_sr_request(int quality, int preset, int scale);
 // and calls stream_request() itself, because that is BRIDGE THREAD ONLY.
 void ui_panel_drawn();
 bool ui_panel_is_open();
+int  fg_precise_wait();     // LR241 (FL1): FGPreciseWait as in use
 // LR106: ReShade's own menu open somewhere (set by dllmain's overlay event),
 // and "the overlay is up" = that or the MGPU panel - input replay stops on it.
 void ui_rs_menu(bool open);
@@ -1122,9 +1154,13 @@ void stream_pace_hold();
 
 // XT1 (IN85, log only): one line per destroy event that concerns the game -
 // what is still alive at that moment and which parts of the add-on hold it.
-// obj_is_com: obj_native is a COM object (device, queue, swap chain) whose
-// reference count may be read; obj_hwnd: its window, if it has one.
-void exit_trace(const char *what, void *obj_native, bool obj_is_com, void *obj_hwnd);
+// obj_native: identity only, it may not even be a COM object (Vulkan, OpenGL,
+// VR); obj_hwnd: its window, if it has one.
+void exit_trace(const char *what, void *obj_native, void *obj_hwnd);
+void nr_early_start();    // NI1 (LR222): bridge thread, when AutoArm's countdown begins (NREarlyStart=1)
+void ring_wake_start();   // RB2: bridge thread, about a second before AutoArm fires
+void ring_job_cancel(unsigned wait_ms, bool closing);   // RB1: stop the background ring before its device goes; no stream lock held
+void exit_forget_queue(void *queue);   // XT3: call before releasing a queue handed to stream_on_finish_effects
 
 // EX1 (IN90; rule in exit_detect.hpp). A new bridge session: the closing latch
 // starts over.

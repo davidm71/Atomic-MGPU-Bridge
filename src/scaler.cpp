@@ -14,6 +14,8 @@
 #include <string>
 #include <thread>
 #include "d3dc.hpp"
+#include "shader_cache.hpp"          // SHC (LR220)
+#include "shader_cache_format.hpp"
 #include <cmath>
 
 #include "scaler.hpp"
@@ -228,6 +230,19 @@ struct embedded_include : public ID3DInclude
     HRESULT __stdcall Close(LPCVOID) override { return S_OK; }
 };
 
+// SHC (LR220): everything embedded_include can serve, NIS_Scaler.h as it is served. Never 0. Background thread.
+unsigned long long include_hash()
+{
+    mgpu::shcache::hasher h;
+    for (const auto &f : scaler_src::kFiles)
+    {
+        h.text(f.name);
+        if (_stricmp(f.name, "NIS_Scaler.h") == 0) { const std::string &p = nis_source(f.data, f.size); h.bytes(p.data(), p.size()); }
+        else h.bytes(f.data, f.size);
+    }
+    return h.done().a | 1ull;
+}
+
 typedef HRESULT (WINAPI *pfn_compile)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO *, ID3DInclude *,
                                       LPCSTR, LPCSTR, UINT, UINT, ID3DBlob **, ID3DBlob **);
 
@@ -281,11 +296,16 @@ void barrier(ID3D12GraphicsCommandList *cl, ID3D12Resource *r, D3D12_RESOURCE_ST
 template <class T> void relt(T *&p) { if (p != nullptr) { p->Release(); p = nullptr; } }
 
 ID3D12PipelineState *make_pso(ID3D12Device *dev, ID3D12RootSignature *rs, pfn_compile cmp,
-                              const char *src, const D3D_SHADER_MACRO *defs, const char *what)
+                              const char *src, const D3D_SHADER_MACRO *defs, const char *what,
+                              mgpu::shcache::counts *cache = nullptr)
 {
     embedded_include inc;
     ID3DBlob *cs = nullptr, *err = nullptr;
-    HRESULT hr = cmp(src, std::strlen(src), what, defs, &inc, "main", "cs_5_1",
+    const unsigned had = cache != nullptr ? cache->loaded : 0u;
+    HRESULT hr = cache != nullptr   // SHC (LR220): background builds only - it reads and writes files
+               ? mgpu::shcache::compile(cmp, src, std::strlen(src), what, defs, &inc, include_hash(), "main", "cs_5_1",
+                                        D3DCOMPILE_OPTIMIZATION_LEVEL3, &cs, &err, *cache)
+               : cmp(src, std::strlen(src), what, defs, &inc, "main", "cs_5_1",
                      D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cs, &err);
     if (FAILED(hr) || cs == nullptr)
     {
@@ -303,6 +323,19 @@ ID3D12PipelineState *make_pso(ID3D12Device *dev, ID3D12RootSignature *rs, pfn_co
     pd.CS.BytecodeLength = cs->GetBufferSize();
     ID3D12PipelineState *pso = nullptr;
     hr = dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&pso));
+    if (FAILED(hr) && cache != nullptr && cache->loaded != had)   // SHC: the stored shader was refused - make it again, once
+    {
+        ID3DBlob *c2 = nullptr, *e2 = nullptr;
+        if (SUCCEEDED(mgpu::shcache::compile(cmp, src, std::strlen(src), what, defs, &inc, include_hash(), "main", "cs_5_1",
+                                             D3DCOMPILE_OPTIMIZATION_LEVEL3, &c2, &e2, *cache, true)) && c2 != nullptr)
+        {
+            pd.CS.pShaderBytecode = c2->GetBufferPointer();
+            pd.CS.BytecodeLength = c2->GetBufferSize();
+            hr = dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&pso));
+        }
+        if (e2) e2->Release();
+        if (c2) c2->Release();
+    }
     cs->Release();
     if (FAILED(hr))
     {
@@ -344,9 +377,10 @@ void start_bg_compile(ID3D12Device *dev, pfn_compile cmp)
                                              { "NIS_BLOCK_HEIGHT", bh }, { "NIS_THREAD_GROUP_SIZE", tg },
                                              { "NIS_USE_HALF_PRECISION", "0" }, { nullptr, nullptr } };
             const ULONGLONG t0 = GetTickCount64();
-            ID3D12PipelineState *pe = make_pso(dev, rs, cmp, kFsrHLSL, easu, "FSR1 EASU");
-            ID3D12PipelineState *pr = make_pso(dev, rs, cmp, kFsrHLSL, rcas, "FSR1 RCAS");
-            ID3D12PipelineState *pn = want_nis ? make_pso(dev, rs, cmp, kNisHLSL, nis, "NIS") : nullptr;
+            mgpu::shcache::counts cc;   // SHC
+            ID3D12PipelineState *pe = make_pso(dev, rs, cmp, kFsrHLSL, easu, "FSR1 EASU", &cc);
+            ID3D12PipelineState *pr = make_pso(dev, rs, cmp, kFsrHLSL, rcas, "FSR1 RCAS", &cc);
+            ID3D12PipelineState *pn = want_nis ? make_pso(dev, rs, cmp, kNisHLSL, nis, "NIS", &cc) : nullptr;
             const unsigned ms = (unsigned)(GetTickCount64() - t0);
             bool kept = false;
             {
@@ -361,8 +395,8 @@ void start_bg_compile(ID3D12Device *dev, pfn_compile cmp)
             if (!kept) { if (pe) pe->Release(); if (pr) pr->Release(); if (pn) pn->Release(); }
             char l[260];
             if (kept)
-                snprintf(l, sizeof l, "[MGPU][SC1] compiled in the background in %u ms: FSR1 %s, NIS %s.", ms,
-                         (pe && pr) ? "ready" : "UNAVAILABLE", pn ? "ready" : "UNAVAILABLE");
+                snprintf(l, sizeof l, "[MGPU][SC1] compiled in the background in %u ms: FSR1 %s, NIS %s (%u from the disk cache, %u compiled).", ms,
+                         (pe && pr) ? "ready" : "UNAVAILABLE", pn ? "ready" : "UNAVAILABLE", cc.loaded, cc.compiled);
             else
                 snprintf(l, sizeof l, "[MGPU][SC1] background compile discarded (%u ms): the scaler was rebuilt meanwhile.", ms);
             mgpu::diag::info(l);

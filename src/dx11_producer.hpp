@@ -55,6 +55,12 @@ namespace mgpu::dx11producer
     // the ring slot's MVec region at the next on_finish_effects, on our list,
     // through the stream's own stream_mvec_copy - the D3D12 path's copy.
     void on_mvec(void *context, void *resource);
+    // HL11 (LR217). From the D3D11 HUD-less finder (hud_probe.inl), on the
+    // game's immediate context when the back buffer is bound as the render
+    // target: resource is the locked HUD-less scene (ID3D11Resource*, display
+    // size, the back buffer's typeless family). Copied into a shared texture;
+    // hopped into the slot's HUD region at this frame's on_finish_effects.
+    void on_hud(void *context, void *resource);
 
     // destroy_device of the D3D11 game device: the stream has been shut down
     // first (dllmain mirrors the D3D12 teardown), then this.
@@ -70,4 +76,8 @@ namespace mgpu::dx11producer
     bool is_game_device(void *device);
 
     bool on();
+
+    bool wanted();          // DXR1 (LR229): DX11=1 (read once)
+    // DXR1: after shutdown() - the next D3D11 swap chain may build the producer again (unless the stream has run).
+    void allow_again();
 }

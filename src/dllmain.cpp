@@ -119,6 +119,7 @@ const char *about_build()   { return MGPU_SOURCE_TAG ", built " __DATE__; }
 #include "tstab.hpp"         // TC1
 #include "nrreuse.hpp"       // NE1
 #include "cpuprof.hpp"       // CP1
+#include "stall.hpp"         // SR1 (LR212)
 #include "panel_anim.hpp"    // PA1
 
 #include "adapter.hpp"
@@ -129,7 +130,8 @@ const char *about_build()   { return MGPU_SOURCE_TAG ", built " __DATE__; }
 #include "hud_probe.hpp"   // HUD1
 #include "sl_tags.hpp"   // SLT3 early_install
 #include "dx11_probe.hpp"     // R227: DX11 transport-hop probe, off unless Dx11Probe=1
-#include "dx11_producer.hpp"  // R227: the DX11 producer, off unless DX11=1
+#include "dx11_producer.hpp"
+#include "dx11_start.hpp"  // R227: the DX11 producer, off unless DX11=1
 #include "mvec_census.hpp"    // R253: D3D11 vector census, off unless MVecCensus=1
 #include "mvec_extract.hpp"   // R280: the virtual velocity target (D3D12, no NGX contract)
 #include "tex_census.hpp"     // R279: TexCensus=1 instrument, off by default
@@ -145,6 +147,9 @@ const char *about_build()   { return MGPU_SOURCE_TAG ", built " __DATE__; }
 #include "steam_hooks.hpp"      // SH1
 #include "replay.hpp"    // BM2
 #include "cursormap.hpp" // MC2
+#include "mgpu_runtime_flags.hpp"   // RF1
+#include "live_runtimes.hpp"   // LV1 / BR2 (LR224)
+#include "depth_small.hpp"     // SD1 (LR239)
 #include "live_panel.hpp" // PP1: PanelOverPicture (upstream 0.4.0, NO1950)
 #include "gamepresent.hpp" // GP1 (experiment)
 #include <shellapi.h>     // SS1: open the captures folder
@@ -502,8 +507,58 @@ static void mgpu_hud_transport_hook(void *cmd_list_native, unsigned long long re
 
 static bool ex_is_game_device(reshade::api::device *d);   // EX1 (IN90), defined below
 
+// BR1 (LR223): which swap chain is the BRIDGE'S. Seen being made on this thread (making_present_chain),
+// remembered by its native pointer, forgotten when it is destroyed (a resize keeps it). "Not on the game's
+// card" was the only test before, and a game may own a second chain on another card.
+// BR2 (LR224): between the bridge's old and new chain nobody is taken for it, and if its chain was never seen
+// being made, the runtime must at least be on the card the bridge was given (live_runtimes.hpp).
+static mgpu::liverts::own_chain g_own_chain;
+static void own_chain_note(uint64_t chain) { if (mgpu::gpu1::making_present_chain()) g_own_chain.note(chain); }
+static bool is_bridge_chain(uint64_t chain, ID3D12Device *dev)
+{
+    if (g_own_chain.seen()) return g_own_chain.ours(chain, false);   // the usual case: two loads, no lock
+    bool on_card = false;
+    if (dev != nullptr)
+    {
+        mgpu::adapter::selection_result sel;
+        mgpu::adapter::get_selection(sel);
+        const LUID l = dev->GetAdapterLuid();
+        on_card = sel.valid && l.LowPart == sel.selected_luid.LowPart && l.HighPart == sel.selected_luid.HighPart;
+    }
+    return g_own_chain.ours(chain, on_card);
+}
+// LV1 (LR224): the runtimes that exist right now, by swap chain. g_rt_game / g_rt_bridge only remember one.
+static mgpu::liverts::table g_live_rts;
+// LV2 (LR227): a full table was not reported. Said once; no lock on this path.
+static void note_live_rt(uint64_t chain, void *rt)
+{
+    static std::atomic<bool> said{ false };
+    if (g_live_rts.note(chain, rt) || chain == 0 || rt == nullptr || said.exchange(true, std::memory_order_relaxed)) return;
+    char l[300];
+    snprintf(l, sizeof l, "[MGPU][LV1] more than %u ReShade runtimes at once: runtime %p is not tracked. The picture is not affected; "
+             "the panel may not keep mouse and keyboard from the game on that window.", mgpu::liverts::table::CAPACITY, rt);
+    mgpu::diag::warn(l);
+}
+
 static void on_init_swapchain(reshade::api::swapchain *swapchain, bool resize)
 {
+    // DXR1 (LR229): with DX11=1, an overlay's or launcher's tiny D3D11 test chain is not the game (Shadow of the Tomb
+    // Raider: 2x2, gone again 2 ms later). Nothing is started for it.
+    if (swapchain != nullptr && mgpu::dx11producer::wanted())
+        if (reshade::api::device *td = swapchain->get_device())
+            if (td->get_api() == reshade::api::device_api::d3d11)
+            {
+                const reshade::api::resource_desc tb = td->get_resource_desc(swapchain->get_back_buffer(0));
+                if (mgpu::dx11start::test_chain(tb.texture.width, tb.texture.height))
+                {
+                    char tl[200];
+                    snprintf(tl, sizeof tl, "[MGPU][DX11P] a %ux%u D3D11 test swap chain (an overlay or a launcher) - not the game, ignored.",
+                             tb.texture.width, tb.texture.height);
+                    mgpu::diag::info(tl);
+                    return;
+                }
+            }
+    if (swapchain != nullptr) own_chain_note(swapchain->get_native());   // BR1
     if (swapchain != nullptr && ex_is_game_device(swapchain->get_device()))   // EX1 (IN90): a game chain is alive
     {
         mgpu::gpu1::ex_note_chain(reinterpret_cast<void *>(static_cast<uintptr_t>(swapchain->get_native())),
@@ -534,6 +589,7 @@ static void on_init_swapchain(reshade::api::swapchain *swapchain, bool resize)
             }
         }
     }
+    unsigned rv_w = 0, rv_h = 0, rv_px = 4;   // RV4 (LR238): a D3D11 game's picture, for the early large pages below
     // DX11 probe: a D3D11 game swap chain only (the bridge's own chain is
     // D3D12). Reads Dx11Probe once; off = one ini read, then one load.
     if (swapchain != nullptr)
@@ -567,6 +623,8 @@ static void on_init_swapchain(reshade::api::swapchain *swapchain, bool resize)
                 // mode - the gate now reads which card the window's display is on.
                 if (mgpu::dx11producer::on()) { if (void *ghwnd0 = (void *)swapchain->get_hwnd()) mgpu::gpu1::set_game_hwnd(ghwnd0); }
                 if (mgpu::dx11producer::on()) note_game_fullscreen(swapchain, "D3D11 game chain at init");   // R241d
+                if (mgpu::dx11producer::on())
+                    { rv_w = bd0.texture.width; rv_h = bd0.texture.height; rv_px = bd0.texture.format == reshade::api::format::r16g16b16a16_float ? 8u : 4u; }
                 mgpu::mvec_census::init(bd0.texture.width, bd0.texture.height);   // R253: off unless MVecCensus=1
                 if (mgpu::dx11producer::on() && mgpu::gpu1::dcomp_overlay_mode())
                 {
@@ -620,6 +678,10 @@ static void on_init_swapchain(reshade::api::swapchain *swapchain, bool resize)
     // add-on unload window. Started before on_swapchain so the thread is
     // already waiting when the selection is decided.
     mgpu::worker::ensure_started();
+    // RV1, D3D11 too (LR229). RV4 (LR238): only now. A D3D12 test device the game closed at start-up shuts the early
+    // request (stream_shutdown), and the new bridge session opens it again: asked for before that, it was refused without
+    // a word at the first swap chain of Rise and Shadow of the Tomb Raider, and only a later resize got it.
+    if (rv_w != 0u) mgpu::gpu1::ring_reserve_start(rv_w, rv_h, rv_px, true);
     // The swapchain's device is the authoritative game render device. Its
     // LUID overrides the provisional init_device value and runs the
     // one-shot selection (or a terminal refusal) - see adapter.cpp.
@@ -696,6 +758,8 @@ static void on_init_swapchain(reshade::api::swapchain *swapchain, bool resize)
             {
                 const reshade::api::resource_desc bd = sd->get_resource_desc(bb);
                 mgpu::probe::note_scene_size(bd.texture.width, bd.texture.height);
+                mgpu::gpu1::ring_reserve_start(bd.texture.width, bd.texture.height,
+                                               bd.texture.format == reshade::api::format::r16g16b16a16_float ? 8u : 4u, false);   // RV1
             }
         }
     }
@@ -1609,7 +1673,10 @@ static void draw_mgpu_overlay_body(reshade::api::effect_runtime *)
             ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.35f, 0.25f, 1.0f));
             ImGui::TextWrapped("%s", why);
             ImGui::PopStyleColor();
-            ImGui::TextDisabled("The game runs normally without the mod. Details in ReShade.log.");
+            if (std::strncmp(why, "The mod is off", 14) == 0)   // LR203: an old driver no longer stops the mod
+                ImGui::TextDisabled("The game runs normally without the mod. Details in ReShade.log.");
+            else
+                ImGui::TextDisabled("Update the NVIDIA driver for neural rendering. Details in ReShade.log.");
             ImGui::Separator();
         }
     }
@@ -1635,10 +1702,23 @@ static void draw_mgpu_overlay_body(reshade::api::effect_runtime *)
     if (ui_section(SEC_NEURAL, "Neural Rendering", sm))
     {
         bool neural = st.neural;
+        const bool nr_na = mgpu::gpu1::ui_nr_unavailable();   // LR203 (DRV2): greyed out on an old driver
+        if (nr_na) { neural = false; ImGui::BeginDisabled(); }
         if (ui_tip(ImGui::Checkbox("Neural stage", &neural), "Runs DLSS 5 neural rendering on the second GPU.\nOff shows the game's own frames instead."))
             mgpu::gpu1::ui_set_neural(neural);
+        if (nr_na) ImGui::EndDisabled();
         ImGui::SameLine();
-        ImGui::TextDisabled(!neural ? "(off - the game's own frames are shown)" : st.nr_ok ? "(running)" : "(transport only)");
+        ImGui::TextDisabled(nr_na ? "(unavailable - the NVIDIA driver is too old for DLSS 5; frame generation still runs)"
+                            : mgpu::gpu1::ui_nr_loading() == 2 ? "(could not be loaded - see ReShade.log)"
+                            : !neural ? "(off - the game's own frames are shown)" : mgpu::gpu1::ui_nr_loading() == 1 ? "(loading - a few seconds)" : st.nr_ok ? "(running)" : "(transport only)");
+        // NG1: with neural rendering unavailable (old driver, DRV2) nothing below
+        // does anything, so the whole rest of the section is greyed out. The
+        // saved values stay as they are for when the driver is updated.
+        if (nr_na)
+        {
+            ImGui::TextDisabled("Neural rendering needs a newer NVIDIA driver - these settings apply once it can run.");
+            ImGui::BeginDisabled();
+        }
 
         // ---- Model tuning, first and always visible ----
         //
@@ -1949,6 +2029,7 @@ static void draw_mgpu_overlay_body(reshade::api::effect_runtime *)
                 }
             }
         }
+        if (nr_na) ImGui::EndDisabled();   // NG1
     }
 
     {
@@ -2276,17 +2357,20 @@ static void draw_mgpu_overlay_body(reshade::api::effect_runtime *)
             {
                 const int qs = mgpu::gpu1::ui_fsr_quality_support();
                 int aq = mgpu::gpu1::ui_fsr_quality();
-                ImGui::TextUnformatted("Quality");
+                // LR211: only Quality (0) and Performance (3, walk off), whatever the DLL.
+                // Balanced/Fast (1/2) proved no cheaper (the walk stops after 4 hits); an
+                // ini value of 1 or 2 shows as Quality.
+                if (aq != 3) aq = 0;
+                ImGui::TextUnformatted("Mode");
                 ImGui::SameLine();
-                ImGui::BeginDisabled(qs == 0);
-                if (ui_tip(ImGui::RadioButton("Quality##aq", &aq, 0), "AMD's full gap filling (as before).")) mgpu::gpu1::ui_set_fsr_quality(0);
+                if (ui_tip(ImGui::RadioButton("Quality##aq", &aq, 0), "AMD's full gap filling behind moving things (FSRQuality=0)."))
+                    mgpu::gpu1::ui_set_fsr_quality(0);
                 ImGui::SameLine();
-                if (ui_tip(ImGui::RadioButton("Balanced##aq", &aq, 1), "Lighter gap filling behind moving things (2-pixel steps, at most 64).\n"
-                                                                       "Cheaper, fewer spikes on fast pans; 3x/4x only.")) mgpu::gpu1::ui_set_fsr_quality(1);
-                ImGui::SameLine();
-                if (ui_tip(ImGui::RadioButton("Fast##aq", &aq, 2), "Lightest gap filling (3-pixel steps, at most 24). Most likely to show\n"
-                                                                   "edge artifacts on fast pans; 3x/4x only.")) mgpu::gpu1::ui_set_fsr_quality(2);
-                ImGui::EndDisabled();
+                if (ui_tip(ImGui::RadioButton("Performance##aq", &aq, 3),
+                           "Skips the gap-filling walk behind moving things (FSRQuality=3): about 2 ms less per\n"
+                           "real frame at 4x with older DLLs, ~0.2 ms with VQ1c. Edges of fast-moving things may\n"
+                           "show small gaps. Needs the -vq1b DLL or later; an older DLL runs Quality. 3x/4x only."))
+                    mgpu::gpu1::ui_set_fsr_quality(3);
                 if (qs == 0)
                 {
                     ImGui::SameLine();
@@ -2628,6 +2712,32 @@ static void draw_mgpu_overlay_body(reshade::api::effect_runtime *)
                     mgpu::gpu1::ui_set_predict_send(pt);
                     (void)mgpu::gpu1::ui_ini_write("PredictSend", pt ? 1 : 0);
                 }
+            }
+
+            // SD1 / SD2 (LR239): the depth map's edges and size, live.
+            {
+            ImGui::SeparatorText("Depth Map");
+                int e = mgpu::gpu1::ui_depth_edges();
+                ImGui::TextUnformatted("Edges");
+                ImGui::SameLine();
+                if (ui_tip(ImGui::RadioButton("Smooth##dedge", &e, 0), "The game's depth is stretched to the picture's size with blending, as\nalways. Live."))
+                    mgpu::gpu1::ui_set_depth_edges(0);
+                ImGui::SameLine();
+                if (ui_tip(ImGui::RadioButton("Sharp##dedge", &e, 1), "Stretched without blending, so no in-between depth is made up along\noutlines. May clean up edges or make them shimmer: compare. Live.\nNo effect while the game's own size is sent."))
+                    mgpu::gpu1::ui_set_depth_edges(1);
+                int m = mgpu::gpu1::ui_small_depth();
+                ImGui::TextUnformatted("Size sent");
+                ImGui::SameLine();
+                if (ui_tip(ImGui::RadioButton("Picture##dsize", &m, 0), "The depth crosses PCIe at the picture's size, as always. Live."))
+                    mgpu::gpu1::ui_set_small_depth(0);
+                ImGui::SameLine();
+                if (ui_tip(ImGui::RadioButton("Game's own##dsize", &m, 1), "Experiment. The depth crosses PCIe at the game's render size (less data)\nand is stretched on the second GPU for neural rendering. Live; the depth\npauses for about a second at the change."))
+                    mgpu::gpu1::ui_set_small_depth(1);
+                ImGui::SameLine();
+                if (ui_tip(ImGui::RadioButton("Game's own, direct##dsize", &m, 2), "Test. As the one before, but neural rendering gets the small depth\nwithout stretching. Live."))
+                    mgpu::gpu1::ui_set_small_depth(2);
+                const char *sd = mgpu::gpu1::ui_small_depth_state();
+                if (sd[0] != 0) ImGui::TextDisabled("%s", sd);
             }
 
             // ---- OPT2: late-latch, live. Applied immediately AND written to mgpu.ini
@@ -4334,6 +4444,8 @@ static std::atomic<void *> g_rs_menu{nullptr};    // the runtime ReShade's own m
 static std::atomic<bool>   g_po_switch{false};    // close ReShade's menu, then open the panel by itself
 static void draw_mgpu_overlay(reshade::api::effect_runtime *rt)
 {
+    mgpu::gpu1::ui_nowait pn_nowait;   // NW1 (LR212): drawn inside a Present - never wait for the bridge
+    mgpu::stall::scope st_panel("panel/overlay drawing");   // SR1 (LR212)
     mgpu::cpuprof::scope cp_panel(mgpu::cpuprof::PANEL);   // CP1
     static const int theme = mgpu::gpu1::ui_ini_read("PanelTheme", 2);
     static const bool anim = mgpu::gpu1::ui_ini_read("PanelAnimations", 1) != 0;   // PA1
@@ -4489,6 +4601,118 @@ static std::atomic<int> g_ov_source{0};
 static std::atomic<bool> g_ov_echo_game{false};
 static std::atomic<bool> g_ov_echo_bridge{false};
 
+// RF1 (LR218): ReShadeIdleHint=1 - tell the Atomic MGPU Edition ReShade (RS691-9
+// or newer) which runtime is the bridge's, and whether the add-on has anything
+// to draw on it this frame. That ReShade then skips the empty ImGui frame the
+// bridge runtime builds on every present while nothing is shown, in both
+// DcompOverlay modes, and draws again in the same frame a panel comes up.
+// Layout, lifetime and threading: mgpu_runtime_flags.hpp, the same file in both
+// projects. Stock ReShade never reads the mark.
+//
+// WHICH runtime: only the one whose swap chain the bridge itself created (seen
+// being made on this thread, gpu1::making_present_chain; after a resize, the
+// same chain again) AND that is on the selected bridge card AND not on the
+// game's. "Any D3D12 runtime that is not on the game's card" is not enough: a
+// game may own a second chain on another adapter. GPU selection, init order and
+// the swapchain-derived identification are only read here, never changed.
+static std::atomic<mgpu_runtime_flags *> g_rf1{nullptr};   // never freed, on purpose
+static std::atomic<uint64_t> g_rf1_chain{0};   // native swap chain of the marked runtime (0 = none marked)
+
+static bool rf1_on()
+{
+    static const bool on = mgpu::gpu1::ui_ini_read("ReShadeIdleHint", 0) != 0;
+    return on;
+}
+
+// One block per load of this DLL, from the process heap and never freed: a
+// present on another thread may hold its address for as long as it likes, also
+// after this DLL is gone. 12 bytes.
+static mgpu_runtime_flags *rf1_block()
+{
+    mgpu_runtime_flags *f = g_rf1.load(std::memory_order_acquire);
+    if (f != nullptr) return f;
+    void *mem = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, sizeof(mgpu_runtime_flags));
+    if (mem == nullptr) return nullptr;
+    f = new (mem) mgpu_runtime_flags{ MGPU_RF_MAGIC, MGPU_RF_VERSION, { MGPU_RF_WANT_GUI } };   // draw until told otherwise
+    mgpu_runtime_flags *none = nullptr;
+    if (!g_rf1.compare_exchange_strong(none, f, std::memory_order_acq_rel)) { HeapFree(GetProcessHeap(), 0, mem); return none; }
+    return f;
+}
+
+static void rf1_attach(reshade::api::effect_runtime *runtime, const mgpu::adapter::selection_result &sel, const LUID &l)
+{
+    if (runtime == nullptr || !rf1_on()) return;
+    const uint64_t chain = runtime->get_native();
+    const bool ours = g_own_chain.is(chain) && sel.valid &&   // BR1
+                      l.LowPart == sel.selected_luid.LowPart && l.HighPart == sel.selected_luid.HighPart;
+    char m[240];
+    if (!ours)
+    {
+        snprintf(m, sizeof m, "[MGPU][RF1] runtime %p is not on the game's card but is not the bridge's own swap chain either - not marked.", (void *)runtime);
+        mgpu::diag::info(m);
+        return;
+    }
+    mgpu_runtime_flags *f = rf1_block();
+    if (f == nullptr) return;
+    f->bits.store(MGPU_RF_WANT_GUI, std::memory_order_release);
+    runtime->set_private_data(MGPU_RF_GUID, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(f)));
+    g_rf1_chain.store(chain, std::memory_order_release);
+    snprintf(m, sizeof m, "[MGPU][RF1] ReShadeIdleHint=1: runtime %p marked as the bridge's (read by the Atomic MGPU Edition ReShade, RS691-9 or newer).", (void *)runtime);
+    mgpu::diag::info(m);
+}
+
+static void rf1_detach(reshade::api::effect_runtime *runtime)
+{
+    uint64_t block = 0;
+    runtime->get_private_data(MGPU_RF_GUID, &block);
+    if (block == 0) return;   // never marked (the game's, always)
+    runtime->set_private_data(MGPU_RF_GUID, 0);
+    uint64_t chain = runtime->get_native();
+    g_rf1_chain.compare_exchange_strong(chain, 0, std::memory_order_acq_rel);
+}
+
+// From on_present, which ReShade raises before that swap chain's own overlay
+// pass, on the same thread - so the bits are current when it decides about this
+// frame. Only for the marked chain: a value worked out on the game's thread
+// must not land over a newer one. In doubt a bit is SET: a wrong "want" only
+// costs the skip.
+static void rf1_update(reshade::api::swapchain *swapchain)
+{
+    const uint64_t marked = g_rf1_chain.load(std::memory_order_acquire);
+    if (marked == 0 || swapchain == nullptr || swapchain->get_native() != marked) return;
+    mgpu_runtime_flags *f = g_rf1.load(std::memory_order_acquire);
+    if (f == nullptr) return;
+    uint32_t bits = 0;
+    const bool live = mgpu::live_panel::live();
+    if (live && mgpu::live_panel::is_host(g_rt_bridge.load(std::memory_order_relaxed)))
+        bits |= MGPU_RF_WANT_GUI | MGPU_RF_FEEDING;
+    if (live || mgpu::live_panel::po_up() || mgpu::live_panel::po_runtime() != nullptr ||
+        mgpu::live_panel::pic_runtime() != nullptr)
+        bits |= MGPU_RF_WANT_GUI;   // any MGPU panel up anywhere
+#if defined(MGPU_HAVE_IMGUI)
+    {   // draw_mgpu_su_box on the bridge: re-checked every 100 ms, not every present (one thread only)
+        static unsigned long long su_ms = 0;
+        static bool su_up = false;
+        const unsigned long long now = GetTickCount64();
+        if (now - su_ms >= 100ull)
+        {
+            su_ms = now;
+            char t[160];
+            su_up = mgpu::gpu1::startup_hud_mode() != 0 && !mgpu::gpu1::bridge_window_hidden() &&
+                    mgpu::gpu1::startup_hud_text(t, sizeof t);
+        }
+        if (su_up) bits |= MGPU_RF_WANT_GUI;
+    }
+#endif
+    f->bits.store(bits, std::memory_order_release);
+}
+
+// This DLL is being unloaded: nobody updates the bits any more, so leave them at "draw".
+static void rf1_unload()
+{
+    if (mgpu_runtime_flags *f = g_rf1.load(std::memory_order_acquire)) f->bits.store(MGPU_RF_WANT_GUI, std::memory_order_release);
+}
+
 // R158. Classified here rather than in on_reshade_finish_effects because that
 // event never fires on a runtime that runs no effects - measured on 007 First
 // Light, where the GAME runtime enumerated nothing for a whole session (see
@@ -4497,7 +4721,17 @@ static void on_init_effect_runtime(reshade::api::effect_runtime *runtime)
 {
     sw2_stack("init_effect_runtime");   // SW2
     if (runtime == nullptr) return;
+    note_live_rt(runtime->get_native(), runtime);   // LV1: every runtime, whatever it turns out to be
     reshade::api::device *dev = runtime->get_device();
+    // LR206 (SU3): a D3D11 game (DX11=1, e.g. AtomicPatternLab) - its runtime is the
+    // game's: the bridge's runtime is always D3D12. Without this the start-up line
+    // and its box never drew in a D3D11 app.
+    if (dev != nullptr && dev->get_api() == reshade::api::device_api::d3d11 && mgpu::dx11producer::on())
+    {
+        g_rt_game.store(runtime, std::memory_order_relaxed);
+        mgpu::live_panel::note_runtime(runtime, true);
+        return;
+    }
     if (dev == nullptr || dev->get_api() != reshade::api::device_api::d3d12) return;
 
     mgpu::adapter::selection_result sel;
@@ -4510,8 +4744,10 @@ static void on_init_effect_runtime(reshade::api::effect_runtime *runtime)
     const bool is_game = (l.LowPart == sel.game_luid.LowPart &&
                           l.HighPart == sel.game_luid.HighPart);
 
+    own_chain_note(runtime->get_native());   // BR1
     if (is_game) g_rt_game.store(runtime, std::memory_order_relaxed);
-    else         g_rt_bridge.store(runtime, std::memory_order_relaxed);
+    else if (!is_bridge_chain(runtime->get_native(), d12)) return;   // BR1: another card, but not ours
+    else         { g_rt_bridge.store(runtime, std::memory_order_relaxed); rf1_attach(runtime, sel, l); }   // RF1
     mgpu::live_panel::note_runtime(runtime, is_game);   // PP1; off: returns at once
 }
 
@@ -4555,10 +4791,7 @@ static void on_destroy_command_queue(reshade::api::command_queue *queue)
     if (qd->get_api() == reshade::api::device_api::d3d12)
     {
         void *qn = reinterpret_cast<void *>(static_cast<uintptr_t>(queue->get_native()));
-        // XT2 (diagnostic builds): this dying queue still holds its device until
-        // its Release ends (ReShade 6.8), so the device count is safe to read.
-        mgpu::calibrator::xt2_read_if_device(reinterpret_cast<void *>(static_cast<uintptr_t>(qd->get_native())));
-        mgpu::gpu1::exit_trace("destroy_command_queue", qn, true, nullptr);
+        mgpu::gpu1::exit_trace("destroy_command_queue", qn, nullptr);
     }
     ex_evaluate(game_dev);
 }
@@ -4566,21 +4799,24 @@ static void on_destroy_command_queue(reshade::api::command_queue *queue)
 static void on_destroy_effect_runtime(reshade::api::effect_runtime *runtime)
 {
     if (runtime == nullptr) return;
+    g_live_rts.gone(runtime);   // LV1: from here on it is remembered, but nobody calls it
     mgpu::gpu1::exit_trace("destroy_effect_runtime (ReShade's 'Destroyed runtime environment')",
-                           nullptr, false, runtime->get_hwnd());   // XT1 (IN85): log only
+                           nullptr, runtime->get_hwnd());   // XT1 (IN85): log only
     ex_evaluate(false);   // EX1 (IN90)
     {   // PO4: ReShade's menu cannot be open on a runtime that is going away
         void *exp = (void *)runtime;
         g_rs_menu.compare_exchange_strong(exp, nullptr, std::memory_order_relaxed);
     }
     mgpu::live_panel::runtime_destroyed(runtime);   // PP1; off: returns at once
+    rf1_detach(runtime);   // RF1: the mark goes with the runtime
     // R160. The POINTER is left alone and only the pending state is dropped.
     //
     // Clearing the pointer here is what killed the mirror at arm: a recreate
     // fires this, and nothing was guaranteed to put the pointer back. A stale
-    // pointer is not the hazard it looks like either, because the only use of
-    // it is an identity comparison against the runtime that just fired an
-    // event - a dead runtime never fires one, so it never matches, and
+    // pointer is only ever COMPARED, against the runtime that just fired an
+    // event - a dead runtime never fires one, so it never matches. LV1 (LR224):
+    // that was not true of on_present, which also CALLED it; calls go through
+    // g_live_rts now. And
     // R160's re-latch in on_reshade_finish_effects overwrites the slot with
     // the live pointer on the next frame that runtime draws.
     //
@@ -5117,6 +5353,7 @@ static void on_present(reshade::api::command_queue *queue,
 {
     sw2_stack("present");   // SW2
     if (queue == nullptr) return;
+    rf1_update(swapchain);   // RF1: one load and out unless ReShadeIdleHint=1 marked this chain
     // SO2: a present reached - the milestone a Steam overlay step-over is judged
     // by. One relaxed atomic per frame; the device check runs only for a few
     // seconds after a step-over.
@@ -5197,21 +5434,27 @@ static void on_present(reshade::api::command_queue *queue,
                 // PP1: the game's input is blocked while the panel is drawn over
                 // the picture (R293 guard inside); this is the game chain's Present.
                 if (p_is_game) mgpu::gpu1::rc2_poll();   // RC2
+                // LV1 (LR224): the runtime that may be called here is THIS chain's, looked up
+                // among those that exist - not the remembered pointer, which can outlive its
+                // runtime when a game has a second chain and drops it.
+                const uint64_t p_chain = swapchain->get_native();
+                void *const live_rt = p_is_game                              ? g_live_rts.callable(p_chain, g_rt_game)
+                                      : is_bridge_chain(p_chain, pd12)       ? g_live_rts.callable(p_chain, g_rt_bridge)   // BR1
+                                                                             : nullptr;
                 if (p_is_game)
-                    mgpu::live_panel::block_game_input(
-                        (reshade::api::effect_runtime *)g_rt_game.load(std::memory_order_relaxed));
+                    mgpu::live_panel::block_game_input((reshade::api::effect_runtime *)live_rt);
                 // BT5: the same while the panel is open on the picture - the game
                 // gets no input (and ReShade lifts its pointer clip) until it closes.
                 if (p_is_game && mgpu::gpu1::bw_panel())
-                    if (auto *grt = (reshade::api::effect_runtime *)g_rt_game.load(std::memory_order_relaxed))
+                    if (auto *grt = (reshade::api::effect_runtime *)live_rt)
                         grt->block_input_next_frame();
 
                 std::atomic<int>  &pend = p_is_game ? g_ov_pend_game : g_ov_pend_bridge;
                 std::atomic<bool> &echo = p_is_game ? g_ov_echo_game : g_ov_echo_bridge;
                 const bool live_mode = mgpu::live_panel::on() && mgpu::gpu1::dcomp_overlay_mode();
-                void *bslot = g_rt_bridge.load(std::memory_order_relaxed);
-                void *target = p_is_game ? g_rt_game.load(std::memory_order_relaxed)
-                                         : (live_mode ? mgpu::live_panel::host_target(bslot) : bslot);
+                void *target = live_rt;
+                if (!p_is_game && live_mode && mgpu::live_panel::host_target(live_rt) != live_rt)
+                    target = nullptr;   // the panel's host is another runtime: not this present's to call
 
                 auto *rt = (reshade::api::effect_runtime *)target;
                 if (rt != nullptr)
@@ -5241,6 +5484,27 @@ static void on_present(reshade::api::command_queue *queue,
             }
         }
     }
+
+    // PI1 (LR233): the same input block for a D3D11 game. The block above is for D3D12 chains only, so in a D3D11 game
+    // nothing told the GAME's runtime to hold back its window's input: the panel took the click and the game got it
+    // too (Rise of the Tomb Raider, DX11).
+    if (swapchain != nullptr && mgpu::live_panel::on() && mgpu::dx11producer::on())
+        if (reshade::api::device *gd = swapchain->get_device())
+            if (gd->get_api() == reshade::api::device_api::d3d11 &&
+                mgpu::dx11producer::is_game_device(reinterpret_cast<void *>(static_cast<uintptr_t>(gd->get_native()))))
+            {
+                mgpu::gpu1::rc2_poll();   // RC4 (LR234): RC2 for a D3D11 game
+                auto *grt = (reshade::api::effect_runtime *)g_live_rts.callable(swapchain->get_native(), g_rt_game);   // LV1
+                mgpu::live_panel::block_game_input(grt);   // the live panel (DcompOverlay=1), R293's guard inside
+                if (grt != nullptr && mgpu::gpu1::bw_panel())
+                {
+                    grt->block_input_next_frame();
+                    static std::atomic<bool> said{ false };
+                    if (!said.exchange(true, std::memory_order_relaxed))
+                        mgpu::diag::info("[MGPU][PI1] the panel is open over a D3D11 game: the game's own window gets no mouse or "
+                                         "keyboard input until it closes.");
+                }
+            }
 
     // R138. Log-only. Nothing below changes what the bridge does.
     if (swapchain == nullptr || g_r138_said.load(std::memory_order_relaxed)) return;
@@ -5369,6 +5633,91 @@ static void on_present(reshade::api::command_queue *queue,
     mgpu::diag::error(l138);
 }
 
+// SD1 (LR239): SmallDepth / DepthEdges. Every frame of the game's runtime, after note_effects and before the frame is
+// handed over: first what the tap HAS drawn this frame is told to the copies, then what it should draw from the next
+// frame on is written to mgpu_depth_tap.fx. tap = this frame's MGPU_DepthOutTex, 0 when there is none.
+static void depth_tap_control(reshade::api::effect_runtime *rt, reshade::api::device *dev, unsigned long long tap)
+{
+    namespace ds = mgpu::depth_small;
+    static ds::follower s_fol;
+    static bool s_used = false, s_old_said = false;
+    static int s_state_said = -1;
+    static const bool s_room = mgpu::gpu1::ui_ini_read("LiveResize", 1) != 0 && mgpu::gpu1::ui_ini_read("ResizeRoom", 1) != 0;
+    const int mode = mgpu::gpu1::ui_small_depth(), edges = mgpu::gpu1::ui_depth_edges();
+    if (mode == 0 && edges == 0 && !s_used) return;       // the default: nothing is looked up at all
+    if (tap == 0) { if (mode != 0) mgpu::gpu1::set_small_depth_state(1); return; }   // no depth this frame: keep everything
+    s_used = true;
+
+    // Looked up each frame: ReShade's handles go stale at an effect reload, and the file has only a few of them.
+    const reshade::api::effect_uniform_variable vs = rt->find_uniform_variable("mgpu_depth_tap.fx", "MGPU_DepthSize");
+    const reshade::api::effect_uniform_variable vn = rt->find_uniform_variable("mgpu_depth_tap.fx", "MGPU_DepthNearest");
+    if (vs.handle == 0 || vn.handle == 0)
+    {
+        mgpu::gpu1::set_depth_region(0u);
+        mgpu::gpu1::set_small_depth_state(4);
+        if (!s_old_said)
+        {
+            s_old_said = true;
+            mgpu::diag::warn("[MGPU][SD1] SmallDepth / DepthEdges do nothing: the game's reshade-shaders\\Shaders\\mgpu_depth_tap.fx has no such "
+                             "settings. Copy the file that came with this version over it (or turn ReShade's Performance Mode off). "
+                             "The depth is sent as before.");
+        }
+        return;
+    }
+    uint32_t n = 0;
+    rt->get_uniform_value_uint(vn, &n, 1);
+    if (n != (uint32_t)edges)
+    {
+        n = (uint32_t)edges;
+        rt->set_uniform_value_uint(vn, &n, 1);
+        mgpu::diag::info(edges ? "[MGPU][SD2] DepthEdges=1: the depth is stretched without blending." : "[MGPU][SD2] DepthEdges=0: the depth is stretched with blending.");
+    }
+
+    uint32_t v[2] = { 0, 0 };
+    rt->get_uniform_value_uint(vs, v, 2);
+    ds::dims now; now.w = v[0]; now.h = v[1];
+    mgpu::gpu1::set_depth_region(ds::pack(now));          // this frame's copy
+
+    ds::dims raw, out, want;
+    if (mode != 0 && s_room)
+    {
+        const reshade::api::resource_desc od = dev->get_resource_desc(reshade::api::resource{ tap });
+        out.w = od.texture.width; out.h = od.texture.height;
+        const reshade::api::effect_texture_variable tv = rt->find_texture_variable("mgpu_depth_tap.fx", "MGPU_SceneDepthTex");
+        reshade::api::resource_view srv = {}, srgb = {};
+        if (tv.handle != 0) rt->get_texture_binding(tv, &srv, &srgb);
+        if (srv.handle != 0)
+        {
+            const reshade::api::resource r = dev->get_resource_from_view(srv);
+            if (r.handle != 0) { const reshade::api::resource_desc rd = dev->get_resource_desc(r); raw.w = rd.texture.width; raw.h = rd.texture.height; }
+        }
+        if (raw.w < 16u || raw.h < 16u) { mgpu::gpu1::set_small_depth_state(1); return; }   // nothing (or a stand-in) bound: keep the size
+        want = ds::choose(raw, out);
+    }
+    if (s_fol.step(now, want))
+    {
+        const uint32_t w2[2] = { want.w, want.h };
+        rt->set_uniform_value_uint(vs, w2, 2);
+        char l[260];
+        if (ds::whole(want)) snprintf(l, sizeof l, "[MGPU][SD1] the depth is drawn and sent at the picture's size again.");
+        else snprintf(l, sizeof l, "[MGPU][SD1] SmallDepth=%d: the depth is drawn and sent at the game's own %ux%u instead of %ux%u (%u%% of the bytes). "
+                      "[LR1] follows the change next.", mode, want.w, want.h, out.w, out.h,
+                      (unsigned)(100ull * want.w * want.h / ((unsigned long long)out.w * out.h)));
+        mgpu::diag::info(l);
+    }
+    const int st = mode == 0 ? 0 : !s_room ? 5 : ds::whole(want) ? 2 : ds::same(now, want) ? 3 : 1;
+    mgpu::gpu1::set_small_depth_state(st);
+    if (st != s_state_said && (st == 2 || st == 5))
+    {
+        char l[260];
+        if (st == 5) snprintf(l, sizeof l, "[MGPU][SD1] SmallDepth needs LiveResize=1 and ResizeRoom=1 - the depth is sent as before.");
+        else snprintf(l, sizeof l, "[MGPU][SD1] SmallDepth=%d has no effect here: the game's depth buffer is %ux%u and the picture %ux%u.", mode, raw.w, raw.h, out.w, out.h);
+        mgpu::diag::info(l);
+    }
+    if (st != 1) s_state_said = st;
+    if (mode == 0 && edges == 0 && ds::whole(now)) s_used = false;   // all back to normal: stop looking
+}
+
 static void on_reshade_finish_effects(reshade::api::effect_runtime *runtime,
                                       reshade::api::command_list *cmd_list,
                                       reshade::api::resource_view rtv,
@@ -5411,6 +5760,7 @@ static void on_reshade_finish_effects(reshade::api::effect_runtime *runtime,
             // API-neutral, and publishes the native handle - an
             // ID3D11Texture2D here.
             mgpu::probe::note_effects(runtime, cmd_list);
+            mgpu::hudprobe::note_frame_d3d11(runtime);   // HL11: back buffer and display size; a new frame starts
             // R238: the calibrator's frame counter is what hook_evaluate11's
             // once-per-frame copy filter compares against; the D3D12 branch
             // advances it below and this branch never reached that line, so
@@ -5418,6 +5768,7 @@ static void on_reshade_finish_effects(reshade::api::effect_runtime *runtime,
             mgpu::calibrator::note_frame();
             mgpu::mvec_census::note_frame();   // R253
             const unsigned long long depth11 = mgpu::probe::depth_source();
+            depth_tap_control(runtime, dev, depth11);   // SD1
             mgpu::gpu1::ui_set_tap_state(mgpu::probe::tap_state());
             mgpu::gpu1::ui_set_game_fx_absent(false);
             const reshade::api::resource res11 = dev->get_resource_from_view(rtv);
@@ -5549,8 +5900,10 @@ static void on_reshade_finish_effects(reshade::api::effect_runtime *runtime,
     // (R138's case); it is now the optimisation and this is the source of
     // truth, which is the correct way round.
     {
+        note_live_rt(runtime->get_native(), runtime);   // LV1: it is drawing, so it is alive
         std::atomic<void *> &slot = rt_is_game ? g_rt_game : g_rt_bridge;
-        if (slot.load(std::memory_order_relaxed) != (void *)runtime)
+        if (slot.load(std::memory_order_relaxed) != (void *)runtime &&
+            (rt_is_game || is_bridge_chain(runtime->get_native(), reinterpret_cast<ID3D12Device *>(static_cast<uintptr_t>(dev->get_native())))))   // BR1
             slot.store(runtime, std::memory_order_relaxed);
     }
 
@@ -5606,6 +5959,7 @@ static void on_reshade_finish_effects(reshade::api::effect_runtime *runtime,
     // Barrier, record, barrier back - all on one list, in order. A handle of 0
     // means ReShade has no depth this frame, and then nothing at all is issued.
     unsigned long long depth_h = rt_is_game ? mgpu::probe::depth_source() : 0ull;
+    if (rt_is_game) depth_tap_control(runtime, dev, depth_h);   // SD1
 
     // R145. The idle screen's copy of the tap state, refreshed from the value
     // depth_source() has just maintained. GAME runtime only - the bridge
@@ -5822,20 +6176,17 @@ static void on_reshade_finish_effects(reshade::api::effect_runtime *runtime,
 // release it when THAT chain goes (the bridge's own chain is resized at arm).
 static void on_destroy_swapchain(reshade::api::swapchain *swapchain, bool resize)
 {
-    // EX1 (IN90): game chains tracked by identity; then evaluate. XT2: a dying
-    // chain still holds its queue, which holds the device (ReShade 6.8).
+    // EX1 (IN90): game chains tracked by identity; then evaluate.
     if (swapchain != nullptr && ex_is_game_device(swapchain->get_device()))
     {
-        if (swapchain->get_device()->get_api() == reshade::api::device_api::d3d12)
-            mgpu::calibrator::xt2_read_if_device(
-                reinterpret_cast<void *>(static_cast<uintptr_t>(swapchain->get_device()->get_native())));
         mgpu::gpu1::ex_note_chain(reinterpret_cast<void *>(static_cast<uintptr_t>(swapchain->get_native())),
                                   swapchain->get_hwnd(), false, resize);
     }
     if (swapchain != nullptr)   // XT1 (IN85): log only
         mgpu::gpu1::exit_trace(resize ? "destroy_swapchain (resize)" : "destroy_swapchain",
-                               reinterpret_cast<void *>(static_cast<uintptr_t>(swapchain->get_native())), true,
+                               reinterpret_cast<void *>(static_cast<uintptr_t>(swapchain->get_native())),
                                swapchain->get_hwnd());
+    if (swapchain != nullptr && !resize) g_own_chain.gone(swapchain->get_native());   // BR1
     if (swapchain != nullptr && mgpu::gamepresent::on())   // GP1: only acts on the chain it attached to
         mgpu::gamepresent::detach(reinterpret_cast<IUnknown *>(static_cast<uintptr_t>(swapchain->get_native())));
     if (mgpu::dx11probe::on() && swapchain != nullptr &&
@@ -5853,8 +6204,7 @@ static void on_destroy_swapchain(reshade::api::swapchain *swapchain, bool resize
 static void on_destroy_device(reshade::api::device *device)
 {
     if (device != nullptr && device->get_api() == reshade::api::device_api::d3d12)   // XT1 (IN85): log only
-        mgpu::gpu1::exit_trace("destroy_device", reinterpret_cast<void *>(static_cast<uintptr_t>(device->get_native())),
-                               true, nullptr);
+        mgpu::gpu1::exit_trace("destroy_device", reinterpret_cast<void *>(static_cast<uintptr_t>(device->get_native())), nullptr);
     if (device != nullptr) mgpu::calibrator::xt2_forget_device(device);   // XT2 (IN88)
     mgpu::adapter::log_device_luid("destroy_device", device);
     // R227: the D3D11 game device going away is the DX11 producer's teardown
@@ -5870,11 +6220,15 @@ static void on_destroy_device(reshade::api::device *device)
         mgpu::gpu1::stream_shutdown();
         mgpu::worker::stop();
         mgpu::dx11producer::shutdown();
+        mgpu::dx11producer::allow_again();   // DXR1 (LR229)
         mgpu::mvec_census::shutdown();   // R253: unregisters its events; nothing of its own on the device
         mgpu::tex_census::shutdown();    // R279: the instrument's events, if on
         mgpu::mvec_extract::shutdown();  // R280: releases its objects, writes MVecExtract if decided
         return;
     }
+
+    // DXR1 (LR229): in a D3D11 game a D3D12 device on its card is ours or a passing test, never the game's.
+    if (device != nullptr && device->get_api() == reshade::api::device_api::d3d12 && mgpu::dx11producer::on()) return;
 
     mgpu::adapter::selection_result sel;
     mgpu::adapter::get_selection(sel);
@@ -5926,7 +6280,11 @@ static void on_destroy_device(reshade::api::device *device)
 // (ColFPSText, FPSScale, FPSPosition - read once a second, not every frame).
 static void draw_mgpu_osd(reshade::api::effect_runtime *rt)
 {
+    mgpu::gpu1::ui_nowait pn_nowait;   // NW1 (LR212): drawn inside a Present - never wait for the bridge
+    mgpu::stall::scope st_panel("panel/overlay drawing");   // SR1 (LR212)
     if (rt == nullptr || (void *)rt != g_rt_game.load(std::memory_order_relaxed)) return;
+    if (mgpu::gpu1::startup_hud_mode() == 2) return;   // LR202 (SU2): drawn in its own box instead
+    if (!mgpu::gpu1::bridge_window_hidden()) return;   // LR206 (SU3): the picture is up - drawn on it instead
     char t[160];
     if (!mgpu::gpu1::startup_hud_text(t, sizeof t)) return;
     static float col[4] = { 1.0f, 1.0f, 0.784314f, 1.0f };
@@ -5963,6 +6321,43 @@ static void draw_mgpu_osd(reshade::api::effect_runtime *rt)
     ImGui::TextUnformatted(t);
     ImGui::PopFont();
     ImGui::PopStyleColor();
+}
+
+// LR202 (SU2): StartupHud=2 - the same start-up line in a small box of its own at
+// the top right (LR211; top left before) of the game's window, drawn from the reshade_overlay event (which
+// ReShade raises every frame, menu open or not), so it shows whether or not
+// ReShade's fps counter is on. Gone with the first picture, as SU1.
+static void draw_mgpu_su_box(reshade::api::effect_runtime *rt)
+{
+    mgpu::gpu1::ui_nowait pn_nowait;   // NW1 (LR212): drawn inside a Present - never wait for the bridge
+    mgpu::stall::scope st_panel("panel/overlay drawing");   // SR1 (LR212)
+    if (rt == nullptr) return;
+    const int mode = mgpu::gpu1::startup_hud_mode();
+    if (mode == 0) return;
+    // LR206 (SU3): on the game while the bridge picture is hidden (StartupHud=2 only -
+    // StartupHud=1 uses ReShade's fps box there), on the bridge picture once it is up
+    // (both modes: the game's window is covered then, and the bridge's own fps box is
+    // usually off), so every stage and "Running" can be read.
+    const bool hidden = mgpu::gpu1::bridge_window_hidden();
+    const bool on_game = (void *)rt == g_rt_game.load(std::memory_order_relaxed);
+    const bool on_bridge = (void *)rt == g_rt_bridge.load(std::memory_order_relaxed);
+    if (!((on_game && hidden && mode == 2) || (on_bridge && !hidden))) return;
+    char t[160];
+    if (!mgpu::gpu1::startup_hud_text(t, sizeof t)) return;
+    const ImGuiIO &io = ImGui::GetIO();
+    // LR211: top right in both modes (StartupHud=2 was top left)
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - 16.0f, 16.0f), ImGuiCond_Always, ImVec2(1.0f, 0.0f));
+    ImGui::SetNextWindowBgAlpha(0.75f);
+    const ImGuiWindowFlags f = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                               ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+                               ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoMove;
+    if (ImGui::Begin("##mgpu_startup_box", nullptr, f))
+    {
+        const bool running = std::strstr(t, "Running") != nullptr || std::strstr(t, "Uneven") != nullptr;
+        const unsigned dots = (unsigned)((GetTickCount64() / 400ull) % 4ull);
+        ImGui::Text("%s%s", t, running || dots == 0 ? "" : dots == 1 ? " ." : dots == 2 ? " . ." : " . . .");
+    }
+    ImGui::End();
 }
 
 #endif
@@ -6023,7 +6418,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
             // R141. Before anything else this add-on says, say what it is.
             char v[420];
             snprintf(v, sizeof v,
-                     "[MGPU][R141] Atomic MGPU Bridge %s | source " MGPU_SOURCE_TAG " | " MGPU_FLAVOUR " build | built %s %s | add-on API 20. IDENTIFY EVERY "
+                     "[MGPU][R141] Atomic MGPU Bridge %s | source " MGPU_SOURCE_TAG " | " MGPU_FLAVOUR " build | built %s %s | add-on API " MGPU_STR(RESHADE_API_VERSION) ". IDENTIFY EVERY "
                      "LOG BY THIS LINE. ReShade's own 'Registered add-on' line carries "
                      "v0.0.0.0 because that field has never been filled in, which is why "
                      "reports have had to quote the file size in bytes instead. If this line "
@@ -6069,6 +6464,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
 #if defined(MGPU_HAVE_IMGUI)
         reshade::register_overlay("Atomic MGPU Bridge", draw_mgpu_overlay);
         reshade::register_overlay("OSD", draw_mgpu_osd);   // SU1 (IN95): start-up stage in ReShade's fps box
+        reshade::register_event<reshade::addon_event::reshade_overlay>(draw_mgpu_su_box);   // LR202 (SU2)
         mgpu::live_panel::set_drawer(draw_mgpu_overlay);   // UX1
         mgpu::live_panel::set_po_closer(po_close_all);     // PO1: ESC
         mgpu::live_panel::set_po_shift(po_shift_home);     // PO2: Shift+Home
@@ -6146,6 +6542,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
 #if defined(MGPU_HAVE_IMGUI)
         reshade::unregister_overlay("Atomic MGPU Bridge", draw_mgpu_overlay);
         reshade::unregister_overlay("OSD", draw_mgpu_osd);   // SU1
+        reshade::unregister_event<reshade::addon_event::reshade_overlay>(draw_mgpu_su_box);   // LR202 (SU2)
 #endif
         // P9.1 before worker::stop: unregistering our events while the game
         // thread may still raise them is the one ordering that matters here,
@@ -6162,6 +6559,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
         mgpu::cursormap::uninstall();  // MC2: game's SetCursor import back before we unload
         mgpu::gpu1::sc_unzoom_now();   // SC9: never leave the desktop zoomed
         mgpu::crashlog::uninstall();   // CR1
+        rf1_unload();   // RF1
         reshade::unregister_addon(hModule);
         break;
     }

@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <thread>
 #include <vector>
+#include <cstring>
 
 using namespace mgpu::steam_guard;
 
@@ -361,6 +362,37 @@ static void test_assessments()
 }
 
 // PG1 (LR99): the RivaTuner crash, Cyberpunk 2026-11-26 - dxgi.dll+0x84c9, Present at +0x84c0.
+// PG3 (LR240): Rise of the Tomb Raider, 2026-12-24 - Present -> private block -> Steam's function -> block -> RivaTuner.
+static void test_pg_hook_entry()
+{
+    struct cell { uint64_t a; uint8_t b[16]; };
+    const uint64_t P = 0x7ff8169b81f0ull, B1 = 0x7ff81a31038aull, ST = 0x7fffbcd46fe0ull, B2 = 0x7fff7cd10000ull, RT = 0x7fff80072f20ull;
+    cell m[8] = {};
+    int n = 0;
+    const auto e9 = [&](uint64_t a, uint64_t to) { cell &c = m[n++]; c.a = a; c.b[0] = 0xE9; const int32_t r = (int32_t)(int64_t)(to - a - 5); memcpy(c.b + 1, &r, 4); };
+    const auto ff = [&](uint64_t a, uint64_t to) { cell &c = m[n++]; c.a = a; c.b[0] = 0xFF; c.b[1] = 0x25; memcpy(c.b + 6, &to, 8); };
+    e9(P, B1); ff(B1, ST); e9(ST, B2); ff(B2, RT);
+    { cell &c = m[n++]; c.a = RT; c.b[0] = 0x48; c.b[1] = 0x89; }
+    const auto rd = [&](uint64_t a, void *o, size_t k) {
+        for (int i = 0; i < n; ++i) if (a >= m[i].a && a + k <= m[i].a + 16) { memcpy(o, m[i].b + (a - m[i].a), k); return true; }
+        return false; };
+    CHECK(pg_hook_entry(ST, P, rd) == ST);                  // the crash: Steam's first instruction
+    CHECK(pg_hook_entry(ST + 9, P, rd) == ST && pg_hook_entry(ST + 31, P, rd) == ST);
+    CHECK(pg_hook_entry(ST + 32, P, rd) == 0);              // deeper in Steam: not this case
+    CHECK(pg_hook_entry(ST - 1, P, rd) == 0);
+    CHECK(pg_hook_entry(ST + 0x14720, P, rd) == 0);         // the known overlay fault (+0x9b700) stays SO1's
+    CHECK(pg_hook_entry(RT + 3, P, rd) == RT);
+    m[2].b[0] = 0x48; m[2].b[1] = 0x89;                     // RivaTuner just off, or half written: the entry is still found
+    CHECK(pg_hook_entry(ST, P, rd) == ST);
+    CHECK(pg_hook_entry(RT, P, rd) == 0);
+    m[0].b[0] = 0x48;                                       // Present not hooked: nothing is followed
+    CHECK(pg_hook_entry(ST, P, rd) == 0);
+    CHECK(pg_hook_entry(ST, 0, rd) == 0);                   // no Present known
+    n = 0; e9(P, B1); e9(B1, P);                            // two jumps in a circle end
+    CHECK(pg_hook_entry(ST, P, rd) == 0);
+    n = 0; ff(P, 0);                                        // an empty pointer
+    CHECK(pg_hook_entry(ST, P, rd) == 0);
+}
 static void test_pg_where()
 {
     const uint64_t dx = 0x7ff800000000ull, p = dx + 0x84c0, p1 = dx + 0x89a0;
@@ -502,6 +534,7 @@ int main()
     test_ring_order();
     test_assessments();
     test_pg_where();
+    test_pg_hook_entry();
     test_pg2();
     test_pg2_decide();
     std::printf("steam_guard_test: %d passed, %d failed\n", g_pass, g_fail);

@@ -6,6 +6,8 @@
 // registered otherwise.
 
 #include "hud_probe.hpp"
+#include <d3d11.h>            // HL11: the immediate-context test
+#include "dx11_producer.hpp"  // HL11: the copy
 
 namespace mgpu { HMODULE module_handle(); }
 
@@ -1032,6 +1034,87 @@ void summary()
 
 } // namespace
 
+// ---- HL11 (LR217): the HUD-less scene in a D3D11 game (DX11 producer) ----
+//
+// D3D11 has no barriers, so HL1's signal (the scene texture going render
+// target -> shader resource) does not exist. The closest D3D11 equivalent:
+// the last display-size texture of the back buffer's format family that was
+// the render target BEFORE THE BACK BUFFER ITSELF IS BOUND as the render
+// target this frame. That bind is where an engine that draws the scene to its
+// own texture starts its final pass and then the HUD into the back buffer, so
+// at that moment the scene texture holds the finished scene without the HUD.
+// Learned by vote (60 frames running, 10 for a move once locked), then copied
+// at that bind each frame through the DX11 producer (on_hud). Game thread
+// only: binds on deferred contexts are ignored, so every variable below is
+// touched by the immediate context's thread alone. A game that draws its HUD
+// into the scene texture, or everything straight into the back buffer, never
+// locks: frame generation then uses the frame with the HUD, as before.
+std::atomic<bool> g_h11_on{ false };
+unsigned long long g_h11_bb = 0;          // the back buffer (D3D11: GetBuffer(0), stable)
+unsigned g_h11_w = 0, g_h11_h = 0;        // display size, from the back buffer
+unsigned g_h11_tl = 0;                    // the back buffer's format, typeless
+unsigned long long g_h11_last = 0;        // last scene-shaped render target this frame
+bool g_h11_bb_seen = false;               // the back buffer was bound this frame
+unsigned long long g_h11_vote = 0, g_h11_lock = 0;
+unsigned g_h11_streak = 0;
+unsigned long long g_h11_frames = 0, g_h11_copies = 0, g_h11_moves = 0, g_h11_no_cand = 0;
+bool g_h11_said_none = false;
+
+void h11_at_bb(reshade::api::command_list *cl)
+{
+    const unsigned long long c = g_h11_last;
+    if (c == 0) { ++g_h11_no_cand; return; }
+    if (c != g_h11_lock)
+    {
+        if (c == g_h11_vote) ++g_h11_streak;
+        else { g_h11_vote = c; g_h11_streak = 1; }
+        const unsigned need = (g_h11_lock != 0) ? 10u : 60u;
+        if (g_h11_streak < need) return;
+        char l[260];
+        if (g_h11_lock == 0)
+            snprintf(l, sizeof l, "[MGPU][HL11] LOCKED onto the D3D11 HUD-less scene texture 0x%llx (the last display-size "
+                                  "render target before the back buffer, %u frames running). Copied every frame from now on.",
+                     c, need);
+        else
+        {
+            ++g_h11_moves;
+            snprintf(l, sizeof l, "[MGPU][HL11] the game moved its scene to texture 0x%llx - followed after %u frames (%llu move(s)).",
+                     c, need, g_h11_moves);
+        }
+        if (g_h11_lock == 0 || g_h11_moves <= 3u || g_h11_moves % 25u == 0u) mgpu::diag::info(l);
+        g_h11_lock = c;
+    }
+    mgpu::dx11producer::on_hud(reinterpret_cast<void *>(static_cast<uintptr_t>(cl->get_native())),
+                               reinterpret_cast<void *>(static_cast<uintptr_t>(c)));
+    ++g_h11_copies;
+    g_hl_fires.fetch_add(1, std::memory_order_relaxed);
+    g_hl_fire_ms.store(GetTickCount64(), std::memory_order_relaxed);   // HL3: the scene gap, as on D3D12
+}
+
+void on_bind_h11(reshade::api::command_list *cl, uint32_t count, const reshade::api::resource_view *rtvs,
+                 reshade::api::resource_view)
+{
+    if (!g_h11_on.load(std::memory_order_relaxed) || g_h11_w == 0) return;
+    if (cl == nullptr || count == 0 || rtvs == nullptr || rtvs[0].handle == 0) return;
+    reshade::api::device *dev = cl->get_device();
+    if (dev == nullptr || dev->get_api() != reshade::api::device_api::d3d11) return;
+    ID3D11DeviceContext *ctx = reinterpret_cast<ID3D11DeviceContext *>(static_cast<uintptr_t>(cl->get_native()));
+    if (ctx == nullptr || ctx->GetType() != D3D11_DEVICE_CONTEXT_IMMEDIATE) return;
+    const reshade::api::resource r = dev->get_resource_from_view(rtvs[0]);
+    if (r.handle == 0) return;
+    if (r.handle == g_h11_bb)
+    {
+        if (!g_h11_bb_seen) { g_h11_bb_seen = true; h11_at_bb(cl); }
+        return;
+    }
+    if (g_h11_bb_seen) return;   // after the back buffer: the HUD's passes, not the scene
+    const reshade::api::resource_desc d = dev->get_resource_desc(r);
+    if (d.type != reshade::api::resource_type::texture_2d || d.texture.samples > 1) return;
+    if (d.texture.width != g_h11_w || d.texture.height != g_h11_h) return;
+    if ((unsigned)reshade::api::format_to_typeless(d.texture.format) != g_h11_tl) return;
+    g_h11_last = r.handle;
+}
+
 void start()
 {
     if (g_reg.load()) return;
@@ -1045,11 +1128,18 @@ void start()
     g_hl_follow = !(fv != nullptr && atoi(fv) == 0);
     const char *nv = mgpu::config::find(buf, strlen(buf), "HudNewCopy");   // HL8
     g_hl_new = !(nv != nullptr && atoi(nv) == 0);
+    const char *dv = mgpu::config::find(buf, strlen(buf), "HudLessDX11");   // HL11: experimental, off by default
+    const bool h11 = hl_on && dv != nullptr && atoi(dv) == 1;
     if (!probe_on && !hl_on) return;
     g_hl_on.store(hl_on);
     reshade::register_event<reshade::addon_event::init_resource>(on_init_resource_hp);
     reshade::register_event<reshade::addon_event::destroy_resource>(on_destroy_resource_hp);
     reshade::register_event<reshade::addon_event::barrier>(on_barrier_hp);
+    if (h11)
+    {
+        reshade::register_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(on_bind_h11);
+        g_h11_on.store(true);
+    }
     g_reg.store(true);
     g_enabled.store(probe_on);
     if (hl_on)
@@ -1064,6 +1154,8 @@ void stop()
 {
     if (!g_reg.load()) return;
     reshade::unregister_event<reshade::addon_event::barrier>(on_barrier_hp);
+    if (g_h11_on.exchange(false))
+        reshade::unregister_event<reshade::addon_event::bind_render_targets_and_depth_stencil>(on_bind_h11);
     reshade::unregister_event<reshade::addon_event::destroy_resource>(on_destroy_resource_hp);
     reshade::unregister_event<reshade::addon_event::init_resource>(on_init_resource_hp);
     g_reg.store(false);
@@ -1123,6 +1215,48 @@ unsigned scene_gap_ms()
     const unsigned long long d = now - t;
     return d > 0xFFFFFFFFull ? 0xFFFFFFFFu : (unsigned)d;
 }
+bool dx11_on() { return g_h11_on.load(std::memory_order_relaxed); }   // HL11
+
+void note_frame_d3d11(void *effect_runtime_ptr)   // HL11
+{
+    if (!g_h11_on.load(std::memory_order_relaxed)) return;
+    reshade::api::effect_runtime *rt = static_cast<reshade::api::effect_runtime *>(effect_runtime_ptr);
+    if (rt == nullptr || rt->get_device() == nullptr) return;
+    reshade::api::device *dv = rt->get_device();
+    if (dv->get_api() != reshade::api::device_api::d3d11) return;
+    const reshade::api::resource bb = rt->get_current_back_buffer();
+    const reshade::api::resource_desc d = dv->get_resource_desc(bb);
+    if (g_h11_frames == 0)
+    {
+        char l[260];
+        snprintf(l, sizeof l, "[MGPU][HL11] D3D11 HUD-less finder ON (HudLessDX11=1, experimental): back buffer %ux%u format %u. "
+                              "Expect a LOCKED line within a few seconds of gameplay, or a 'none found' line.",
+                 d.texture.width, d.texture.height, (unsigned)d.texture.format);
+        mgpu::diag::info(l);
+    }
+    g_h11_bb = bb.handle;
+    g_h11_w = d.texture.width; g_h11_h = d.texture.height;
+    g_h11_tl = (unsigned)reshade::api::format_to_typeless(d.texture.format);
+    g_h11_last = 0; g_h11_bb_seen = false;   // a new frame starts
+    ++g_h11_frames;
+    if (!g_h11_said_none && g_h11_lock == 0 && g_h11_frames == 600)
+    {
+        g_h11_said_none = true;
+        char l[320];
+        snprintf(l, sizeof l, "[MGPU][HL11] no HUD-less scene found in 600 frames (no display-size render target before the back "
+                              "buffer on %llu of them). This game draws differently; frame generation uses the frame with the HUD.",
+                 g_h11_no_cand);
+        mgpu::diag::info(l);
+    }
+    if (g_h11_frames % 1800ull == 0ull && g_h11_lock != 0)
+    {
+        char l[220];
+        snprintf(l, sizeof l, "[MGPU][HL11] last %llu frames: HUD-less copies %llu, scene moves %llu.",
+                 g_h11_frames, g_h11_copies, g_h11_moves);
+        mgpu::diag::info(l);
+    }
+}
+
 unsigned last_capture_id() { return g_cap_id.load(std::memory_order_relaxed); }
 unsigned last_capture_images() { return g_cap_images.load(std::memory_order_relaxed); }
 

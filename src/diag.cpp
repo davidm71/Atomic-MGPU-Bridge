@@ -2,6 +2,7 @@
 #include <reshade.hpp>
 
 #include "diag.hpp"
+#include "flight_rec.hpp"   // FL1 (LR241): how long a log line holds its thread
 
 #include <atomic>
 #include <cstring>
@@ -36,8 +37,12 @@ const char *const kRelease[] = {
     "[MGPU][RC1]",                         // RC1: resolution changed after the stream started - restart
     "[MGPU][PG1]",                         // PG1 (LR99): the bridge's own Present guard - on, off, or a step-over
     "[MGPU][PG2]",                         // PG2 (LR103): the game's Present guard - a step-over or why not
+    "[MGPU][SD1]", "[MGPU][SD2]",          // SD1 / SD2 (LR239): SmallDepth, DepthEdges - only when used
+    "[MGPU][MV1]",                         // MV1 (LR242): the arm refused a texture that cannot be motion vectors - only when it happens
+    "[MGPU][MC1]",                         // MC1 (LR243): the motion-vector check is skipped (once per start)
     "[MGPU][LR1]",                         // LR1 (LR97): a vector / depth change followed live, or why not
     "[MGPU][BM2]",                         // LR102: input path record / save and its recording report (a few lines per use)
+    "[MGPU][FL1]", "[MGPU][FL2]", "[MGPU][FL3]", "[MGPU][FD3]",   // FL1 (LR241): the flight recorder (every 30 s, FlightRecorder=1)
     "[MGPU][CP1]",                         // CP1: CPU profile (only when CpuProfile=1)
     "[MGPU][TC1]",                         // TC1: temporal stabilisation (only when TemporalStab is on)
     "[MGPU][NE1]",                         // NE1 (LR107): neural on 1 of every N frames - only when NrInterval > 1
@@ -82,8 +87,17 @@ const char *const kRelease[] = {
     "[MGPU][HS1]",                         // HS1 (LR180): Frame Warp keeps the HUD still
     "[MGPU][NRT1]",                        // NRT1 (LR181): process state at our first NGX use
     "[MGPU][ED1]",                         // ED1 (LR183): early neural device (EarlyNeuralDevice=)
+    "[MGPU][SHC]",                         // SHC (LR220): shader disk cache, one line per launch
+    "[MGPU][NI1]",                         // NI1 (LR222): NVIDIA's runtime started during the countdown (once per launch)
+    "[MGPU][NL1]",                         // NL1 (LR225): neural rendering loaded when switched on (NRLazyLoad=1)
+    "[MGPU][RV1]",                         // RV1 (LR228): the ring's large pages taken early (once per launch)
+    "[MGPU][RG6]",                         // RG6 (LR225): slow ring slots timed again (once per ring made)
+    "[MGPU][LV1]",                         // LV2 (LR227): the runtime table is full (a warning, at most once)
+    "[MGPU][RF1]",                         // RF1 (LR218): the bridge's runtime marked for the Atomic MGPU Edition ReShade (once per chain)
+    "[MGPU][FE1]",                         // FE1 (LR221): AMD frame generation set up ahead of the picture (once per arm)
+    "[MGPU][RB1]", "[MGPU][RB2]",          // RB1/RB2 (LR219): what the arm cost the game's thread, the card's wake-up (once per launch)
     "[MGPU][OF1]",                         // OF1 (LR187): MVec=estimated, the motion estimator
-    "[MGPU][AS1]",                         // AS1: NR architecture answer (RTX 20/30/40)
+    "[MGPU][NC1]",                         // NC1: NR runtime compatibility (RTX 20/30/40)
 };
 bool release_line(const char *line)
 {
@@ -149,16 +163,19 @@ void info (const char *line)
         !detailed_from_ini())
         return;
 #endif
+    mgpu::flight::op_scope fl(mgpu::flight::OP_LOG);
     reshade::log::message(reshade::log::level::info, line);
 }
 
 void warn (const char *line)
 {
+    mgpu::flight::op_scope fl(mgpu::flight::OP_LOG);
     reshade::log::message(reshade::log::level::warning, line);
 }
 
 void error(const char *line)
 {
+    mgpu::flight::op_scope fl(mgpu::flight::OP_LOG);
     reshade::log::message(reshade::log::level::error, line);
 }
 }

@@ -50,11 +50,27 @@ namespace mgpu::flow_ref
         // LR188 switches, each its own mgpu.ini key so its effect can be
         // measured alone. Defaults = the LR188 behaviour.
         bool zero_mean = true;    // MVecEstZeroMean: each window's own average is removed before comparing
+        // LR211 (MVecEstFix, 0 = off): after SMOOTH, each block the final field
+        // leaves badly off (self-check error > 0.5) re-tests the camera motion,
+        // its 8 neighbours' median and the matcher's own vector, and keeps the
+        // best when it is under 0.8x its own error; a block nothing explains
+        // (all >= 1.0) takes the camera motion. Scene cuts are then decided per
+        // area. LR214: the WHOLE-frame cut applies with fix on too (LR211 had
+        // turned it off): a real scene change has no motion to repair. By
+        // default at the same threshold (cut_ratio); fix_cut above it raises
+        // the bar while fix is on. Kernel 13 in flow_est.cpp.
+        bool fix = false;
+        float fix_cut = 0.0f;     // MVecEstFixCut (LR214): 0 = same as cut_ratio; higher = fewer whole-frame cuts with fix
         bool new_conf = true;     // MVecEstConf: confidence needs detail as well as a good match
         // MVecEstCut: scene cut when, over the blocks with detail, the best
         // matches leave more than this share of the detail unexplained on
         // average. 0 = off.
         float cut_ratio = 0.6f;
+        // LR201 (MVecEstCutJump, 0 = off): a cut also needs the unexplained
+        // share to JUMP by more than this above its recent level (a running
+        // average, 1/4 per frame). A hard scene that sits near cut_ratio frame
+        // after frame (foliage, fog) is then not cut every few frames.
+        float cut_jump = 0.0f;
         // LR195 (MVecEstCutGlobal=1, 0 = off): on a scene cut the frame gets
         // this frame's camera motion everywhere (when one was found) instead of
         // zero vectors. A fast turn that trips the cut test then interpolates
@@ -90,6 +106,8 @@ namespace mgpu::flow_ref
         // jump to the next slat between frames. Last frame's motion is tried as
         // a candidate too.
         int temporal_pct = 0;
+        // LR201 (MVecEstCheck): run the self-check (result::check). Changes no vector.
+        bool check = false;
         // LR194 (MVecEstPyramid=1, 0 = off): the coarser levels are built with
         // a 4-tap binomial filter [1 3 3 1]/8 instead of a 2x2 average, so thin repeating
         // lines fade out instead of aliasing into false patterns.
@@ -158,6 +176,10 @@ namespace mgpu::flow_ref
         // for MVecEstTemporal. prev_ok is false after a cut or a size change.
         bool prev_ok = false;
         field prev;
+        // LR201 (MVecEstCutJump): the running level of the unexplained share.
+        // The GPU keeps it in texel (1,0) of the cut texture.
+        bool cut_ok = false;
+        float cut_level = 0.0f;
     };
 
     // Confidence (LR188). Old: 1 - best / (detail + 0.32), which gave a flat
@@ -480,7 +502,7 @@ namespace mgpu::flow_ref
     // the best match leaves unexplained, each block capped at 2 so a few
     // wild blocks cannot decide it. A cut needs a quarter of the blocks to
     // have detail - a mostly flat picture is never called a cut.
-    struct cut_info { float mean_resid = 0, mean_conf = 0; bool cut = false; };
+    struct cut_info { float mean_resid = 0, mean_conf = 0; bool cut = false; bool held = false; };
     inline cut_info cut_check(const field &f, const params &pr)
     {
         cut_info c;
@@ -493,8 +515,142 @@ namespace mgpu::flow_ref
         }
         c.mean_conf = (float)(k / (double)std::max<size_t>(1, f.v.size()));
         c.mean_resid = n ? (float)(r / (double)n) : 0.0f;
-        c.cut = pr.cut_ratio > 0.0f && n * 4 >= f.v.size() && c.mean_resid > pr.cut_ratio;
+        // LR214: with MVecEstFix, MVecEstFixCut can raise the whole-frame cut
+        // threshold (never lower it).
+        const float thr = (pr.fix && pr.fix_cut > pr.cut_ratio) ? pr.fix_cut : pr.cut_ratio;
+        c.cut = pr.cut_ratio > 0.0f && n * 4 >= f.v.size() && c.mean_resid > thr;
         return c;
+    }
+
+    // LR201 kernel 7, second half (MVecEstCutJump): a cut that is not a jump
+    // above the recent level is held back; the level then follows the
+    // unexplained share by 1/4 per frame (always, cut or not).
+    inline void cut_hold(cut_info &c, const params &pr, state *st)
+    {
+        if (st == nullptr) return;
+        const float lvl = st->cut_ok ? st->cut_level : c.mean_resid;
+        if (c.cut && pr.cut_jump > 0.0f && c.mean_resid - lvl <= pr.cut_jump) { c.cut = false; c.held = true; }
+        st->cut_level = st->cut_ok ? lvl + 0.25f * (c.mean_resid - lvl) : c.mean_resid;
+        st->cut_ok = true;
+    }
+
+    // LR201 kernels 11/12 (MVecEstCheck): the self-check. For each level-1
+    // block, how much of its detail the FINAL vector (after smoothing, fill,
+    // temporal and anchor - what is sent on) leaves unexplained, with the
+    // previous frame sampled bilinearly at the sub-pixel vector. x = that
+    // share (4 = no detail to judge), y = the matcher's own share for the
+    // best offset (match().w), so x - y is what the later steps added.
+    struct check_info { float mean_err = 0, bad_frac = 0, mean_match = 0; int n = 0; };
+    inline float bilin(const img &m, float x, float y)
+    {
+        const int x0 = (int)std::floor(x), y0 = (int)std::floor(y);
+        const float tx = x - (float)x0, ty = y - (float)y0;
+        const float a = m.at(x0, y0), b = m.at(x0 + 1, y0), c = m.at(x0, y0 + 1), d = m.at(x0 + 1, y0 + 1);
+        return (a + (b - a) * tx) + ((c + (d - c) * tx) - (a + (b - a) * tx)) * ty;
+    }
+    // LR211 kernel 13: one block's self-check error for one vector (see self_check)
+    inline float block_err(const img &cur, const img &prv, int bx, int by, float vx, float vy, bool zero_mean)
+    {
+        const int cx = bx * 4 + 2, cy = by * 4 + 2;
+        float cw[64], pw[64], mc = 0, mp = 0;
+        for (int j = 0; j < 8; ++j)
+            for (int i = 0; i < 8; ++i)
+            {
+                const float a = cur.at(cx + i - 4, cy + j - 4);
+                const float b = bilin(prv, (float)(cx + i - 4) + vx, (float)(cy + j - 4) + vy);
+                cw[j * 8 + i] = a; pw[j * 8 + i] = b; mc += a; mp += b;
+            }
+        mc *= 1.0f / 64.0f; mp *= 1.0f / 64.0f;
+        float energy = 0, s = 0;
+        for (int k = 0; k < 64; ++k)
+        {
+            energy += std::fabs(cw[k] - mc);
+            s += zero_mean ? std::fabs((cw[k] - mc) - (pw[k] - mp)) : std::fabs(cw[k] - pw[k]);
+        }
+        return (energy / 64.0f >= 0.0025f) ? std::min(s / energy, 3.0f) : 4.0f;
+    }
+    inline float med8(float x[8])
+    {
+        std::sort(x, x + 8);
+        return x[3];   // lower median, as the shader
+    }
+    // LR211 kernel 13 (MVecEstFix): per-area repair of the final field.
+    inline field repair(const img &cur, const img &prv, const field &fin, const field &raw, bool zero_mean,
+                        bool gok, float gx, float gy)
+    {
+        field out = fin;
+        for (int by = 0; by < fin.h; ++by)
+            for (int bx = 0; bx < fin.w; ++bx)
+            {
+                const vec4 &v = fin.at(bx, by);
+                // a window that leaves the frame (here or where its vector points) samples
+                // clamped edge pixels: its error says nothing, so it is left alone
+                const float x0 = (float)(bx * 4 - 2), y0 = (float)(by * 4 - 2), x1 = x0 + 8.0f, y1 = y0 + 8.0f;
+                const float lw = (float)(cur.w - 1), lh = (float)(cur.h - 1);
+                if (x0 < 0 || y0 < 0 || x1 > lw || y1 > lh || x0 + v.x < 0 || y0 + v.y < 0 || x1 + v.x > lw || y1 + v.y > lh)
+                    continue;
+                const float e0 = block_err(cur, prv, bx, by, v.x, v.y, zero_mean);
+                if (!(e0 > 0.5f && e0 < 3.5f)) continue;
+                float nx[8], ny[8]; int q = 0;
+                for (int j = -1; j <= 1; ++j)
+                    for (int i = -1; i <= 1; ++i)
+                        if (i != 0 || j != 0) { nx[q] = fin.at(bx + i, by + j).x; ny[q] = fin.at(bx + i, by + j).y; ++q; }
+                const float mx = med8(nx), my = med8(ny);
+                const vec4 &rv = raw.at(bx, by);
+                float be = 1e30f, bvx = v.x, bvy = v.y;
+                auto test = [&](float x, float y) { const float e = block_err(cur, prv, bx, by, x, y, zero_mean); if (e < be) { be = e; bvx = x; bvy = y; } };
+                if (gok) test(gx, gy);
+                test(mx, my);
+                test(rv.x, rv.y);
+                vec4 &o = out.px(bx, by);
+                if (be < e0 * 0.8f) { o.x = bvx; o.y = bvy; }
+                if (std::min(be, e0) >= 1.0f && gok) { o.x = gx; o.y = gy; }
+            }
+        return out;
+    }
+    inline field self_check(const img &cur, const img &prv, const field &fin, const field &matched, bool zero_mean,
+                            check_info *ci = nullptr)
+    {
+        field out(fin.w, fin.h);
+        double se = 0, sm = 0; size_t n = 0, bad = 0;
+        for (int by = 0; by < fin.h; ++by)
+            for (int bx = 0; bx < fin.w; ++bx)
+            {
+                const vec4 &v = fin.at(bx, by);
+                const int cx = bx * 4 + 2, cy = by * 4 + 2;
+                float cw[64], pw[64], mc = 0, mp = 0;
+                for (int j = 0; j < 8; ++j)
+                    for (int i = 0; i < 8; ++i)
+                    {
+                        const float a = cur.at(cx + i - 4, cy + j - 4);
+                        const float b = bilin(prv, (float)(cx + i - 4) + v.x, (float)(cy + j - 4) + v.y);
+                        cw[j * 8 + i] = a; pw[j * 8 + i] = b; mc += a; mp += b;
+                    }
+                mc *= 1.0f / 64.0f; mp *= 1.0f / 64.0f;
+                float energy = 0, s = 0;
+                for (int k = 0; k < 64; ++k)
+                {
+                    energy += std::fabs(cw[k] - mc);
+                    s += zero_mean ? std::fabs((cw[k] - mc) - (pw[k] - mp)) : std::fabs(cw[k] - pw[k]);
+                }
+                const float e = (energy / 64.0f >= 0.0025f) ? std::min(s / energy, 3.0f) : 4.0f;
+                const float mw = matched.at(bx, by).w;
+                out.px(bx, by) = vec4{ e, mw, 0.0f, 0.0f };
+                if (e < 4.0f)
+                {
+                    se += std::min(e, 2.0f); ++n;
+                    if (e > 0.5f) ++bad;
+                    sm += (mw < 4.0f) ? std::min(mw, 2.0f) : std::min(e, 2.0f);
+                }
+            }
+        if (ci != nullptr)
+        {
+            ci->n = (int)n;
+            ci->mean_err = n ? (float)(se / (double)n) : 0.0f;
+            ci->mean_match = n ? (float)(sm / (double)n) : 0.0f;
+            ci->bad_frac = n ? (float)((double)bad / (double)n) : 0.0f;
+        }
+        return out;
     }
 
     // Kernel 4.
@@ -565,6 +721,7 @@ namespace mgpu::flow_ref
         std::vector<float> mx, my;   // full-resolution vectors (DLSS convention: previous - current)
         field fin;                   // the smoothed finest field
         cut_info cut;
+        check_info check;            // LR201 (MVecEstCheck), when params::check
         plan_t pl;
         gmotion gm;                  // this frame's camera motion (coarsest-level pixels)
     };
@@ -601,6 +758,7 @@ namespace mgpu::flow_ref
         }
         if (st != nullptr) { st->gm_ok = r.gm.ok; st->gx = r.gm.x; st->gy = r.gm.y; }
         r.cut = cut_check(f[1], pr);
+        cut_hold(r.cut, pr, st);   // LR201 (MVecEstCutJump)
         depth_in dp; dp.d = depth; dp.inverted = depth_inverted; dp.fw = cur.w; dp.fh = cur.h;
         const bool dok = pr.depth && dp.ok();
         const float scale = (float)cur.w / (float)pc.lv[1].w;
@@ -608,8 +766,11 @@ namespace mgpu::flow_ref
         block_depth bd;
         if (dok) bd = make_block_depth(dp, f[1].w, f[1].h, scale);
         r.fin = smooth(f[1], pr.fill, dok ? &bd : nullptr, pr.global && r.gm.ok, r.gm.x * gmul, r.gm.y * gmul);
+        if (pr.fix)   // LR211 (MVecEstFix)
+            r.fin = repair(pc.lv[1], pp.lv[1], r.fin, f[1], pr.zero_mean, pr.global && r.gm.ok, r.gm.x * gmul, r.gm.y * gmul);
         if (st != nullptr) { st->prev_ok = !r.cut.cut; if (!r.cut.cut) st->prev = r.fin; }   // LR194
-        if (r.cut.cut)
+        if ((pr.check || pr.fix) && !r.cut.cut) (void)self_check(pc.lv[1], pp.lv[1], r.fin, f[1], pr.zero_mean, &r.check);   // LR201
+        if (r.cut.cut)   // LR214: a whole-frame cut applies with MVecEstFix too (at fix_cut)
         {
             // kernel 5: zero vectors on a cut, or (LR195) the camera motion
             if (pr.cut_global && r.gm.ok)

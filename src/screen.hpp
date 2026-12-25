@@ -219,7 +219,8 @@ void draw_fps_hud(ID3D12GraphicsCommandList *cl,
                   const char (*status)[48] = nullptr, int n_status = 0,   // ST1: StatusHud=1 lines
                   double bus_out_gbs = -1.0, double bus_in_gbs = -1.0,   // BW1: < 0 hides the BUS lines
                   double lat_ms = -1.0, double ready_ms = -1.0, double queue = -1.0,   // HUD3: ADVANCED (mode 3)
-                  double game_gbs = -1.0, double tot_out = -1.0, double tot_in = -1.0);   // BW5
+                  double game_gbs = -1.0, double tot_out = -1.0, double tot_in = -1.0,
+                  const char *mv_word = nullptr);   // BW5
 
 // CK1: up to two short lines (clock, stopwatch) in a box at the top-right.
 // SV1: screen saver - black, or (style 1) ATOMIC MGPU BRIDGE drifting in dim grey.

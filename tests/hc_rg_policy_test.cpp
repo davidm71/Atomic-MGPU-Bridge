@@ -244,13 +244,134 @@ static void hc3_gp6_tests()
     }
 }
 
+// RB3 (LR219): a gap too small to matter, and the automatic settings.
+static void rb3_tests()
+{
+    using namespace rgpolicy;
+    CHECK(gap_is_close(0.57, 0.60, 100));     // the lab, 14:08 log: 5.5 %, 0.03 ms - was refused
+    CHECK(!gap_is_close(0.69, 0.98, 100));    // the lab, 14:06 log: 0.29 ms
+    CHECK(!gap_is_close(9.10, 9.46, 100));    // Black Myth, psc9b: 3.9 % of a long copy - still refused
+    CHECK(!gap_is_close(9.70, 14.10, 100));   // the 6-frame stumble (R15)
+    CHECK(!gap_is_close(0.57, 0.60, 0) && !gap_is_close(0.0, 0.05, 100) && !gap_is_close(0.0, 0.0, 100));
+    CHECK(gpu_time_mode(-1, true) == 3 && gpu_time_mode(-1, false) == 0 && gpu_time_mode(0, true) == 0);
+    CHECK(gpu_time_mode(1, true) == 1 && gpu_time_mode(2, false) == 2 && gpu_time_mode(7, true) == 0);
+    CHECK(min_gap_us(-1, true) == 100 && min_gap_us(-1, false) == 0 && min_gap_us(0, true) == 0);
+    CHECK(min_gap_us(250, false) == 250 && min_gap_us(99999, true) == 1000);
+    // LR221: slot_ms - the median on the game's thread, the fastest pass in the background
+    {
+        const double v[3] = { 1.0, 2.0, 3.0 };
+        const int o[6][3] = { {0,1,2},{0,2,1},{1,0,2},{1,2,0},{2,0,1},{2,1,0} };
+        for (const auto &p : o)
+        {
+            CHECK(slot_ms(v[p[0]], v[p[1]], v[p[2]], false) == 2.0);
+            CHECK(slot_ms(v[p[0]], v[p[1]], v[p[2]], true) == 1.0);
+        }
+        CHECK(slot_ms(1, 1, 5, false) == 1.0 && slot_ms(1, 5, 1, false) == 1.0 && slot_ms(5, 1, 1, false) == 1.0);
+        CHECK(slot_ms(1, 5, 5, false) == 5.0 && slot_ms(5, 1, 5, false) == 5.0 && slot_ms(5, 5, 1, false) == 5.0);
+        CHECK(slot_ms(4, 4, 4, false) == 4.0 && slot_ms(4, 4, 4, true) == 4.0);
+        // two passes disturbed by the game: even in the background; a slot slow in every pass still shows
+        CHECK(slot_ms(2.54, 3.49, 3.40, true) == 2.54 && slot_ms(3.49, 3.50, 3.47, true) > 3.4);
+    }
+    { script s; measured m{ true, copy_end::done, 5.5 }; m.close = true; s.m = { m };   // accepted at once
+      const plan p = run(2, 3.0, s); CHECK(p.made == 1 && p.chosen == 0 && !p.abort); }
+    { script s; s.m = { measured{ true, copy_end::done, 5.5 } };                         // not close: a new ring, as before
+      const plan p = run(2, 3.0, s); CHECK(p.made == 2 && p.chosen == 1); }
+}
+
+static void rg6_tests()   // LR225: which slots are timed again, and what that decides
+{
+    using namespace rgpolicy;
+    bool m[12];
+    {   // the 2026-12-23 lab run: slots 6 and 9 of a good ring met the game's copy in every pass
+        double ms[10] = { 1.40, 1.41, 1.40, 1.42, 1.41, 1.40, 2.10, 1.41, 1.40, 2.08 };
+        CHECK(slow_slots(ms, 10, 3.0, 0, m) == 2u); CHECK(m[6] && m[9] && !m[0] && !m[8]);
+        ms[6] = 1.41; ms[9] = 1.42;                      // clean once out of step
+        CHECK(slow_slots(ms, 10, 3.0, 0, m) == 0u); CHECK(!m[6]);
+        ms[6] = 2.09;                                    // memory that is really slow stays marked
+        CHECK(slow_slots(ms, 10, 3.0, 0, m) == 1u); CHECK(m[6] && !m[9]);
+    }
+    { double ms[3] = { 1.40, 1.46, 1.40 };               // the same limits as the check itself: percent, then microseconds
+      CHECK(slow_slots(ms, 3, 3.0, 0, m) == 1u); CHECK(slow_slots(ms, 3, 5.0, 0, m) == 0u); CHECK(slow_slots(ms, 3, 3.0, 100, m) == 0u); }
+    { double ms[3] = { 0.0, -1.0, 0.0 }; CHECK(slow_slots(ms, 3, 3.0, 0, m) == 0u); }   // nothing timed
+    CHECK(slow_slots(nullptr, 0, 3.0, 0, m) == 0u);
+}
+
+static void rg7_tests()   // LR226: a ring is given up only on proof
+{
+    using namespace rgpolicy;
+    { slow_proof p(3.0, 100); bool r = false;                 // slow memory in a quiet card: proven on the 4th round
+      for (int i = 0; i < 3; ++i) { r = p.round(5, 9.05, 14.1, 9.10, 9.0); CHECK(!r); }
+      CHECK(p.round(5, 9.05, 14.0, 9.10, 9.0)); CHECK(p.strikes(5) == 4u && p.strikes(6) == 0u); }
+    { slow_proof p(3.0, 100);                                 // RoboCop: the fastest slot is slow as well - no evidence
+      for (int i = 0; i < 50; ++i) CHECK(!p.round(2, 15.2, 15.95, 11.1, 11.07));
+      CHECK(p.strikes(2) == 0u); }
+    { slow_proof p(3.0, 100);                                 // one full-speed copy clears it, however late
+      for (int i = 0; i < 3; ++i) CHECK(!p.round(9, 11.1, 15.0, 11.1, 11.07));
+      CHECK(!p.round(9, 15.0, 11.2, 15.0, 11.07)); CHECK(p.strikes(9) == 0u); }
+    { slow_proof p(3.0, 100); CHECK(!p.round(999, 1, 2, 1, 1)); CHECK(!p.round(0, 1, 0.0, 1, 1)); CHECK(!p.round(0, 1, 2, 1, 0.0)); }
+    CHECK(proof_ms(true) < proof_ms(false));
+    {   // a not-proven ring stops the search and is used
+        measured u{ true, copy_end::done, 44.1 }; u.unproven = true;
+        script s; s.m = { u }; const plan p = run(2, 3.0, s); CHECK(p.made == 1 && p.chosen == 0 && !p.abort);
+    }
+    {   // a ring proven slow, then a not-proven one with a bigger number: the second is used
+        measured a{ true, copy_end::done, 30.0 }, u{ true, copy_end::done, 44.0 }; u.unproven = true;
+        script s; s.m = { a, u }; const plan p = run(2, 3.0, s); CHECK(p.made == 2 && p.chosen == 1 && p.release[0] && !p.release[1]);
+    }
+    {   // random load: how often is a good ring blamed, how often is a bad one caught?
+        unsigned seed = 1; auto rnd = [&] { seed = seed * 1103515245u + 12345u; return (double)((seed >> 16) & 0x7fff) / 32768.0; };
+        for (double busy : { 0.0, 0.3, 0.6, 0.85 }) {
+            int blamed = 0, caught = 0;
+            for (int run_i = 0; run_i < 2000; ++run_i) {
+                auto copy = [&](double base) { return rnd() < busy ? base * (1.1 + 0.4 * rnd()) : base * (1.0 + 0.01 * rnd()); };
+                slow_proof g(3.0, 100), bad(3.0, 100); bool gd = false, bd = false, clear = false;
+                for (int i = 0; i < 12; ++i) {
+                    const double v = copy(11.0);
+                    if (!clear && !gd) { gd = g.round(1, copy(11.0), v, copy(11.0), 11.0); clear = g.at_speed(v, 11.0, 1.0); }
+                    if (!bd) bd = bad.round(1, copy(11.0), copy(15.0), copy(11.0), 11.0);
+                }
+                blamed += gd; caught += bd;
+            }
+            std::printf("rg7: load %.0f%%: good ring blamed %d of 2000, slow ring caught %d of 2000\n", busy * 100, blamed, caught);
+            CHECK(blamed <= 10); if (busy <= 0.3) CHECK(caught >= 1700);
+        }
+    }
+}
+
+static void rg8_tests()   // LR227: the verdict in play on a ring kept without proof
+{
+    using rgpolicy::later;
+    const double calm[6] = { 11.42, 11.43, 11.41, 11.40, 11.41, 11.39 }, busy[6] = { 14.6, 13.4, 14.2, 14.1, 14.4, 13.7 }, bad[6] = { 9.1, 9.1, 9.1, 9.1, 14.0, 13.9 };
+    { later l; for (int i = 0; i < 30; ++i) CHECK(!l.window(calm, 6)); }                      // a proven ring: nothing to say
+    { later l; l.arm(); unsigned said = 0; for (int i = 0; i < 30; ++i) said += l.window(i == 4 ? calm : busy, 6);
+      CHECK(said == 1 && l.even()); }                                                          // RoboCop: one calm window is enough
+    { later l; l.arm(); unsigned said = 0; for (int i = 0; i < 30; ++i) said += l.window(bad, 6); CHECK(said == 1 && !l.even() && l.worth_saying() && l.spread() > 50.0); }
+    { later l; CHECK(!l.worth_saying()); l.arm(); for (int i = 0; i < 10; ++i) (void)l.window(calm, 6); CHECK(!l.worth_saying()); }
+    {   // LR228: the shared heap - four rings, none shown even: the least uneven one is used
+        script s; s.m = { rgpolicy::measured{ true, rgpolicy::copy_end::done, 39.8 }, rgpolicy::measured{ true, rgpolicy::copy_end::done, 12.0 }, rgpolicy::measured{ true, rgpolicy::copy_end::done, 20.0 }, rgpolicy::measured{ true, rgpolicy::copy_end::done, 15.0 } };
+        const rgpolicy::plan p = run(2, 3.0, s); CHECK(p.made == 4 && p.chosen == 1 && !p.settled[1]); }
+}
+
 int main()
 {
+    rg8_tests();
+    rg7_tests();
+    rg6_tests();
+    rb3_tests();
     rg_removed_on_make_tests();
     hc_tests();
     hc3_gp6_tests();
     classify_tests();
     ring_tests();
+    {   // PS5 (LR244)
+        using ::mgpu::gppolicy::picture_covers;
+        CHECK(picture_covers(true, false, true, false) && picture_covers(true, false, false, false));   // plain picture: as before
+        CHECK(picture_covers(true, false, true, true) && picture_covers(true, false, false, true));     // as before
+        CHECK(picture_covers(true, true, true, false));                                                 // the panel on it: new
+        CHECK(!picture_covers(true, true, false, false));                                               // PanelPresentSkip=0
+        CHECK(!picture_covers(true, true, true, true));                                                 // another size: never with the panel
+        for (int i = 0; i < 8; ++i) CHECK(!picture_covers(false, (i & 1) != 0, (i & 2) != 0, (i & 4) != 0));   // console, peek, Alt+Tab
+    }
     std::printf("hc_rg_policy_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

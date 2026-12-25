@@ -137,6 +137,26 @@ inline bool plain_vector_format(unsigned f)
     return f == FMT_R32G32B32A32_FLOAT || f == FMT_R16G16B16A16_FLOAT ||
            f == FMT_R32G32_FLOAT || f == FMT_R16G16_FLOAT;
 }
+// MV1 (LR242): formats that can never be motion vectors - depth and one-channel
+// ones. RoboCop, 2026-12-24 19:29: the game freed its vector texture between the
+// intro and play, a one-channel texture (R32_FLOAT) took its address, and the arm
+// sized the lane from that. The one-channel integer formats are not here: an
+// engine may pack two values into one.
+inline bool never_vectors(unsigned f)
+{
+    return (f >= 19u && f <= 22u) ||                 // R32G8X24 depth-stencil family
+           (f >= 39u && f <= 41u) ||                 // R32 typeless, D32, R32_FLOAT
+           (f >= 44u && f <= 47u) ||                 // R24G8 depth-stencil family
+           (f >= 53u && f <= 56u) || f == 58u ||     // R16 typeless, float, D16, unorm, snorm
+           f == 60u || f == 61u || f == 63u || f == 65u;   // R8 typeless, unorm, snorm, A8
+}
+// At the arm: hold for another texture, for at most this long in all. After that
+// it starts as before, and a real vector texture is followed live (format_ok).
+const unsigned long long WRONG_FORMAT_HOLD_MS = 30000ull;
+inline bool arm_holds(unsigned fmt, unsigned long long since_ms, unsigned long long now_ms)
+{
+    return never_vectors(fmt) && (since_ms == 0ull || now_ms - since_ms < WRONG_FORMAT_HOLD_MS);
+}
 // `lane_fmt` is the format the lane has now, `got` the refused one, and
 // `fp_fmt` the format GetCopyableFootprints reported for `got`'s subresource 0.
 inline bool format_ok(bool depth, unsigned lane_fmt, unsigned got, unsigned fp_fmt)
@@ -144,7 +164,8 @@ inline bool format_ok(bool depth, unsigned lane_fmt, unsigned got, unsigned fp_f
     if (fp_fmt != got) return false;           // planar / multi-plane: never one texture
     if (got == lane_fmt) return true;          // a size-only change
     if (depth) return false;                   // depth: another format is another resource
-    return plain_vector_format(lane_fmt) && plain_vector_format(got);
+    // MV1 (LR242): a lane that was armed on something that is not vectors at all takes the real ones.
+    return (plain_vector_format(lane_fmt) || never_vectors(lane_fmt)) && plain_vector_format(got);
 }
 
 // What to do with a shape refused `frames` frames in a row.

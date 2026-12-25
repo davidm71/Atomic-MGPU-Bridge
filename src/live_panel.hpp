@@ -65,6 +65,7 @@ bool take_reopen();
     // does in DcompOverlay mode, instead of only a tab behind Home. nullptr /
     // false: closed or the runtime is going away.
     void set_picture_panel(void *runtime, bool open);
+    void *pic_runtime();   // RF1 (LR218): the runtime set above, or nullptr
 
     // PO1 "panel only" (PanelOnly=1, the default; needs PanelOverPicture=1):
     // Home opens only the MGPU panel - ReShade's own menu stays closed (its

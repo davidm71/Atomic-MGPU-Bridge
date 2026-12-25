@@ -99,7 +99,11 @@ your `nvngx_dlssnr.dll` - is available to Patreon supporters.
    multiplier fits your monitor (about 40 fps for 4x on a 240 Hz screen). Without a cap
    the second card skips game frames and motion judders.
 5. Press `CTRL+ALT+H` for the HUD. NR SKIP near 0 means the second card is keeping up.
-6. Set the game's resolution before the bridge starts; restart the game after changing it.
+6. Give your Windows user the right **Lock pages in memory** (needs Windows Pro): run `secpol.msc`, open
+   Local Policies > User Rights Assignment > Lock pages in memory, add your user, then
+   restart Windows. The bridge can then use large memory blocks for the copies between the
+   cards, which keeps their speed even. Without it the bridge still works, with ordinary memory.
+7. Set the game's resolution before the bridge starts; restart the game after changing it.
    Changing DLSS quality or the DLSS model while playing is fine - the bridge follows it.
 
 ## Measured
@@ -141,6 +145,17 @@ All of them can be changed in the panel's hotkey section: Ctrl and/or Alt with A
 
 ## If a game misbehaves
 
+**Rougher than usual in one session.** Frames are copied between the cards through system
+memory, and some launches get slower memory than others. Restart Windows and try again; large
+memory blocks are easiest to get soon after a restart.
+
+**A crash with RivaTuner (MSI Afterburner's overlay) running.** Set RivaTuner's "Application
+detection level" to None for that game, or close RivaTuner. If it still crashes, turn off the
+Steam overlay for the game.
+
+**Games with anti-cheat.** If a game's anti-cheat blocks ReShade, the bridge cannot run there.
+Halo: Campaign Evolved is one such game as of December 2026.
+
 Since 3.157 the bridge skips the game's own Present while its picture covers the game window (`GamePresentSkip=2`). If a game freezes or stutters, or an in-game frame counter or overlay stops updating, set `GamePresentSkip=0` in mgpu.ini. Games whose swap chain uses a frame-latency waitable object are left alone automatically.
 
 **The panel key (Home) also does something in the game.** The panel opens on ReShade's overlay key, and the game still receives that key - in The Witcher 3, Home hides the HUD, so opening the panel also hid the dialogue. Rebind that action in the game's key bindings, or move the panel to a key the game does not use: in the game's `ReShade.ini` and `ReShade2.ini`, under `[INPUT]`, set `KeyOverlay=35,0,0,0` (35 = End; the numbers are key code, Ctrl, Shift, Alt). Shift + that key still opens ReShade's own menu.
@@ -180,3 +195,18 @@ CORPORATION & AFFILIATES); their license texts are in `src/third_party/fsr1/LICE
 
 Upstream's development records (`RESULTS.md`, `METHOD.md`, `ARCHITECTURE.md`, `history/`),
 which some of those files refer to, are in the upstream repository.
+
+### Legal notes
+
+- **Independent project.** Not affiliated with, endorsed by or supported by NVIDIA, AMD,
+  Intel, any game publisher or the ReShade project. NVIDIA, GeForce, RTX, DLSS and Reflex are
+  trademarks of NVIDIA Corporation; AMD, Radeon and FidelityFX are trademarks of Advanced
+  Micro Devices, Inc. Names are used only to say what the software works with.
+- **No vendor files included.** This repository and its releases contain no NVIDIA
+  binaries (`nvngx_*.dll`, `_nvngx.dll`, model files) and no game files. You supply your
+  own, from software you are licensed to use, and you are responsible for following those
+  licences and the games' terms.
+- **Use at your own risk.** Provided "as is" under the MIT License, with no warranty. Do not
+  use it in online games or games with anti-cheat.
+- **Takedown requests.** If you believe something here infringes your rights, open an
+  issue or contact davidm71 on GitHub and it will be looked at promptly.

@@ -1,6 +1,7 @@
 // gamepresent.cpp - GP1/GP2 (experiment). See gamepresent.hpp.
 #include "gamepresent.hpp"
 #include "diag.hpp"
+#include "flight_rec.hpp"
 #include "gpu1_context.hpp"   // ui_ini_read, dcomp_visual_rooted, gp_brake
 #include "hookprobe.hpp"      // LR154 (GP4): foreign()
 #include "hc_rg_policy.hpp"    // LR158b (GP6): gppolicy::choose
@@ -44,6 +45,8 @@ const unsigned long long WARMUP_MS = 10000ull;       // GP2: the picture runs th
 const unsigned long long WARMUP_RESET_MS = 2000ull;
 const unsigned long long IDLE_MS = 250ull;
 std::atomic<unsigned> g_latency{2};                  // GamePresentLatency (1..3); GP3: atomic
+
+std::atomic<bool> g_with_panel{true};                // PS5 (LR244): PanelPresentSkip - keep skipping while the panel is up on the picture
 
 thread_local int t_depth = 0;                        // GP2: re-entry guard
 // LR154 (GP4): re-entries nested inside one call. The Steam overlay patches a jump
@@ -145,8 +148,10 @@ void log_window(unsigned long long now)
 // Own-window mode: bw_on_top() - the bridge window is live, top-most over the
 // game's window, the game (or this process) is in front, and the picture is not
 // stepped aside (CTRL+ALT+F6, the ReShade console, a size change). The panel
-// drawn on the picture (BT5) also lets presents through: the game's frames come
-// back whenever anything but the plain picture is up. Logged once per mode.
+// drawn on the picture (BT5) let presents through as well until LR244 (PS5): the
+// picture is still on top then, so Windows composed two full pictures on one
+// monitor and the bridge's Present call went from 2.5 to 7.5 ms (RoboCop,
+// 2026-12-24: 214 -> 98-116 fps). PanelPresentSkip=0 brings that back. Logged once per mode.
 bool picture_up()
 {
     static std::atomic<int> said{-1};
@@ -157,10 +162,11 @@ bool picture_up()
             ? "[MGPU][PS1] picture check: DcompOverlay=1 - the game's Present may be skipped while the picture is "
               "composed onto the game's window."
             : "[MGPU][PS1] picture check: the bridge's own window (DcompOverlay=0) - the game's Present may be skipped "
-              "while that window is on top of the game's window; CTRL+ALT+F6, the ReShade console or panel, or another "
-              "program in front lets the game's frames through again.");
+              "while that window is on top of the game's window; CTRL+ALT+F6, the ReShade console or another program in "
+              "front lets the game's frames through again. The panel on the picture does so only with PanelPresentSkip=0.");
     if (overlay) return mgpu::gpu1::dcomp_visual_rooted();
-    return mgpu::gpu1::bw_on_top() && !mgpu::gpu1::bw_panel();
+    return mgpu::gppolicy::picture_covers(mgpu::gpu1::bw_on_top(), mgpu::gpu1::bw_panel(),
+                                          g_with_panel.load(std::memory_order_relaxed), mgpu::gpu1::size_differs());   // PS5 (LR244)
 }
 
 // One game Present: true = it was skipped (the caller returns S_OK).
@@ -183,6 +189,7 @@ bool try_skip(UINT flags)
     const double t0 = now_ms();
     const int r = mgpu::gpu1::gp_brake(g_latency.load(std::memory_order_relaxed), 100u, &ovr);
     const double w = now_ms() - t0;
+    mgpu::flight::game_wait(w);   // FL1 (LR241): a wait on purpose, not the game's own time
     if (r == 2) { stop("a graphics device reported lost (a fence read 2^64-1)"); ++g_pass_other; return false; }
     if (r == 3) { ++g_pass_idle; g_streak = false; return false; }
     if (r == 1)
@@ -564,6 +571,7 @@ bool on()
         v = (k == 2) ? 2 : (k != 0 ? 1 : 0);   // LR155: 2 = GP5
         int lat = mgpu::gpu1::ui_ini_read("GamePresentLatency", 2);
         g_latency.store((unsigned)(lat < 1 ? 1 : (lat > 3 ? 3 : lat)), std::memory_order_relaxed);
+        g_with_panel.store(mgpu::gpu1::ui_ini_read("PanelPresentSkip", 1) != 0, std::memory_order_relaxed);   // PS5 (LR244)
         g_on.store(v);
     }
     return v != 0;

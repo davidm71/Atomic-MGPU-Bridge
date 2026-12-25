@@ -608,6 +608,8 @@ void set_picture_panel(void *runtime, bool open)
         g_pic_rt.store(nullptr, std::memory_order_relaxed);
 }
 
+void *pic_runtime() { return g_pic_rt.load(std::memory_order_relaxed); }   // RF1
+
 bool panel_only()
 {
     int v = g_po_on.load(std::memory_order_relaxed);
@@ -656,7 +658,7 @@ void note_opened_on(void *runtime, bool open)
 // the panel is treated as gone - the flag is cleared and the input released.
 void block_game_input(reshade::api::effect_runtime *game_runtime)
 {
-    if (!on() || game_runtime == nullptr) return;
+    if (!on()) return;   // LV1 (LR224): without a runtime to call, the guard below still runs
     if (g_live.load(std::memory_order_relaxed) == 0) return;
 
     const unsigned long long now  = GetTickCount64();
@@ -665,7 +667,7 @@ void block_game_input(reshade::api::effect_runtime *game_runtime)
 
     if (age <= GUARD_BLOCK_MS)
     {
-        game_runtime->block_input_next_frame();
+        if (game_runtime != nullptr) game_runtime->block_input_next_frame();
         return;
     }
     if (age >= GUARD_RELEASE_MS && g_live.exchange(0, std::memory_order_relaxed) != 0)

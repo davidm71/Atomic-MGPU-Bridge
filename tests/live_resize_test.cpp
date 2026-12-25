@@ -1,6 +1,7 @@
 // live_resize_test.cpp - LR1 (LR97): following a motion-vector / depth size or
 // format change while the game runs. g++ -std=c++17 -I src tests/live_resize_test.cpp
 #include <cstdio>
+#include <initializer_list>
 #include "live_resize.hpp"
 
 using namespace mgpu::live_resize;
@@ -115,6 +116,19 @@ int main()
     CHECK(decide(NEED_FRAMES - 1, true, 10, 20, false) == step::wait);  // still only after the frames
     CHECK(decide(NEED_FRAMES, false, 10, 20, false) == step::refuse_format);   // format first
     CHECK(decide(NEED_FRAMES, true, 10, 20, true) == step::post);
+
+    // ---- MV1 (LR242): RoboCop armed on R32_FLOAT (41); the real vectors (34) came 3 s later.
+    CHECK(format_ok(false, 41, FMT_R16G16_FLOAT, FMT_R16G16_FLOAT));     // now followed
+    CHECK(!format_ok(false, 41, 24, 24));                                // but only to a vector format
+    CHECK(!format_ok(true, 41, FMT_R16G16_FLOAT, FMT_R16G16_FLOAT));     // depth: as strict as before
+    for (unsigned f : { 19u, 20u, 21u, 22u, 39u, 40u, 41u, 44u, 45u, 46u, 47u, 53u, 54u, 55u, 56u, 58u, 60u, 61u, 63u, 65u })
+        CHECK(never_vectors(f));
+    for (unsigned f : { 1u, 2u, 9u, 10u, 11u, 13u, 15u, 16u, 17u, 18u, 23u, 24u, 26u, 28u, 33u, 34u, 35u, 36u, 37u, 38u, 42u, 43u, 48u, 49u, 57u, 59u, 62u, 64u })
+        CHECK(!never_vectors(f));   // every two-or-more-channel or packed format arms exactly as before
+    CHECK(arm_holds(41, 0, 5000));                                       // first seen: hold
+    CHECK(arm_holds(41, 5000, 5000 + WRONG_FORMAT_HOLD_MS - 1));
+    CHECK(!arm_holds(41, 5000, 5000 + WRONG_FORMAT_HOLD_MS));            // bounded: the picture always starts
+    CHECK(!arm_holds(FMT_R16G16_FLOAT, 0, 5000) && !arm_holds(FMT_R16G16B16A16_FLOAT, 0, 5000) && !arm_holds(33, 0, 5000));
 
     // held shapes
     {

@@ -412,7 +412,7 @@ void draw_fps_hud(ID3D12GraphicsCommandList *cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv
                   double gen_fps, const char (*status)[48], int n_status,
                   double bus_out_gbs, double bus_in_gbs,
                   double lat_ms, double ready_ms, double queue,
-                  double game_gbs, double tot_out, double tot_in)
+                  double game_gbs, double tot_out, double tot_in, const char *mv_word)
 {
     if (cl == nullptr || width == 0 || height == 0 || mode == 0) return;
 
@@ -424,8 +424,8 @@ void draw_fps_hud(ID3D12GraphicsCommandList *cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv
     const int pad = px * 4;
     const int line_h = 7 * px;
 
-    // Up to 15 FPS lines (FG1, HUD3, BW5) and 6 status lines (ST1).
-    static const int MAXL = 21;
+    // Up to 16 FPS lines (FG1, HUD3, BW5, MVS1) and 6 status lines (ST1).
+    static const int MAXL = 22;
     char text[MAXL][48] = {};
     bool is_status[MAXL] = {};
     int lines = 0;
@@ -446,6 +446,7 @@ void draw_fps_hud(ID3D12GraphicsCommandList *cl, D3D12_CPU_DESCRIPTOR_HANDLE rtv
         snprintf(text[lines++], 48, "NR GPU   %.2f MS", nr_gpu_ms);
         if (gen_fps >= 0.0)
             snprintf(text[lines++], 48, "GENERATED %.1f FPS", gen_fps);
+        if (mv_word != nullptr) snprintf(text[lines++], 48, "MOTION VECTORS: %s", mv_word);   // MVS1 (LR231)
     }
     if (mode == 3)   // HUD3: ADVANCED - bus traffic (last second) and latency (last 1/4 s)
     {

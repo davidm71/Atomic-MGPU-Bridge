@@ -50,6 +50,12 @@ void request_capture();
 // means the game stopped drawing that scene (a level change, the exit to the
 // main menu) and the frames carry menus or a loading screen with the HUD.
 unsigned scene_gap_ms();
+// HL11 (LR217, HudLessDX11=1, experimental): the D3D11 HUD-less finder. dx11_on:
+// whether it is running. note_frame_d3d11: once per frame from the DX11
+// producer's finish_effects path (effect_runtime* as void*), before the
+// producer's own on_finish_effects.
+bool dx11_on();
+void note_frame_d3d11(void *effect_runtime_ptr);
 
 // 0 idle, 1 waiting for the frame, 2 recording, 3 waiting for the GPU,
 // 4 writing files. For the panel.

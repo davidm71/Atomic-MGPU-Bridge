@@ -33,7 +33,7 @@ add_library(mgpu_bridge SHARED
     src/adapter_selection.cpp
     src/worker.cpp
     src/gpu1_context.cpp
-    src/archspoof.cpp
+    src/nr_compat.cpp
     # P9.1: the lateral acquisition probe. Self-contained - it holds every
     # ReShade event callback the probe needs and nothing else, so
     # gpu1_context.cpp keeps its rule of holding no ReShade types and is
@@ -111,12 +111,27 @@ add_library(mgpu_bridge SHARED
     src/early_dev.cpp
     # OF1 (LR187): MVec=estimated, motion estimated from colour on the neural card.
     src/flow_est.cpp
+    # SHC (LR220): the shader disk cache (ShaderCache=1).
+    src/shader_cache.cpp
     # SH1: a one-time report of how Steam's overlay hooks Present.
     src/steam_hooks.cpp
     src/scaler.cpp
     src/cursormap.cpp
     src/live_panel.cpp
+    # SR1 (LR212): the stall recorder, OFF unless StallLog=1.
+    src/stall.cpp
+    # FL1 (LR241): the flight recorder (FlightRecorder=1).
+    src/flight_rec.cpp
 )
+
+# PDB1 (LR216): Release builds also write a PDB beside the add-on, so a crash's
+# module offsets (the [MGPU][CR1] lines) can be resolved to source. /Zi does not
+# change the generated code; /DEBUG would switch the linker to /OPT:NOREF and
+# /OPT:NOICF, so REF and ICF are restated to keep the binary the same.
+if(MSVC)
+    target_compile_options(mgpu_bridge PRIVATE $<$<CONFIG:Release>:/Zi>)
+    target_link_options(mgpu_bridge PRIVATE $<$<CONFIG:Release>:/DEBUG /OPT:REF /OPT:ICF>)
+endif()
 
 target_include_directories(mgpu_bridge PRIVATE
     "ext/reshade/include"
@@ -362,12 +377,46 @@ if(MGPU_BUILD_TESTS)
     add_executable(mgpu_pace_source_test tests/pace_source_test.cpp)
     target_include_directories(mgpu_pace_source_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     add_test(NAME mgpu_pace_source_test COMMAND mgpu_pace_source_test)
+    # SHC (LR220): the shader disk cache's key and file format.
+    add_executable(mgpu_shader_cache_test tests/shader_cache_test.cpp)
+    target_include_directories(mgpu_shader_cache_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_shader_cache_test COMMAND mgpu_shader_cache_test)
+    # LV1 / BR2 (LR224): which ReShade runtime may be called, and which chain is the bridge's.
+    add_executable(mgpu_live_runtimes_test tests/live_runtimes_test.cpp)
+    target_include_directories(mgpu_live_runtimes_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(mgpu_live_runtimes_test PRIVATE Threads::Threads)
+    add_test(NAME mgpu_live_runtimes_test COMMAND mgpu_live_runtimes_test)
+    # NI1 (LR222): when NVIDIA's runtime may be started early.
+    add_executable(mgpu_nr_early_test tests/nr_early_test.cpp)
+    target_include_directories(mgpu_nr_early_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_nr_early_test COMMAND mgpu_nr_early_test)
+    # FE1 (LR221): when an AMD context made ahead of time may be used.
+    add_executable(mgpu_fg_early_test tests/fg_early_test.cpp)
+    target_include_directories(mgpu_fg_early_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_fg_early_test COMMAND mgpu_fg_early_test)
+    # RB1: the ring made on its own thread - who owns and frees it, whoever wins the race.
+    add_executable(mgpu_ring_job_test tests/ring_job_test.cpp)
+    target_include_directories(mgpu_ring_job_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    find_package(Threads)
+    target_link_libraries(mgpu_ring_job_test PRIVATE Threads::Threads)
+    add_test(NAME mgpu_ring_job_test COMMAND mgpu_ring_job_test)
     # LR158: failure injection for HC1 (partial submission) and RG1 (ring-check measurement).
     add_executable(mgpu_hc_rg_policy_test tests/hc_rg_policy_test.cpp)
     target_include_directories(mgpu_hc_rg_policy_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     add_test(NAME mgpu_hc_rg_policy_test COMMAND mgpu_hc_rg_policy_test)
+    add_executable(mgpu_dx11_start_test tests/dx11_start_test.cpp)   # LR229: which D3D11 chain is the game
+    target_include_directories(mgpu_dx11_start_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_dx11_start_test COMMAND mgpu_dx11_start_test)
+    add_executable(mgpu_mv_source_test tests/mv_source_test.cpp)   # LR231: the motion vector line in the HUD
+    target_include_directories(mgpu_mv_source_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_mv_source_test COMMAND mgpu_mv_source_test)
+    add_executable(mgpu_ngx_targets_test tests/ngx_targets_test.cpp)   # LR230: one hook per NVIDIA function address
+    target_include_directories(mgpu_ngx_targets_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(mgpu_ngx_targets_test PRIVATE Threads::Threads)
+    add_test(NAME mgpu_ngx_targets_test COMMAND mgpu_ngx_targets_test)
     add_executable(mgpu_lp_policy_test tests/lp_policy_test.cpp)   # LR168: RingLargePages decisions
     target_include_directories(mgpu_lp_policy_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(mgpu_lp_policy_test PRIVATE Threads::Threads)
     add_test(NAME mgpu_lp_policy_test COMMAND mgpu_lp_policy_test)
     # LR139 (VF3): vfg_abi.hpp against NVIDIA's own headers (not in this repository).
     # cmake -DMGPU_VFG_ABI_CUDA_INCLUDE=<CUDA include> -DMGPU_VFG_ABI_SDK_INCLUDE=<VFX SDK nvvfx\include>
@@ -407,6 +456,14 @@ if(MGPU_BUILD_TESTS)
     add_executable(mgpu_ring_lab_layout_test tests/ring_lab_layout_test.cpp)
     target_include_directories(mgpu_ring_lab_layout_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     add_test(NAME mgpu_ring_lab_layout_test COMMAND mgpu_ring_lab_layout_test)
+    add_executable(mgpu_depth_small_test tests/depth_small_test.cpp)   # LR239: SmallDepth rules
+    target_include_directories(mgpu_depth_small_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_depth_small_test COMMAND mgpu_depth_small_test)
+    add_executable(mgpu_flight_test tests/flight_test.cpp)   # LR241: the flight recorder's ring and verdicts
+    target_include_directories(mgpu_flight_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    find_package(Threads REQUIRED)
+    target_link_libraries(mgpu_flight_test PRIVATE Threads::Threads)
+    add_test(NAME mgpu_flight_test COMMAND mgpu_flight_test)
     add_executable(mgpu_adaptive_ring_policy_test tests/adaptive_ring_policy_test.cpp)
     target_include_directories(mgpu_adaptive_ring_policy_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     add_test(NAME mgpu_adaptive_ring_policy_test COMMAND mgpu_adaptive_ring_policy_test)

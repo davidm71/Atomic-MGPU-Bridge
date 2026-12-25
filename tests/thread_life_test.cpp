@@ -25,6 +25,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -115,7 +116,14 @@ void thread_main()
         has = false;
         job = 0;
         consumed.fetch_add(1);
-        if (j == 2) { lk.unlock(); stop_thread(); }   // LR111: a stop from the present thread itself
+        lk.unlock();
+        if (j == 3)                    // LR224: ask only once the owner's stop has taken the slot and is joining us
+            for (;;)
+            {
+                { std::lock_guard<std::mutex> g(mx); if (life == state::stopping) break; }
+                std::this_thread::yield();
+            }
+        if (j == 2 || j == 3) stop_thread();   // LR111: a stop from the present thread itself
     }
     alive.fetch_sub(1);
     me.store(std::thread::id{});
@@ -229,8 +237,8 @@ static void test_fg_stress()
     // every job handed over was presented or dropped exactly once
     CHECK(fg::made.load() == fg::consumed.load() + fg::dropped.load());
     CHECK(fg::started_n.load() >= 1);
-    CHECK(fg::self_asks.load() > 0);                 // LR111: it happened, and nothing deadlocked or overlapped
-    CHECK(fg::owner_stops_after_ask.load() > 0);
+    // LR224: how often a self-stop request got through is luck here (a newer job or a stop may drop it), so it is
+    // printed, not checked; test_fg_self_stop makes it happen.
     CHECK(!fg::failed.load());
     std::printf("  FG model: %ld jobs, %ld presented, %ld dropped, %d refused during a stop, %d thread starts, %d self-stop requests\n",
                 fg::made.load(), fg::consumed.load(), fg::dropped.load(), fg::refused.load(), fg::started_n.load(),
@@ -244,6 +252,39 @@ static void test_fg_stress()
     CHECK(fg::life == state::idle && fg::thr == nullptr);
     fg::stop_thread();                  // double stop: harmless
     CHECK(fg::life == state::idle && fg::thr == nullptr);
+}
+
+// LR111, made to happen (LR224): the present thread asks to stop itself. No other thread hands over or stops.
+static bool wait_for(const std::function<bool()> &done)
+{
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (!done()) { if (std::chrono::steady_clock::now() > end) return false; std::this_thread::yield(); }
+    return true;
+}
+static void test_fg_self_stop()
+{
+    CHECK(fg::life == state::idle && fg::thr == nullptr && !fg::has);
+    for (int round = 0; round < 50; ++round)
+    {
+        // 1. it asks, then the owner sees the failure and stops it
+        int asks = fg::self_asks.load();
+        const int starts = fg::started_n.load();
+        CHECK(fg::handoff(2));
+        CHECK(wait_for([&] { return fg::failed.load() && fg::self_asks.load() == asks + 1; }));
+        fg::stop_thread();
+        CHECK(!fg::failed.load() && fg::life == state::idle && fg::thr == nullptr && fg::alive.load() == 0);
+        // 2. it asks while the owner is already joining it: must not deadlock
+        asks = fg::self_asks.load();
+        const long eaten = fg::consumed.load();
+        CHECK(fg::handoff(3));
+        CHECK(wait_for([&] { return fg::consumed.load() == eaten + 1; }));   // it has the job: the stop cannot drop it
+        fg::stop_thread();
+        CHECK(fg::self_asks.load() == asks + 1);
+        CHECK(!fg::failed.load() && fg::life == state::idle && fg::thr == nullptr && fg::alive.load() == 0);
+        CHECK(fg::started_n.load() == starts + 2);
+    }
+    CHECK(fg::max_alive.load() <= 1 && fg::tail_overlaps.load() == 0);
+    CHECK(fg::made.load() == fg::consumed.load() + fg::dropped.load());
 }
 
 // --------------------------------------------- B. replay hook thread -------
@@ -413,6 +454,7 @@ int main()
 {
     test_rules();
     test_fg_stress();
+    test_fg_self_stop();
     test_replay_stress();
     std::printf("thread_life: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

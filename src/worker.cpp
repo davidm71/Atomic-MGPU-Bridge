@@ -41,6 +41,7 @@
 
 #include "adapter.hpp"
 #include "diag.hpp"
+#include "ring_job.hpp"   // RB2: autoarm_left
 #include "gpu1_context.hpp"
 #ifndef WS_EX_NOREDIRECTIONBITMAP
 #define WS_EX_NOREDIRECTIONBITMAP 0x00200000L   // DF2: Windows 8+; defined here in case the SDK target is older
@@ -53,6 +54,8 @@
 #include "framewarp.hpp"   // FW1
 #include "replay.hpp"      // BM2
 #include "tray.hpp"        // TR1
+#include "flight_rec.hpp"  // FL1 (LR241)
+#include "stall.hpp"       // SR1 (LR212)
 #include "game_window_away.hpp"   // LR154 (GW1), tested
 
 // T4 (brief section 00, exception 1): the add-on's own module handle,
@@ -168,9 +171,23 @@ namespace
     // not DestroyWindow immediately: the window is destroyed by the ordered
     // teardown on this same thread, which is what keeps "no DestroyWindow
     // failure in the log" true.
+    namespace it1 { extern std::atomic<bool> g_done; extern std::atomic<bool> g_closing; }
     LRESULT CALLBACK bridge_wndproc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
     {
         (void)wParam; (void)lParam;
+        if (msg == WM_APP + 0x212)   // IT1 (LR212): the ordered teardown, on the window's own thread
+        {
+            DestroyWindow(hWnd);
+            it1::g_done.store(true);
+            return 0;
+        }
+        // IT1 (LR214): once the ordered shutdown has started, no input, tray click or
+        // close request is acted on - only the window's own destruction.
+        if (it1::g_closing.load() && msg != WM_DESTROY && msg != WM_NCDESTROY)
+        {
+            if (msg == WM_CLOSE) return 0;
+            return DefWindowProcW(hWnd, msg, wParam, lParam);
+        }
         {   // BT1: the picture on top passes the mouse on to the game
             LRESULT r = 0;
             if (mgpu::gpu1::bw_mouse(hWnd, msg, wParam, lParam, &r)) return r;
@@ -229,6 +246,174 @@ namespace
             return DefWindowProcW(hWnd, msg, wParam, lParam);
         }
     }
+
+    // ---- LR212 (IT1): BridgeInputThread=1 - the window on its own thread ----
+    //
+    // The bridge window used to belong to the bridge thread, so its messages
+    // (mouse moves over the picture or the panel, the tray icon, DXGI's own
+    // window messages) were only answered between neural frames - after a poll
+    // that can hold the stream lock for 26 ms, or a wait in the present gate.
+    // Moving the mouse over the panel made the picture stutter (12:30 lab log).
+    // With BridgeInputThread=1 the window is created on a small thread of its
+    // own that does nothing but answer its messages; the bridge thread keeps
+    // the swap chain, the hotkeys and everything else. On by default since LR213
+    // (it ended the panel/mouse stutter in the lab and in Black Myth);
+    // BridgeInputThread=0 puts the window back on the bridge thread.
+    //
+    // The window procedure only touches atomics and posts to the game's window,
+    // so the two threads cannot wait on each other through it. The bridge thread
+    // still sets the title and moves the window: Windows forwards those calls to
+    // this thread, which is always free to answer.
+    namespace it1
+    {
+    // LR214: hardened. Each window gets its own run (state reset at create); the
+    // thread holds a reference on this add-on's module, so the module cannot be
+    // unmapped while the thread still runs our window procedure; creation waits
+    // at most 10 s (falls back to the bridge thread); a shutdown that times out
+    // keeps the handle and the class registered; and once shutdown starts
+    // (g_closing) the window procedure ignores input and tray clicks.
+    constexpr UINT WM_IT1_DESTROY = WM_APP + 0x212;   // a WINDOW message: modal loops (tray menu, drag) still deliver it
+    HANDLE g_thread = nullptr;         // the running (or stuck) window thread; kept until it is seen to end
+    DWORD g_tid = 0;
+    std::atomic<bool> g_done{ false };
+    std::atomic<bool> g_closing{ false };
+    struct create_args
+    {
+        DWORD ex; const wchar_t *cls; wchar_t title[128]; DWORD style;
+        int x, y, w, h;
+        HWND hwnd; DWORD gle; HANDLE ready;
+        std::atomic<int> state{ 0 };            // 0 waiting, 1 result handed over, 2 creator gave up (thread cleans up)
+        std::atomic<int> refs{ 2 };            // creator + thread; the last one deletes
+    };
+    void args_release(create_args *a)
+    {
+        if (a->refs.fetch_sub(1) == 1) { if (a->ready) CloseHandle(a->ready); delete a; }
+    }
+    DWORD WINAPI input_main(void *p)
+    {
+        create_args *a = static_cast<create_args *>(p);
+        // The module reference this thread gives back as it exits.
+        HMODULE self = nullptr;
+        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, reinterpret_cast<LPCWSTR>(&input_main), &self);
+        mgpu::stall::bind(mgpu::stall::INPUT);
+        const HWND hwnd = CreateWindowExW(a->ex, a->cls, a->title, a->style, a->x, a->y, a->w, a->h,
+                                          nullptr, nullptr, mgpu::module_handle(), nullptr);
+        a->hwnd = hwnd;
+        a->gle = (hwnd == nullptr) ? GetLastError() : 0;
+        int expect = 0;
+        const bool abandoned = !a->state.compare_exchange_strong(expect, 1);   // 2: the creator stopped waiting
+        SetEvent(a->ready);
+        args_release(a);   // `a` is not touched after this
+        if (hwnd != nullptr && abandoned)
+        {
+            DestroyWindow(hwnd);   // nobody is waiting for it any more
+            mgpu::diag::warn("[MGPU][IT1] the window was made after the bridge stopped waiting (10 s) - destroyed again.");
+        }
+        else if (hwnd != nullptr)
+        {
+            char l[160];
+            snprintf(l, sizeof l, "[MGPU][IT1] the bridge window's messages are answered on their own thread "
+                     "(id 0x%X, BridgeInputThread=1).", (unsigned)GetCurrentThreadId());
+            mgpu::diag::info(l);
+            MSG m;
+            while (!g_done.load())
+            {
+                const BOOL r = GetMessageW(&m, nullptr, 0, 0);
+                if (r == -1) break;
+                if (r == 0) continue;   // a stray WM_QUIT is never the exit signal
+                mgpu::stall::scope st("input: a bridge-window message");
+                mgpu::stall::detail(m.message);
+                TranslateMessage(&m);
+                DispatchMessageW(&m);
+            }
+            if (!g_done.load() && IsWindow(hwnd)) DestroyWindow(hwnd);
+        }
+        if (self != nullptr) FreeLibraryAndExitThread(self, 0);
+        return 0;
+    }
+    // A window thread from an earlier run that never finished: no second one.
+    bool available()
+    {
+        if (g_thread == nullptr) return true;
+        if (WaitForSingleObject(g_thread, 0) == WAIT_OBJECT_0)
+        {
+            CloseHandle(g_thread); g_thread = nullptr; g_tid = 0;
+            return true;
+        }
+        return false;
+    }
+    HWND create(DWORD ex, const wchar_t *cls, const wchar_t *title, DWORD style,
+                int x, int y, int w, int h, DWORD &gle)
+    {
+        gle = 0;
+        if (!available())
+        {
+            mgpu::diag::warn("[MGPU][IT1] the window thread of an earlier run is still alive - this window is made on "
+                             "the bridge thread instead.");
+            return nullptr;
+        }
+        g_done.store(false);
+        g_closing.store(false);
+        create_args *a = new create_args{};
+        a->ex = ex; a->cls = cls; a->style = style; a->x = x; a->y = y; a->w = w; a->h = h;
+        wcsncpy_s(a->title, title, _TRUNCATE);
+        a->ready = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (a->ready == nullptr) { gle = GetLastError(); delete a; return nullptr; }
+        DWORD tid = 0;
+        const HANDLE th = CreateThread(nullptr, 0, &input_main, a, 0, &tid);
+        if (th == nullptr) { gle = GetLastError(); CloseHandle(a->ready); delete a; return nullptr; }
+        int expect = 0;
+        if (WaitForSingleObject(a->ready, 10000) != WAIT_OBJECT_0 && a->state.compare_exchange_strong(expect, 2))
+        {
+            args_release(a);
+            CloseHandle(th);
+            mgpu::diag::warn("[MGPU][IT1] the window thread did not make the window within 10 s - it is made on the "
+                             "bridge thread instead.");
+            gle = ERROR_TIMEOUT;
+            return nullptr;
+        }
+        WaitForSingleObject(a->ready, INFINITE);   // handed over (state 1): the event is set right after
+        const HWND hwnd = a->hwnd;
+        gle = a->gle;
+        args_release(a);
+        if (hwnd == nullptr)
+        {
+            WaitForSingleObject(th, 2000);
+            CloseHandle(th);
+            return nullptr;
+        }
+        g_thread = th;
+        g_tid = tid;
+        return hwnd;
+    }
+    bool owns() { return g_thread != nullptr; }
+    // Bridge thread, ordered teardown: the window is destroyed on its own thread.
+    // False when the thread did not finish: its handle is KEPT (available() checks
+    // it next time) and the caller must not unregister the window class.
+    bool destroy(HWND hwnd)
+    {
+        if (g_thread == nullptr) return true;
+        if (PostMessageW(hwnd, WM_IT1_DESTROY, 0, 0) == FALSE)
+        {
+            char l[200];
+            snprintf(l, sizeof l, "[MGPU][IT1] could not post the close to the window (GetLastError=%lu) - "
+                     "ending its thread directly.", (unsigned long)GetLastError());
+            mgpu::diag::warn(l);
+            g_done.store(true);
+            PostThreadMessageW(g_tid, WM_NULL, 0, 0);   // wake GetMessageW; the thread destroys the window itself
+        }
+        const DWORD w = WaitForSingleObject(g_thread, 5000);
+        if (w != WAIT_OBJECT_0)
+        {
+            mgpu::diag::warn("[MGPU][IT1] the window's thread did not finish within 5 s - left running and kept; the "
+                             "window class stays registered and the add-on stays loaded until it ends.");
+            return false;
+        }
+        CloseHandle(g_thread);
+        g_thread = nullptr; g_tid = 0;
+        return true;
+    }
+    } // namespace it1
 
     // ---- P7.10: where the window is born ----
     //
@@ -716,14 +901,13 @@ namespace
         char t[220];
         if (!st.armed)
             snprintf(t, sizeof t,
-                     "Atomic MGPU Bridge (GPU 1) - NOT ARMED - press CTRL+ALT+F10 in gameplay "
-                     "| D3D12 only");
+                     "Atomic MGPU Bridge (GPU 1) - NOT ARMED - press CTRL+ALT+F10 in gameplay");
         else if (st.summarised)
             snprintf(t, sizeof t,
-                     "Atomic MGPU Bridge (GPU 1) - finished, ran to its bound | D3D12 only");
+                     "Atomic MGPU Bridge (GPU 1) - finished, ran to its bound");
         else
             snprintf(t, sizeof t,
-                     "Atomic MGPU Bridge (GPU 1) - armed | x%u | neural %s | %llu frames | D3D12 only",
+                     "Atomic MGPU Bridge (GPU 1) - armed | x%u | neural %s | %llu frames",
                      st.passes, st.neural ? (st.nr_ok ? "ON" : "requested") : "off",
                      (unsigned long long)st.consumed);
 
@@ -999,10 +1183,27 @@ namespace
                                      "no hidden GDI surface under the picture. Check with PresentMon whether the mod's swap "
                                      "chain leaves \"Composed: Flip\". If the picture is missing, set CoverNoRedirect=0.");
                 }
+                const bool it1_on = mgpu::gpu1::ui_ini_read("BridgeInputThread", 1) == 1;   // IT1 (LR212; on by default since LR213)
+                hwnd = nullptr;
+                if (it1_on)
+                {
+                    DWORD it1_gle = 0;
+                    hwnd = it1::create(ex_style, class_name_w,
+                                       L"Atomic MGPU Bridge (GPU 1) - starting",
+                                       wnd_style, place.x, place.y, width, height, it1_gle);
+                    if (hwnd == nullptr)
+                    {
+                        // LR214: fall back to the old way rather than run without a window.
+                        snprintf(line, sizeof line, "[MGPU][IT1] no window from the window thread (GetLastError=%lu) - "
+                                 "making it on the bridge thread as before.", (unsigned long)it1_gle);
+                        mgpu::diag::warn(line);
+                    }
+                }
+                if (hwnd == nullptr)
                 hwnd = CreateWindowExW(
                     ex_style,
                     class_name_w,
-                    L"Atomic MGPU Bridge (GPU 1) - starting | D3D12 only",
+                    L"Atomic MGPU Bridge (GPU 1) - starting",
                     wnd_style,
                     place.x, place.y,
                     width, height,
@@ -1207,6 +1408,10 @@ namespace
         // exactly as it was.
         bool removed_logged = false;
         unsigned long long frame = 0;   // T5: completed presents
+        mgpu::stall::bind(mgpu::stall::BRIDGE);   // SR1 (LR212)
+        mgpu::stall::start();                     // StallLog=1 only
+        mgpu::flight::bind(mgpu::flight::BRIDGE); // FL1 (LR241)
+        mgpu::flight::start();                    // FlightRecorder=1
 
         // P7.10: AutoArm. Off unless mgpu.ini says otherwise, so every
         // published measurement's conditions are the shipped default and a
@@ -1231,6 +1436,7 @@ namespace
         const unsigned long long autoarm_t0 = GetTickCount64();
         bool autoarm_done = (autoarm_at == 0);
         bool autoarm_waiting_logged = false;
+        bool ring_wake_asked = false;   // RB2
         if (autoarm_at != 0)
         {
             snprintf(line, sizeof line,
@@ -1278,9 +1484,14 @@ namespace
                 unsigned view_cycles = 0;
                 int seam_delta = 0;
                 int seam_coarse = 0;
+                mgpu::stall::scope st_m("bridge: window messages");   // SR1 (LR212)
+                {
+                mgpu::flight::op_scope fl_m(mgpu::flight::OP_MESSAGES, 0.1);   // FL1 (LR241)
                 while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE) != FALSE)
                 {
                     if (m.message == WM_QUIT)
+                        continue;
+                    if (mgpu::tray::on_thread_message(m))   // LR214: a tray command handed over by the window thread
                         continue;
                     if (m.message == WM_HOTKEY && m.wParam == MGPU_HOTKEY_INT_TARGET)
                     { ++int_cycles; continue; }
@@ -1339,6 +1550,8 @@ namespace
                     TranslateMessage(&m);
                     DispatchMessageW(&m);
                 }
+                }
+                st_m.end();   // SR1
 
                 // HK1: the polled hotkeys, folded into the same counters the
                 // WM_HOTKEY branches above used to fill, so everything below
@@ -1368,8 +1581,11 @@ namespace
                             mgpu::diag::info(fgm ? "[MGPU][FG1] hotkey: frame generation ON"
                                                  : "[MGPU][FG1] hotkey: frame generation OFF");
                         }
-                        if ((hp.n[A_PEEK] & 1u) && mgpu::gpu1::dcomp_overlay_mode())
-                            (void)mgpu::gpu1::dcomp_peek_toggle();
+                        if ((hp.n[A_PEEK] & 1u) && (mgpu::gpu1::dcomp_overlay_mode() || mgpu::gpu1::bw_active()))
+                        {   // PK1 (LR234): with the bridge window as the picture (DcompOverlay=0) the key did nothing
+                            const bool up = mgpu::gpu1::dcomp_peek_toggle();
+                            mgpu::diag::info(up ? "[MGPU][PK1] hotkey: picture shown" : "[MGPU][PK1] hotkey: picture hidden - the game's own window is in front");
+                        }
                         if (hp.n[A_SCREENSHOT]) mgpu::capture::request_screenshot();
                         if (hp.n[A_RECORD] & 1u) mgpu::capture::toggle_recording();
                         if (hp.n[A_BENCH] & 1u)  mgpu::capture::toggle_benchmark();
@@ -1661,6 +1877,16 @@ namespace
                 // the line has to be readable on both. Only ever true for a
                 // headless single-display rig that is NOT already using the
                 // mode, so nobody else's arm timing moves by a millisecond.
+                // NI1 (LR222): NVIDIA's runtime, for programs without DLSS (NREarlyStart=1 only; once per launch).
+                if (!autoarm_done && !mgpu::gpu1::autoarm_hint_holding()) mgpu::gpu1::nr_early_start();
+                // RB2 (LR218): the card is woken up before the arm times its ring (RingBackground=1 only).
+                if (!autoarm_done && !ring_wake_asked && !mgpu::gpu1::ui_panel_is_open() && !mgpu::gpu1::autoarm_hint_holding() &&
+                    mgpu::ringjob::autoarm_left(frame, autoarm_at, GetTickCount64() - autoarm_t0, AUTOARM_TIME_MS,
+                                                mgpu::adapter::ms_since_last_swapchain_event(), AUTOARM_QUIET_MS) <= 900ull)
+                {
+                    ring_wake_asked = true;
+                    mgpu::gpu1::ring_wake_start();
+                }
                 if (!autoarm_done &&
                     (frame >= autoarm_at || GetTickCount64() - autoarm_t0 >= AUTOARM_TIME_MS) &&
                     !mgpu::gpu1::ui_panel_is_open() &&
@@ -1712,10 +1938,18 @@ namespace
                 // gate returns true every time and the loop behaves exactly as
                 // T5 shipped it. The gate does the waiting itself, so a false
                 // return means "nothing new, and we have already slept".
-                game_window_away_tick();   // LR154 (GW1): off unless GameWindowAway=1
+                { mgpu::flight::op_scope fl(mgpu::flight::OP_AWAY, 0.05); game_window_away_tick(); }   // LR154 (GW1): off unless GameWindowAway=1
                 mgpu::gpu1::mem_report_tick();   // LR156-psc6 (MB1): off unless PacingProbe or RingResidency
-                mgpu::gpu1::stream_poll();
-                if (!mgpu::gpu1::stream_present_gate(4))
+                {
+                    mgpu::stall::scope st_p("bridge: stream_poll");   // SR1 (LR212)
+                    mgpu::gpu1::stream_poll();
+                }
+                bool gate_ok;
+                {
+                    mgpu::stall::scope st_g("bridge: present gate (waiting for the next game frame)");
+                    gate_ok = mgpu::gpu1::stream_present_gate(4);
+                }
+                if (!gate_ok)
                     continue;
                 // NE2 (LR110): even delivery with NrInterval 2 / 3 - a reused
                 // frame waits to match the neural frames (both paths below).
@@ -1724,6 +1958,7 @@ namespace
                 // FG2: with frame generation on, the present thread shows the
                 // in-between and real frames; this thread goes back to NR.
                 bool fg_failed = false;
+                mgpu::stall::scope st_h("bridge: frame-generation hand-off / present");   // SR1 (LR212)
                 const bool fg_taken = mgpu::gpu1::fg_handoff(cr, cg, cb, fg_failed);
                 if (fg_failed) break;
                 if (fg_taken) mgpu::gpu1::fg_handoff_hold();   // LR127 (FP4): off unless FGHandoffHold=1
@@ -1763,7 +1998,11 @@ namespace
                 // before anyone opens an overlay. SetWindowTextW on the thread
                 // that owns the window, which is this one.
                 if (frame == 1 || frame % 30 == 0)
+                {
+                    mgpu::stall::scope st_t("bridge: window title update");   // SR1 (LR212)
+                    mgpu::flight::op_scope fl_t(mgpu::flight::OP_TITLE);      // FL1 (LR241)
                     set_window_title(hwnd, frame);
+                }
 
                 // The device-removal poll, moved from the 250 ms timer to
                 // a frame counter (every 60 frames, ~1 s at vblank): same
@@ -1817,6 +2056,8 @@ namespace
                 {
                     if (m.message == WM_QUIT)
                         continue;
+                    if (mgpu::tray::on_thread_message(m))   // LR214: a tray command handed over by the window thread
+                        continue;
                     TranslateMessage(&m);
                     DispatchMessageW(&m);
                 }
@@ -1860,6 +2101,7 @@ namespace
         mgpu::capture::shutdown();   // VR1/BM1: finish a recording or benchmark in progress
         mgpu::framewarp::shutdown(); // FW1: stop the mouse hook
 
+        it1::g_closing.store(true);   // IT1 (LR214): the window ignores input and tray clicks from here on
         mgpu::diag::info("[MGPU][T5] shutdown - ordered teardown (NGX features -> "
                          "gpu1::shutdown [present chain -> device] -> DestroyWindow -> "
                          "UnregisterClass -> adapter::shutdown)");
@@ -1875,17 +2117,25 @@ namespace
         mgpu::gpu1::late_latch_shutdown();   // HARDEN2: bridge thread, loop has exited
         mgpu::gpu1::release_game_device_refs();   // EX1 (IN89): after the stream let go of GPU 0, no lock held
 
-        mgpu::gpu1::shutdown();
+        mgpu::gpu1::shutdown(false);          // XD1: chain drained and released, the device kept
+        mgpu::diag::info("[MGPU][XD1] teardown: present chain gone; releasing Frame Warp's and the scaler's GPU 1 objects before the device");
         mgpu::framewarp::release_gpu_now();   // FW1: the present queue is drained now
         mgpu::scaler::release();              // SC1: same point
+        mgpu::gpu1::release_device();         // XD1: last, nothing made on it is left
+        mgpu::diag::info("[MGPU][XD1] teardown: tray, window, class, adapters next");
 
         mgpu::tray::remove();   // TR1: before the window it reports to goes
         if (hwnd != nullptr)
         {
             // DestroyWindow must be called from the thread that created the
             // window (this thread); from any other thread it returns FALSE
-            // with ERROR_ACCESS_DENIED.
-            if (DestroyWindow(hwnd) == FALSE)
+            // with ERROR_ACCESS_DENIED. IT1: that is the window's own thread.
+            if (it1::owns())
+            {
+                if (it1::destroy(hwnd)) mgpu::diag::info("[MGPU][T4] window destroyed (on its own thread, IT1)");
+                else class_registered = false;   // LR214: still in use by the window thread - leave the class registered
+            }
+            else if (DestroyWindow(hwnd) == FALSE)
             {
                 snprintf(line, sizeof line,
                          "[MGPU][T4] DestroyWindow failed (GetLastError=%lu) hwnd=0x%p thread id 0x%X",
@@ -1922,6 +2172,9 @@ namespace
             class_registered = false;
         }
 
+        mgpu::stall::stop();   // SR1 (LR212)
+        mgpu::flight::stop();  // FL1 (LR241): writes what is left
+        mgpu::diag::info("[MGPU][XD1] teardown: releasing the adapter list");
         mgpu::adapter::shutdown();
         mgpu::diag::info("[MGPU][T4] bridge thread exiting cleanly");
 

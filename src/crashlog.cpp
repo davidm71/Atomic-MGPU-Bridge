@@ -606,7 +606,9 @@ void so_record(const so_rec &r)
     else if (r.variant == 2)
     {
         l.s(": the bridge's own Present faulted at "); l.x(r.rip);
-        l.s(r.pg_where == 1 ? " (the first bytes of Windows' Present - a hook rewriting them)" : " (hook code outside any module)");
+        l.s(r.pg_where == 1 ? " (the first bytes of Windows' Present - a hook rewriting them)"
+            : r.pg_where == 3 ? " (the first bytes of a hook's function on Present - another hook rewriting them)"
+                              : " (hook code outside any module)");
         l.s(", thread "); l.d(r.tid); l.s(" - one frame not shown");
     }
     else if (r.variant == 1)
@@ -895,7 +897,8 @@ bool fh_try(PEXCEPTION_POINTERS ep)
 //  - an access violation or an illegal/privileged instruction;
 //  - in the first 32 bytes of dxgi.dll's Present or Present1 (the bytes a hook
 //    rewrites, read from the vtable slots hookprobe found - before any lock is
-//    taken), or in code outside every module (a hook's trampoline being
+//    taken), or of a function a hook's jump on Present leads to (LR240, PG3:
+//    Steam's overlay with RivaTuner's hook on top), or in code outside every module (a hook's trampoline being
 //    replaced or freed);
 //  - not raised while another exception was being handled;
 //  - at most 5 in any 60 s;
@@ -924,7 +927,12 @@ bool pg_try(PEXCEPTION_POINTERS ep)
     MEMORY_BASIC_INFORMATION mbi{};
     const bool q = VirtualQuery((LPCVOID)(uintptr_t)rip, &mbi, sizeof mbi) == sizeof mbi;
     const bool in_module = q && mbi.State == MEM_COMMIT && mbi.Type == MEM_IMAGE;
-    const int where_at = sg::pg_where(rip, fn[0], fn[1], in_module);   // tested in steam_guard_test
+    int where_at = sg::pg_where(rip, fn[0], fn[1], in_module);   // tested in steam_guard_test
+    if (where_at == 0)   // PG3 (LR240): the entry of a hook's own function that Present jumps to (Steam's, with RivaTuner on it)
+    {
+        const auto rd = [](uint64_t a, void *o, size_t n) { return read_mem((const void *)(uintptr_t)a, o, n); };
+        if (sg::pg_hook_entry(rip, fn[0], rd) != 0 || sg::pg_hook_entry(rip, fn[1], rd) != 0) where_at = 3;
+    }
     if (where_at == 0) return false;   // somewhere else in a module: not this guard's fault
 
     so_rec r{};
@@ -1276,6 +1284,8 @@ void so_log_record(const so_rec &e)
         mgpu::hookprobe::last(who, sizeof who);
         const char *at = e.pg_where == 1 ? "in the first bytes of Windows' Present - the bytes a hook (RivaTuner, an overlay) "
                                            "rewrites when it puts its hook on or takes it off"
+                       : e.pg_where == 3 ? "in the first bytes of the function a hook on Present leads to (Steam's overlay, for "
+                                           "one) - the bytes a second hook such as RivaTuner's rewrites there (PG3)"
                                          : "in code that belongs to no module - a hook's trampoline being replaced or freed";
         if (e.outcome == SO_STEPPED)
             n = snprintf(l, sizeof l, "[MGPU][PG1] STEPPED OVER #%ld (an attempt - the SO2 line says whether rendering came "

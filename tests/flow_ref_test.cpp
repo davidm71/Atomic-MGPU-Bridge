@@ -516,6 +516,155 @@ int main()
         require(s0 && s1, "the anchor path is deterministic");
     }
 
+    // 6 LR201 MVecEstCutJump: a hard scene that creeps up to the cut limit and
+    // sits there is not cut every few frames; a real cut (a jump) still is.
+    {
+        params pj; pj.cut_jump = 0.15f;
+        params p0;   // jump off
+        auto run = [&](const params &pr, const std::vector<float> &seq, int &cuts, int &held)
+        {
+            state st; cuts = 0; held = 0;
+            for (float m : seq)
+            {
+                cut_info c; c.mean_resid = m; c.cut = m > pr.cut_ratio;
+                cut_hold(c, pr, &st);
+                cuts += c.cut ? 1 : 0; held += c.held ? 1 : 0;
+            }
+        };
+        std::vector<float> hard;   // 0.30 rising to 0.60 over 40 frames, then 0.58..0.62
+        for (int i = 0; i < 40; ++i) hard.push_back(0.30f + 0.30f * (float)i / 39.0f);
+        for (int i = 0; i < 60; ++i) hard.push_back((i % 3 == 0) ? 0.62f : ((i % 3 == 1) ? 0.58f : 0.61f));
+        int c0, h0, c1, h1;
+        run(p0, hard, c0, h0);
+        run(pj, hard, c1, h1);
+        std::vector<float> real(30, 0.20f); real.push_back(0.90f); real.insert(real.end(), 10, 0.25f);
+        int c2, h2; run(pj, real, c2, h2);
+        std::vector<float> hard2(40, 0.55f); hard2.push_back(0.95f);   // a cut from one hard scene to another
+        int c3, h3; run(pj, hard2, c3, h3);
+        std::printf("  6 LR201 cut jump: near-limit scene cuts off %d / jump 0.15 %d (held %d); real cut %d; hard->hard cut %d\n",
+                    c0, c1, h1, c2, c3);
+        require(c0 >= 30, "without the jump the near-limit scene is cut again and again");
+        require(c1 == 0 && h1 >= 30, "MVecEstCutJump holds the near-limit 'cuts' back");
+        require(c2 == 1 && h2 == 0, "a real cut (a jump) is still a cut");
+        require(c3 == 1, "a cut from one hard scene to another is still a cut");
+        int c4, h4; run(p0, real, c4, h4);
+        require(c4 == 1 && h4 == 0, "with the jump off the cut test is unchanged");
+    }
+    // 7 LR201 MVecEstCheck: the self-check is low for the right motion and high for a wrong one.
+    {
+        const float tx = 6, ty = -2;
+        img p = make(W, H, [&](int x, int y) { return tex((float)x, (float)y, S); });
+        img c = make(W, H, [&](int x, int y) { return tex(x - tx, y - ty, S); });
+        const int bw = (W + 3) / 4, bh = (H + 3) / 4;
+        field good(bw, bh), zero(bw, bh), half(bw, bh), mt(bw, bh);
+        for (int y = 0; y < bh; ++y)
+            for (int x = 0; x < bw; ++x)
+            {
+                good.px(x, y) = vec4{ -tx, -ty, 1, 0 };
+                zero.px(x, y) = vec4{ 0, 0, 1, 0 };
+                half.px(x, y) = vec4{ -tx * 0.5f, -ty * 0.5f, 1, 0 };
+                mt.px(x, y) = vec4{ 0, 0, 1, 0.05f };
+            }
+        check_info cg, cz, chf;
+        (void)self_check(c, p, good, mt, true, &cg);
+        (void)self_check(c, p, zero, mt, true, &cz);
+        (void)self_check(c, p, half, mt, true, &chf);
+        params pc; pc.check = true;
+        result r = estimate(p, c, pc);
+        params pn; result rn = estimate(p, c, pn);
+        std::printf("  7 LR201 self-check: right motion %.3f (bad %.1f%%), half motion %.3f, no motion %.3f (bad %.1f%%); "
+                    "estimator's own field %.3f (best match alone %.3f)\n",
+                    cg.mean_err, 100.0 * cg.bad_frac, chf.mean_err, cz.mean_err, 100.0 * cz.bad_frac,
+                    r.check.mean_err, r.check.mean_match);
+        require(cg.mean_err < 0.1 && cg.bad_frac < 0.02, "the right motion leaves little unexplained");
+        require(cz.mean_err > 0.5 && cz.bad_frac > 0.5, "no motion leaves most of the detail unexplained");
+        require(chf.mean_err > cg.mean_err + 0.2, "half the motion is clearly worse than the right motion");
+        require(r.check.n > 0 && r.check.mean_err < 0.2, "the estimator's own field passes its self-check");
+        require(rn.mx == r.mx && rn.my == r.my, "the self-check changes no vector");
+    }
+
+    // 8 LR211 MVecEstFix: the repair puts a corrupted patch back, leaves a good field
+    // alone, and gives a block nothing explains the camera motion.
+    {
+        const float tx = 6, ty = -2;
+        img p = make(W, H, [&](int x, int y) { return tex((float)x, (float)y, S); });
+        img c = make(W, H, [&](int x, int y) { return tex(x - tx, y - ty, S); });
+        const int bw = (W + 3) / 4, bh = (H + 3) / 4;
+        field good(bw, bh), bad(bw, bh), raw(bw, bh);
+        int patch = 0;
+        for (int y = 0; y < bh; ++y)
+            for (int x = 0; x < bw; ++x)
+            {
+                good.px(x, y) = vec4{ -tx, -ty, 1, 0 };
+                raw.px(x, y) = vec4{ -tx, -ty, 1, 0.05f };
+                const bool in = x >= bw / 3 && x < bw / 3 + 3 && y >= bh / 3 && y < bh / 3 + 3;   // 3x3 corrupt patch
+                bad.px(x, y) = in ? vec4{ 9, 7, 1, 0 } : vec4{ -tx, -ty, 1, 0 };
+                patch += in ? 1 : 0;
+            }
+        field rg = repair(c, p, good, raw, true, true, -tx, -ty);
+        field rb = repair(c, p, bad, raw, true, false, 0, 0);   // no camera motion: neighbours / matcher must do it
+        field rc = repair(c, p, bad, bad, true, true, -tx, -ty); // matcher wrong too: camera motion must do it
+        int same = 0, fixed_b = 0, fixed_c = 0;
+        for (int y = 0; y < bh; ++y)
+            for (int x = 0; x < bw; ++x)
+            {
+                same += (rg.at(x, y).x == good.at(x, y).x && rg.at(x, y).y == good.at(x, y).y) ? 1 : 0;
+                fixed_b += (std::fabs(rb.at(x, y).x + tx) < 0.01f && std::fabs(rb.at(x, y).y + ty) < 0.01f) ? 1 : 0;
+                fixed_c += (std::fabs(rc.at(x, y).x + tx) < 0.01f && std::fabs(rc.at(x, y).y + ty) < 0.01f) ? 1 : 0;
+            }
+        check_info cb, cf;
+        (void)self_check(c, p, bad, raw, true, &cb);
+        (void)self_check(c, p, rb, raw, true, &cf);
+        params pf; pf.fix = true;
+        result r1 = estimate(p, c, pf);
+        params pn; result r0 = estimate(p, c, pn);
+        double d = 0, e0 = 0, e1 = 0, ei0 = 0, ei1 = 0; int nd = 0, ni = 0;
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x)
+            {
+                const size_t i = (size_t)y * W + x;
+                const double a0 = std::hypot(r0.mx[i] + tx, r0.my[i] + ty), a1 = std::hypot(r1.mx[i] + tx, r1.my[i] + ty);
+                d = std::max(d, (double)std::fabs(r0.mx[i] - r1.mx[i]));
+                e0 += a0; e1 += a1;
+                if (inner(x, y, W, H, 16)) { ei0 += a0; ei1 += a1; ++ni; }
+                nd += (std::fabs(r0.mx[i] - r1.mx[i]) > 0.01f) ? 1 : 0;
+            }
+        e0 /= (double)W * H; e1 /= (double)W * H; ei0 /= ni; ei1 /= ni;
+        std::printf("     estimator vs the true motion: off %.3f px -> fix %.3f px (inside the 16 px border %.3f -> %.3f); %d px changed\n",
+                    e0, e1, ei0, ei1, nd);
+        std::printf("  8 LR211 repair: good field untouched %d/%d; corrupt %d-block patch fixed %d/%d (matcher) and "
+                    "%d/%d (camera motion); self-check %.3f -> %.3f; estimator with fix differs by at most %.3f px\n",
+                    same, bw * bh, patch, fixed_b, bw * bh, fixed_c, bw * bh, cb.mean_err, cf.mean_err, d);
+        require(same == bw * bh, "the repair leaves a good field alone");
+        require(fixed_b == bw * bh, "the matcher's vector or the neighbours' median puts a corrupt patch back");
+        require(fixed_c == bw * bh, "with the matcher wrong too, the camera motion puts it back");
+        require(cf.mean_err < cb.mean_err, "the repair lowers the self-check error");
+        require(e1 <= e0 + 0.01 && ei1 <= ei0 + 0.01, "on clean motion the repair makes the estimator no worse");
+    }
+    // 9 LR214 MVecEstFix keeps the whole-frame scene cut for a real scene change
+    //   (two unrelated pictures), but a change over part of the picture is not
+    //   a whole-frame cut with the repair on (it is repaired per area).
+    {
+        img p = make(W, H, [&](int x, int y) { return tex((float)x, (float)y, S); });
+        img c = make(W, H, [&](int x, int y) { return tex((float)x * 0.7f + 333, (float)y * 0.7f + 77, S + 1000); });
+        img h = make(W, H, [&](int x, int y) { return x < W * 2 / 3 ? tex((float)x, (float)y, S) : tex((float)x * 0.7f + 333, (float)y * 0.7f + 77, S + 1000); });
+        params pf; pf.fix = true;
+        params pn;
+        result rf = estimate(p, c, pf), rn = estimate(p, c, pn);
+        result hf = estimate(p, h, pf), hn = estimate(p, h, pn);
+        params pr = pf; pr.fix_cut = 0.85f;   // MVecEstFixCut raised above what this cut measures
+        result rr = estimate(p, c, pr);
+        stats s = measure(rf, [&](int x, int y) { return inner(x, y, W, H, 8); }, [](int, int, float &ex, float &ey) { ex = 0; ey = 0; });
+        std::printf("  9 LR214 scene cut with MVecEstFix: unrelated pictures unexplained %.2f -> cut %s (without fix %s); "
+                    "a third of the picture changed %.2f -> cut %s with fix (without fix %s); MVecEstFixCut 0.85 -> cut %s\n",
+                    rf.cut.mean_resid, rf.cut.cut ? "yes" : "no", rn.cut.cut ? "yes" : "no",
+                    hf.cut.mean_resid, hf.cut.cut ? "yes" : "no", hn.cut.cut ? "yes" : "no", rr.cut.cut ? "yes" : "no");
+        require(rf.cut.cut, "a real scene change is a whole-frame cut with MVecEstFix too");
+        require(s.within1 > 0.999, "with MVecEstFix a cut writes zero vectors (no camera motion here)");
+        require(!hf.cut.cut, "with MVecEstFix a partial change is not a whole-frame cut");
+        require(!rr.cut.cut, "MVecEstFixCut raises the whole-frame cut threshold");
+    }
+
     if (g_fail == 0) std::printf("flow_ref: all checks passed\n");
     return g_fail == 0 ? 0 : 1;
 }

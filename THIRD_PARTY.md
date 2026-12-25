@@ -1,5 +1,36 @@
 # Third-Party Components
 
+## Upstream project (this repository is a fork)
+
+Atomic MGPU Bridge is davidm71's fork of
+[MGPU Bridge / Neural-coprocessor](https://github.com/maohgad-web/Neural-coprocessor)
+by Marcelo Guibout, based on its 0.2.5 release, under the **MIT License**. Marcelo
+Guibout's copyright notice is kept in `LICENSE` and must stay there. `src/live_panel.cpp`
+comes from upstream 0.4.0, where it was contributed by
+[NO1950](https://github.com/NO1950) under the same licence. Other outside contributions
+are listed in `CONTRIBUTORS.md`.
+
+## Code built into the add-on
+
+| Component | Where | Licence | Notice |
+|---|---|---|---|
+| AMD FidelityFX FSR 1 | `src/third_party/fsr1/` | MIT, (c) 2021 Advanced Micro Devices, Inc. | `src/third_party/fsr1/LICENSE.txt` |
+| NVIDIA Image Scaling SDK | `src/third_party/nis/` | MIT, (c) 2022 NVIDIA CORPORATION & AFFILIATES | `src/third_party/nis/LICENSE.txt` |
+| AMD FidelityFX API headers (FSR SDK 2.3.0) | `src/ffx/` | MIT, (c) Advanced Micro Devices, Inc. | at the top of each header |
+| ReShade add-on headers | fetched at build time, not committed | BSD 3-Clause (elected) | below |
+| Dear ImGui headers | fetched at build time, not committed | MIT | below |
+| NVIDIA NGX headers | fetched at build time, not committed | NVIDIA's licence | below |
+
+No third-party binary (DLL, EXE or model file) is committed to this repository.
+
+## Trademarks
+
+NVIDIA, GeForce, RTX, DLSS and Reflex are trademarks of NVIDIA Corporation. AMD, Radeon and
+FidelityFX are trademarks of Advanced Micro Devices, Inc. Intel is a trademark of Intel
+Corporation. ReShade is the work of crosire. Names are used only to say what this software
+works with. This project is independent and is not affiliated with, endorsed by or
+supported by any of these companies or by the ReShade project.
+
 ## ReShade add-on API headers
 
 `ext/reshade/` is **not committed to this repository**. It is fetched at
@@ -174,8 +205,9 @@ record, describing the configuration under which P0 was verified. Even then it
 was a reference to an externally installed asset rather than a copy of it or a
 derivative of it.
 
-Nothing in this repository is a fork of LumeniteFX or of any other
-third-party repository.
+Nothing in this repository is a fork of LumeniteFX. (The repository as a whole
+**is** a fork - of MGPU Bridge, below. This sentence predates the fork and
+referred to LumeniteFX only.)
 
 ## ReShade (bundled in the release, not in the source)
 

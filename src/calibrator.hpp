@@ -332,11 +332,6 @@ void *game_ngx_device12();
 // XT2 (IN90, passive): the last reading of the count on that device (ReShade's
 // wrapper): -3 never read, -1 a read faulted, 0 seen destroyed.
 long game_device12_refs();
-// Read it now - ONLY where the caller's situation guarantees the device is held
-// by something else for the duration: `holder_device_native` is the device
-// (underneath) of a queue or swap chain inside its own destroy event; it is
-// read only if that is the tracked device. -3: not read. Production: -3.
-long xt2_read_if_device(void *holder_device_native);
 // Read it now - the caller itself holds a reference on it (EX1, before giving
 // its references back). -3: nothing tracked / production.
 long xt2_read_guaranteed();

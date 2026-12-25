@@ -4,6 +4,7 @@
 #include "tray.hpp"
 #include "gpu1_context.hpp"
 #include "diag.hpp"
+#include "flight_rec.hpp"
 #include "worker.hpp"
 
 #include <shellapi.h>
@@ -41,6 +42,30 @@ char  g_status[200] = {};
 int   g_state = 0;
 
 enum { MENU_STATUS = 1, MENU_PICTURE, MENU_ARM, MENU_LOG, MENU_DETAILS, MENU_ABOUT, MENU_EXIT };
+
+// LR214: with BridgeInputThread=1 the bridge window - and so the icon's clicks
+// and the menu - live on the window's own thread. The menu stays there (it
+// would block the neural work on the bridge thread), but what its commands
+// change (the status window, the picture, arming) and the icon itself (Explorer
+// restart re-add) are handed to the bridge thread, which ran them before IT1.
+const UINT kRunMsg = WM_APP + 0x214;    // a THREAD message to the bridge thread
+const UINT RUN_READD = 0x100;           // Explorer restarted: add the icon again
+DWORD g_exec_tid = 0;                   // the bridge thread (install's caller)
+
+void run_cmd(UINT cmd, bool hidden);
+void add();
+// On the bridge thread: run now. Elsewhere: post it there.
+void run_or_post(UINT cmd, bool hidden)
+{
+    if (g_exec_tid == 0 || GetCurrentThreadId() == g_exec_tid) { run_cmd(cmd, hidden); return; }
+    if (PostThreadMessageW(g_exec_tid, kRunMsg, (WPARAM)cmd, (LPARAM)(hidden ? 1 : 0)) == FALSE)
+    {
+        char l[200];
+        snprintf(l, sizeof l, "[MGPU][TR1] the tray command could not be handed to the bridge thread "
+                 "(GetLastError=%lu) - not run.", (unsigned long)GetLastError());
+        mgpu::diag::warn(l);
+    }
+}
 
 void to_wide(const char *s, wchar_t *w, int n)
 {
@@ -174,6 +199,7 @@ bool shell(DWORD op, int state, const wchar_t *tip, const char *info)
             to_wide(info, d.szInfo, (int)(sizeof d.szInfo / sizeof d.szInfo[0]));
         }
     }
+    mgpu::flight::op_scope fl(mgpu::flight::OP_TRAY_ICON);   // FL1 (LR241): goes to Explorer and waits for it
     return Shell_NotifyIconW(op, &d) != FALSE;
 }
 
@@ -212,6 +238,7 @@ void open_log_folder()
 
 void show_menu(HWND hwnd)
 {
+    mgpu::gpu1::ui_nowait pn;   // NW1 (LR212): the menu never waits for the bridge
     char status[200];
     const int state = mgpu::gpu1::tray_status(status, sizeof status);
     mgpu::gpu1::ui_state ast;
@@ -250,14 +277,9 @@ void show_menu(HWND hwnd)
     switch (cmd)
     {
     case MENU_STATUS:
-        mgpu::gpu1::hw_status_window(hidden);
-        break;
     case MENU_PICTURE:
-        (void)mgpu::gpu1::dcomp_peek_toggle();
-        break;
     case MENU_ARM:
-        mgpu::diag::info("[MGPU][TR1] Arm now - from the tray icon.");
-        mgpu::gpu1::stream_request();
+        run_or_post(cmd, hidden);   // LR214: on the bridge thread
         break;
     case MENU_LOG:
         open_log_folder();
@@ -279,12 +301,35 @@ void show_menu(HWND hwnd)
         break;
     }
 }
+// The commands that change bridge state - always on the bridge thread.
+void run_cmd(UINT cmd, bool hidden)
+{
+    switch (cmd)
+    {
+    case MENU_STATUS:
+        mgpu::gpu1::hw_status_window(hidden);
+        break;
+    case MENU_PICTURE:
+        (void)mgpu::gpu1::dcomp_peek_toggle();
+        break;
+    case MENU_ARM:
+        mgpu::diag::info("[MGPU][TR1] Arm now - from the tray icon.");
+        mgpu::gpu1::stream_request();
+        break;
+    case RUN_READD:
+        if (g_owner != nullptr) { g_added = false; add(); }
+        break;
+    default:
+        break;
+    }
+}
 } // namespace
 
 void install(HWND owner)
 {
     if (owner == nullptr || g_added || !enabled()) return;
     g_owner = owner;
+    g_exec_tid = GetCurrentThreadId();   // LR214: the bridge thread runs the commands
     make_icons();
     g_taskbar_created = RegisterWindowMessageW(L"TaskbarCreated");
     // An elevated game would otherwise never hear from Explorer (UIPI).
@@ -326,6 +371,13 @@ void tick()
     }
 }
 
+bool on_thread_message(const MSG &m)
+{
+    if (m.hwnd != nullptr || m.message != kRunMsg) return false;
+    run_cmd((UINT)m.wParam, m.lParam != 0);
+    return true;
+}
+
 bool on_message(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT *res)
 {
     (void)wp;
@@ -340,9 +392,9 @@ bool on_message(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT *res)
     }
     if (g_taskbar_created != 0 && msg == g_taskbar_created && g_owner != nullptr)
     {
-        // Explorer restarted: the icon is gone, add it again.
-        g_added = false;
-        add();
+        // Explorer restarted: the icon is gone, add it again (LR214: on the bridge thread,
+        // where install, tick and remove run).
+        run_or_post(RUN_READD, false);
         *res = 0;
         return true;
     }

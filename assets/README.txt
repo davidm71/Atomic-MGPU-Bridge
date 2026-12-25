@@ -103,6 +103,14 @@ When you are done it should look like this:
 
 4. Each game folder needs its own mgpu.ini, beside the add-on.
 
+UPDATING FROM AN OLDER VERSION
+------------------------------
+
+Replace the add-on file, mgpu.ini and mgpu_depth_tap.fx with the ones from this
+download. The new mgpu.ini resets your settings: keep a copy of the old one if
+you changed any, and set those again in the panel. Leave your mgpu folder as
+it is.
+
 FIRST RUN
 ---------
 
@@ -125,6 +133,13 @@ produces motion vectors.
 For 3x or 4x frame generation, cap the game's frame rate (in the game, RTSS
 or the NVIDIA Control Panel) so that game fps times the multiplier fits your
 monitor - about 40 fps for 4x on a 240 Hz screen.
+
+Recommended (needs Windows Pro): give your Windows user the right "Lock pages
+in memory". Run secpol.msc, open Local Policies > User Rights Assignment >
+Lock pages in memory, add your user, then restart Windows. The bridge can then
+use large memory blocks for the copies between the cards, which keeps their
+speed even. Without it the bridge still works, with ordinary memory. (The
+installer for Patreon supporters does this step for you.)
 
 Do not change the game's resolution while the bridge is running. Restart the
 game after changing it. Changing DLSS quality or the DLSS model while playing
@@ -172,6 +187,16 @@ updating while the neural picture is up: set GamePresentSkip=0 in mgpu.ini.
 Since 3.157 the bridge skips the game's own Present while its picture covers
 the game window (nobody sees those frames). A game that relies on its own
 Present may not like that; 0 turns it off.
+
+One session is rougher than usual: restart Windows and try again. Some launches
+get slower memory for the copies between the cards than others.
+
+It crashes with RivaTuner (MSI Afterburner's overlay) running: set RivaTuner's
+"Application detection level" to None for that game, or close RivaTuner. If it
+still crashes, turn off the Steam overlay for the game.
+
+The game's anti-cheat blocks ReShade: the bridge cannot run there. Halo:
+Campaign Evolved is one such game as of December 2026.
 
 To report a problem: set DetailedLog=1 in mgpu.ini (or tick "Detailed log" in
 the panel), reproduce it, and send ReShade.log from the game folder.

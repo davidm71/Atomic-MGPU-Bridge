@@ -15,13 +15,13 @@
 #include "gpu1_context.hpp"
 #include "gpu_safety_d3d12.hpp"   // LR100: bounded drain + event-retention rule
 #include "mgpu_ini_parser.hpp"
+#include "dx11_start.hpp"
 
 namespace mgpu::dx11producer
 {
 namespace
 {
 std::atomic<int> g_mode{0};                 // 0 off, 1 on
-std::atomic<bool> g_inited{false};
 bool g_ready = false, g_failed = false;
 unsigned g_w = 0, g_h = 0, g_fmt = 0;
 
@@ -35,6 +35,10 @@ HANDLE g_color_h = nullptr, g_depth_h = nullptr, g_fence_h = nullptr, g_mvec_h =
 unsigned g_dw = 0, g_dh = 0, g_dfmt = 0;    // the depth texture's own description
 unsigned g_mw = 0, g_mh = 0, g_mfmt = 0;    // R232: the vector texture's own description
 bool g_mvec_fresh = false;                  // R232: a vector copy landed since the last finish_effects
+// HL11 (LR217): the game's HUD-less scene, copied mid-frame by the D3D11 finder (hud_probe.inl)
+ID3D11Texture2D *g_hud11 = nullptr;         // ours, SHARED_NTHANDLE, the colour texture's size and format
+HANDLE g_hud_h = nullptr;
+bool g_hud_fresh = false, g_hud_refused = false;
 
 // ---- D3D12 side (ours, on the game's adapter) ----
 ID3D12Device *g_dev12 = nullptr;
@@ -47,6 +51,8 @@ HANDLE g_done_ev = nullptr;
 ID3D12Resource *g_color12 = nullptr;        // the shared colour texture, opened here
 ID3D12Resource *g_depth12 = nullptr;        // the shared depth texture, opened here
 ID3D12Resource *g_mvec12 = nullptr;         // R232: the shared vector texture, opened here
+ID3D12Resource *g_hud12 = nullptr;          // HL11: the shared HUD-less texture, opened here
+unsigned long long g_hud_frames = 0;        // HL11: frames handed over with a HUD-less copy
 
 unsigned long long g_value = 0;             // shared fence: D3D11 signals, D3D12 waits
 unsigned long long g_done_value = 0;
@@ -596,10 +602,12 @@ void barrier(ID3D12Resource *r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b
 
 void init(void *device, void *swapchain, unsigned width, unsigned height, unsigned dxgi_format)
 {
-    bool expect = false;
-    if (!g_inited.compare_exchange_strong(expect, true, std::memory_order_acq_rel)) return;
     (void)swapchain;
-    if (read_key() != 1) return;
+    {   // DXR1 (LR229): once per launch before - a test device at start-up used it up
+        mgpu::dx11start::facts f;
+        f.wanted = wanted(); f.up = on(); f.failed = g_failed; f.stream_over = mgpu::gpu1::stream_over(); f.w = width; f.h = height;
+        if (mgpu::dx11start::on_chain(f) != mgpu::dx11start::act::build) return;
+    }
     if (device == nullptr || width == 0 || height == 0) { fail("init: no D3D11 device or an empty chain", E_INVALIDARG); return; }
     g_dev11 = reinterpret_cast<ID3D11Device *>(device);
     g_w = width; g_h = height; g_fmt = dxgi_format;
@@ -610,28 +618,77 @@ void init(void *device, void *swapchain, unsigned width, unsigned height, unsign
     else shutdown();
 }
 
+static std::atomic<bool> g_paused{ false };   // RC4 (LR234), see on_chain_rebuilt
+bool wanted() { static const bool v = read_key() == 1; return v; }
+
+void allow_again()
+{
+    if (g_paused.exchange(false, std::memory_order_acq_rel)) mgpu::gpu1::rc2_source(false, "the game closed its graphics device");
+    if (g_failed) return;   // it stopped at an error: that stays
+    g_depth_refused = g_mvec_refused = g_hud_refused = false;
+    g_mvec_fresh = g_hud_fresh = g_mvec_converted = g_cv_shaders_tried = false;
+    g_value = g_done_value = 0;   // the fences are new
+    g_dw = g_dh = g_dfmt = g_mw = g_mh = g_mfmt = 0;
+}
+
+// DXR2 (LR229): the resolution was changed before the stream armed (a menu, a launcher setting): only the shared
+// colour texture has that size so far.
+static bool resize_colour(unsigned w, unsigned h, unsigned fmt)
+{
+    if (g_done != nullptr && g_done_value != 0ull)
+    {
+        const mgpu::gpusafe::drain_r dr = mgpu::gpusafe::drain_fence(g_done, g_done_value, 1000, 0, g_dev12);
+        if (!dr.drained) return false;
+    }
+    rel(g_hud12); rel(g_hud11); if (g_hud_h != nullptr) { CloseHandle(g_hud_h); g_hud_h = nullptr; }
+    g_hud_refused = g_hud_fresh = false;
+    rel(g_color12); rel(g_color11); if (g_color_h != nullptr) { CloseHandle(g_color_h); g_color_h = nullptr; }
+    g_w = w; g_h = h; g_fmt = fmt;
+    return make_shared_tex(w, h, fmt, &g_color11, &g_color_h, &g_color12, "colour", true, nullptr);
+}
+
 bool on() { return g_mode.load(std::memory_order_acquire) == 1; }
 
 bool is_game_device(void *device) { return device != nullptr && g_dev11 != nullptr && device == (void *)g_dev11; }
 
+// RC4 (LR234): the game runs at a size the stream was not started at. Nothing is copied (the sizes do not match); the
+// producer, the ring and the neural side stay as they are for when the size comes back.
 void on_chain_rebuilt(unsigned width, unsigned height, unsigned dxgi_format)
 {
     if (!on()) return;
-    if (width == g_w && height == g_h && dxgi_format == g_fmt) return;
+    mgpu::dx11start::facts f;
+    f.wanted = true; f.up = true; f.failed = g_failed; f.same = width == g_w && height == g_h && dxgi_format == g_fmt;
+    f.ring_made = mgpu::gpu1::stream_sized(); f.paused = g_paused.load(std::memory_order_relaxed); f.w = width; f.h = height;
+    const mgpu::dx11start::act a = mgpu::dx11start::on_chain(f);
+    if (a == mgpu::dx11start::act::none) return;
     char l[300];
-    snprintf(l, sizeof l,
-             "[MGPU][DX11P] the game chain was rebuilt %ux%u fmt=%u (was %ux%u fmt=%u). The stream was sized "
-             "from the first chain, so the DX11 producer stops feeding it for this session: NR holds its "
-             "last frame. Relaunch to re-arm at the new size. (Build 1 limit; the D3D12 path's own "
-             "rebuild handling is the model for the next one.)",
+    if (a == mgpu::dx11start::act::resize)
+    {
+        const unsigned ow = g_w, oh = g_h;
+        const bool ok = resize_colour(width, height, dxgi_format);
+        snprintf(l, sizeof l, "[MGPU][DX11P] the game's picture is now %ux%u fmt=%u (was %ux%u) - %s.", width, height, dxgi_format, ow, oh,
+                 ok ? "nothing was armed yet, the producer follows it" : "the producer could not follow it: restart the game");
+        if (ok) mgpu::diag::info(l); else { mgpu::diag::warn(l); g_failed = true; }
+        return;
+    }
+    if (a == mgpu::dx11start::act::resume)
+    {
+        g_paused.store(false, std::memory_order_release);
+        snprintf(l, sizeof l, "the game is back at %ux%u, the size the bridge was started at", width, height);
+        mgpu::gpu1::rc2_source(false, l);
+        return;
+    }
+    g_mvec_fresh = g_hud_fresh = false;
+    g_paused.store(true, std::memory_order_release);
+    snprintf(l, sizeof l, "the game's picture is now %ux%u (format %u); the bridge was started at %ux%u (format %u) and does not "
+             "follow a change in play: restart the game to run it at the new size, or change back",
              width, height, dxgi_format, g_w, g_h, g_fmt);
-    mgpu::diag::warn(l);
-    g_failed = true;
+    mgpu::gpu1::rc2_source(true, l);
 }
 
 void on_mvec(void *context, void *resource)
 {
-    if (!on() || !g_ready || g_failed) return;
+    if (!on() || !g_ready || g_failed || g_paused.load(std::memory_order_acquire)) return;
     if (context == nullptr || resource == nullptr) return;
     ID3D11DeviceContext *ctx = reinterpret_cast<ID3D11DeviceContext *>(context);
     ID3D11Resource *res = reinterpret_cast<ID3D11Resource *>(resource);
@@ -650,9 +707,43 @@ void on_mvec(void *context, void *resource)
     tex->Release();
 }
 
+void on_hud(void *context, void *resource)
+{
+    // HL11. Same pattern as on_mvec: copied on the game's immediate context
+    // into a shared texture now; hopped and copied into the slot's HUD region
+    // at this frame's on_finish_effects, after the shared-fence Signal that
+    // orders it with colour.
+    if (!on() || !g_ready || g_failed || g_hud_refused || g_paused.load(std::memory_order_acquire)) return;
+    if (context == nullptr || resource == nullptr) return;
+    if (g_hud11 == nullptr)
+    {
+        bool tl = false;
+        if (!make_shared_tex(g_w, g_h, g_fmt, &g_hud11, &g_hud_h, &g_hud12, "hud-less", false, &tl) || tl)
+        {
+            rel(g_hud12); rel(g_hud11);
+            if (g_hud_h != nullptr) { CloseHandle(g_hud_h); g_hud_h = nullptr; }
+            g_hud_refused = true;
+            mgpu::diag::warn("[MGPU][HL11] the HUD-less texture could not be shared on this device - frame generation "
+                             "uses the frame with the HUD for this session.");
+            return;
+        }
+    }
+    // The scene texture and ours are the same size and the same typeless
+    // family (the finder checked); CopyResource converts nothing.
+    reinterpret_cast<ID3D11DeviceContext *>(context)->CopyResource(
+        g_hud11, reinterpret_cast<ID3D11Resource *>(resource));
+    g_hud_fresh = true;
+}
+
 void on_finish_effects(void *context, void *back_buffer, void *depth)
 {
-    if (!on() || !g_ready || g_failed) return;
+    if (!on() || !g_ready) return;
+    if (g_failed)
+    {   // RC4 (LR234): stopped at an error in play - the reason is in the log; do not leave the last picture on the game
+        if (mgpu::gpu1::stream_sized()) mgpu::gpu1::rc2_source(true, "the D3D11 producer stopped (see its [MGPU][DX11P] line): restart the game to use the bridge");
+        return;
+    }
+    if (g_paused.load(std::memory_order_acquire)) return;
     if (context == nullptr || back_buffer == nullptr) return;
     ID3D11DeviceContext *ctx = reinterpret_cast<ID3D11DeviceContext *>(context);
     ID3D11Texture2D *bb = reinterpret_cast<ID3D11Texture2D *>(back_buffer);
@@ -672,6 +763,8 @@ void on_finish_effects(void *context, void *back_buffer, void *depth)
     // orders it with colour and depth.
     const bool have_mvec = (g_mvec12 != nullptr) && g_mvec_fresh;
     g_mvec_fresh = false;
+    const bool have_hud = (g_hud12 != nullptr) && g_hud_fresh;   // HL11
+    g_hud_fresh = false;
     if (g_failed) return;
     ID3D11DeviceContext4 *ctx4 = nullptr;
     HRESULT hr = ctx->QueryInterface(__uuidof(ID3D11DeviceContext4), reinterpret_cast<void **>(&ctx4));
@@ -732,6 +825,15 @@ void on_finish_effects(void *context, void *back_buffer, void *depth)
         barrier(g_mvec12, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
         mgpu::gpu1::stream_mvec_copy(g_list, (unsigned long long)(uintptr_t)g_mvec12);
     }
+    if (have_hud)
+    {
+        // HL11: the D3D12 path's own HUD-less copy into the slot this frame
+        // seals (stream_hud_copy: inert unless HudLess is armed; size and
+        // format checked against the arm). Before the seal, as on D3D12.
+        barrier(g_hud12, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        mgpu::gpu1::stream_hud_copy(g_list, (unsigned long long)(uintptr_t)g_hud12);
+        ++g_hud_frames;
+    }
 
     mgpu::gpu1::stream_on_finish_effects(
         g_list, g_queue,
@@ -742,6 +844,7 @@ void on_finish_effects(void *context, void *back_buffer, void *depth)
     barrier(g_color12, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COMMON);
     if (have_depth) barrier(g_depth12, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
     if (have_mvec) barrier(g_mvec12, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    if (have_hud) barrier(g_hud12, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);   // HL11
     hr = g_list->Close();
     if (FAILED(hr)) { fail("D3D12 command list Close", hr); return; }
     ID3D12CommandList *ls[1] = { g_list };
@@ -754,9 +857,9 @@ void on_finish_effects(void *context, void *back_buffer, void *depth)
     {
         char l[300];
         snprintf(l, sizeof l,
-                 "[MGPU][DX11P] frames=%llu depth=%llu vectors=%llu | allocator waits=%llu (%llu ms total) - a wait here is "
+                 "[MGPU][DX11P] frames=%llu depth=%llu vectors=%llu hud-less=%llu | allocator waits=%llu (%llu ms total) - a wait here is "
                  "GPU 0 behind by two frames, never the game thread | depth remakes=%llu vector remakes=%llu",
-                 g_frames, g_depth_frames, g_mvec_frames, g_waits, g_wait_ms_total, g_depth_remakes, g_mvec_remakes);
+                 g_frames, g_depth_frames, g_mvec_frames, g_hud_frames, g_waits, g_wait_ms_total, g_depth_remakes, g_mvec_remakes);
         mgpu::diag::info(l);
     }
 }
@@ -771,6 +874,8 @@ void shutdown()
     // device is gone (a per-frame wait that timed out may have left it
     // registered), and the D3D12 objects our last list uses are LEFT
     // ALLOCATED, not released under the GPU, when that cannot be confirmed.
+    mgpu::gpu1::ring_job_cancel(3000u, false);   // RB1: it may hold our device and a ring made on it
+    mgpu::gpu1::exit_forget_queue(g_queue);   // XT3: the exit log must not touch it from here on
     bool idle12 = true;
     if (g_queue != nullptr && g_done != nullptr && g_done_value != 0ull)
     {
@@ -781,19 +886,20 @@ void shutdown()
     {
         mgpu::diag::warn("[MGPU][DX11P] shutdown: GPU 0 did not finish our last copy within 2 s - its D3D12 objects "
                          "are left allocated (a small leak) rather than released while in use (LR100).");
-        g_mvec12 = g_depth12 = g_color12 = nullptr; g_fence12 = nullptr; g_done = nullptr;
+        g_hud12 = g_mvec12 = g_depth12 = g_color12 = nullptr; g_fence12 = nullptr; g_done = nullptr;
         g_list = nullptr; g_alloc[0] = g_alloc[1] = nullptr; g_queue = nullptr; g_dev12 = nullptr;
         g_done_ev = nullptr;   // kept: the driver may still set it
     }
-    rel(g_mvec12); rel(g_depth12); rel(g_color12); rel(g_fence12); rel(g_done);
+    rel(g_hud12); rel(g_mvec12); rel(g_depth12); rel(g_color12); rel(g_fence12); rel(g_done);
     rel(g_list); rel(g_alloc[0]); rel(g_alloc[1]); rel(g_queue); rel(g_dev12);
     if (g_done_ev != nullptr) { CloseHandle(g_done_ev); g_done_ev = nullptr; }
     if (g_fence_h != nullptr) { CloseHandle(g_fence_h); g_fence_h = nullptr; }
     if (g_mvec_h != nullptr) { CloseHandle(g_mvec_h); g_mvec_h = nullptr; }
+    if (g_hud_h != nullptr) { CloseHandle(g_hud_h); g_hud_h = nullptr; }   // HL11
     if (g_depth_h != nullptr) { CloseHandle(g_depth_h); g_depth_h = nullptr; }
     if (g_color_h != nullptr) { CloseHandle(g_color_h); g_color_h = nullptr; }
     cv_release(); rel(g_cv_vs); rel(g_cv_ps);   // R237
-    rel(g_fence11); rel(g_mvec11); rel(g_depth11); rel(g_color11);
+    rel(g_fence11); rel(g_hud11); rel(g_mvec11); rel(g_depth11); rel(g_color11);
     g_dev11 = nullptr;
 }
 }   // namespace mgpu::dx11producer

@@ -18,8 +18,12 @@
 //
 // mgpu.ini: TrayIcon=1 (default) / 0 = no icon.
 //
-// Threads: install, tick, remove and on_message all run on the bridge thread,
-// which owns the bridge window the icon reports to.
+// Threads: install, tick and remove run on the bridge thread. on_message runs
+// on the thread that owns the bridge window - the bridge thread, or with
+// BridgeInputThread=1 the window's own thread: there it shows the menu, and
+// (LR214) hands every command that changes bridge state, and the re-add after
+// an Explorer restart, to the bridge thread, which runs it from its message
+// pump through on_thread_message.
 // ---------------------------------------------------------------------------
 #pragma once
 #include <windows.h>
@@ -33,5 +37,7 @@ void remove();              // before it is destroyed
 void tick();                // ~1x a second: icon colour and tooltip
 // From the bridge window's procedure: true = handled (*res is the result).
 bool on_message(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, LRESULT *res);
+// From the bridge thread's message pump: true = it was a tray command, now run.
+bool on_thread_message(const MSG &m);
 }
 }

@@ -52,6 +52,7 @@
 #include "adapter.hpp"
 #include "adapter_selection.hpp"
 #include "diag.hpp"
+#include "dx11_producer.hpp"   // LR202: the T2 D3D11-chain line
 
 // get_native() returns uint64_t: unwrapping it to ID3D12Device * needs
 // reinterpret_cast, not static_cast (integer to pointer is only
@@ -644,12 +645,18 @@ void on_swapchain(::reshade::api::swapchain *swapchain, bool resize)
         // those apart. Said in the log the first time only; the counter carries
         // the rest.
         const unsigned n = st().non_d3d12_sc.fetch_add(1, std::memory_order_relaxed) + 1;
-        if (n == 1)
+        // LR202: with the DX11 producer running (DX11=1, built just before this event)
+        // the D3D11 chain IS fed - the old warning said the opposite on every DX11 run.
+        if (n == 1 && mgpu::dx11producer::on())
+            mgpu::diag::info("[MGPU][T2] init_swapchain: a D3D11 chain - the DX11 producer (DX11=1) "
+                             "feeds the bridge from it; the game luid comes from the producer's "
+                             "[MGPU][T2] line above.");
+        else if (n == 1)
             mgpu::diag::warn("[MGPU][T2] init_swapchain: the swapchain's device is not d3d12 - this "
                              "event establishes no game luid. If every swapchain in this process "
-                             "looks like this, the title is D3D11 or Vulkan and this add-on does "
-                             "nothing on it: it hooks ReShade's D3D12 path and creates a D3D12 "
-                             "device on the second adapter. Some Unity titles accept -force-d3d12.");
+                             "looks like this, the title is D3D11 or Vulkan: the bridge's normal path "
+                             "is D3D12 only. For a D3D11 title set DX11=1 in mgpu.ini (the "
+                             "experimental D3D11 producer). Some Unity titles accept -force-d3d12.");
         return;
     }
     // The device that owns the swapchain is the device

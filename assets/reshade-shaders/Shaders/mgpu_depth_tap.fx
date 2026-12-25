@@ -76,6 +76,18 @@
 
 texture MGPU_SceneDepthTex : DEPTH;
 sampler MGPU_SceneDepth { Texture = MGPU_SceneDepthTex; };
+// LR239: the same depth without blending - one real value per pixel.
+sampler MGPU_SceneDepthPoint { Texture = MGPU_SceneDepthTex; MinFilter = POINT; MagFilter = POINT; MipFilter = POINT; };
+
+// ---- LR239: TWO SETTINGS THE ADD-ON WRITES (they are not in ReShade's menu) ----
+//
+// MGPU_DepthSize    (SmallDepth) 0,0 = draw the whole texture, as before. Else the size
+//                   of the game's own depth: it is drawn 1:1 into the upper left corner
+//                   and the add-on sends only that corner to the neural card.
+// MGPU_DepthNearest (DepthEdges) 0 = blend neighbours while stretching, as before.
+//                   1 = take the nearest one, so no depth is made up at an outline.
+uniform uint2 MGPU_DepthSize < hidden = true; nosave = true; > = uint2(0, 0);
+uniform uint MGPU_DepthNearest < hidden = true; nosave = true; > = 0;
 
 // The fullscreen triangle, bufferless. Same three vertices the standard
 // header uses, under our own name so the two cannot collide if some other
@@ -86,7 +98,9 @@ void MGPU_FullscreenVS(in uint id : SV_VertexID,
 {
     texcoord.x = (id == 2) ? 2.0 : 0.0;
     texcoord.y = (id == 1) ? 2.0 : 0.0;
-    position = float4(texcoord * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    // LR239: the part of the target that is drawn (all of it unless MGPU_DepthSize is set).
+    const float2 part = (MGPU_DepthSize.x != 0) ? float2(MGPU_DepthSize) / float2(BUFFER_WIDTH, BUFFER_HEIGHT) : float2(1.0, 1.0);
+    position = float4(texcoord * part * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
 }
 
 texture MGPU_DepthOutTex
@@ -129,7 +143,10 @@ float PS_MGPUDepthTap(float4 vpos : SV_Position, float2 uv : TEXCOORD) : SV_Targ
     // depth at output-resolution coordinates IS the upsample. Bilinear across
     // a silhouette invents a depth that exists nowhere, which is the known
     // cost of this and is a one-line change to POINT if it shows.
-    const float d = tex2Dlod(MGPU_SceneDepth, float4(uv, 0, 0)).x;
+    // LR239: that change is DepthEdges=1; at the depth's own size nothing is ever blended.
+    const float d = (MGPU_DepthNearest != 0 || MGPU_DepthSize.x != 0)
+                  ? tex2Dlod(MGPU_SceneDepthPoint, float4(uv, 0, 0)).x
+                  : tex2Dlod(MGPU_SceneDepth, float4(uv, 0, 0)).x;
 
     // R69: the motion probe is SAMPLED so the compiler cannot strip the
     // texture and take the semantic with it. The test is only true for NaN,

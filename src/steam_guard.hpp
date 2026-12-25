@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace mgpu
 {
@@ -516,6 +517,43 @@ inline int pg_where(uint64_t rip, uint64_t present_fn, uint64_t present1_fn, boo
     if (present_fn != 0 && rip >= present_fn && rip - present_fn < PG_PROLOGUE) return 1;
     if (present1_fn != 0 && rip >= present1_fn && rip - present1_fn < PG_PROLOGUE) return 1;
     return in_module ? 0 : 2;
+}
+// PG3 (LR240): the same rewrite one step further in. Rise of the Tomb Raider, 2026-12-24 16:33:29, LR239: Windows'
+// Present jumped to Steam's overlay (gameoverlayrenderer64.dll+0x86fe0), RivaTuner's hook sat on Steam's function, and
+// the bridge's thread faulted on that function's FIRST instruction. So the jumps are followed from Present: a fault in
+// the first 32 bytes of a function they lead to is the same case (its entry: nothing is locked by it yet).
+// The jump forms hooks use; `at` = where the bytes b were read, `to` = the target, or via_slot: where the target is stored.
+struct jump { bool is = false, via_slot = false; uint64_t to = 0; };
+inline jump decode_jump(const uint8_t b[16], uint64_t at)
+{
+    jump j;
+    int32_t r = 0;
+    if (b[0] == 0xE9) { std::memcpy(&r, b + 1, 4); j.is = true; j.to = at + 5 + (int64_t)r; }
+    else if (b[0] == 0xEB) { j.is = true; j.to = at + 2 + (int64_t)(int8_t)b[1]; }
+    else if (b[0] == 0xFF && b[1] == 0x25) { std::memcpy(&r, b + 2, 4); j.is = j.via_slot = true; j.to = at + 6 + (int64_t)r; }
+    else if (b[0] == 0x48 && b[1] == 0xFF && b[2] == 0x25) { std::memcpy(&r, b + 3, 4); j.is = j.via_slot = true; j.to = at + 7 + (int64_t)r; }
+    else if (b[0] == 0x48 && b[1] == 0xB8 && b[10] == 0xFF && b[11] == 0xE0) { std::memcpy(&j.to, b + 2, 8); j.is = true; }
+    else if (b[0] == 0x49 && b[1] == 0xBB && b[10] == 0x41 && b[11] == 0xFF && b[12] == 0xE3) { std::memcpy(&j.to, b + 2, 8); j.is = true; }
+    return j;
+}
+const int PG_HOPS = 6;
+// The start of the function the fault is at the entry of, 0 = none. read(address, out, bytes) -> bool never faults.
+template <class Read> uint64_t pg_hook_entry(uint64_t rip, uint64_t present_fn, Read read)
+{
+    uint64_t at = present_fn;
+    for (int hop = 0; at != 0 && hop < PG_HOPS; ++hop)
+    {
+        uint8_t b[16] = {};
+        if (!read(at, b, sizeof b)) return 0;
+        const jump j = decode_jump(b, at);
+        if (!j.is) return 0;
+        uint64_t to = j.to;
+        if (j.via_slot && !read(j.to, &to, sizeof to)) return 0;
+        if (to == 0 || to == at) return 0;
+        if (rip >= to && rip - to < PG_PROLOGUE) return to;
+        at = to;
+    }
+    return 0;
 }
 
 // ---- PG2 (LR103): the GAME's Present, faulting in the bytes a hook rewrites ----

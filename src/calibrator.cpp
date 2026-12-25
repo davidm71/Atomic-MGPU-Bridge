@@ -39,6 +39,8 @@
 // driving.
 // ---------------------------------------------------------------------------
 
+#include "ngx_targets.hpp"   // NT1 (LR230)
+#include <utility>
 #include "calibrator.hpp"
 #include "sl_tags.hpp"   // SLD2
 #include "diag.hpp"
@@ -172,12 +174,12 @@ std::atomic<bool> g_installed{false};
 const char *g_site = "?";   // R101b: which event installed us
 
 pf_gpa      g_real_gpa   = nullptr;
-pf_evaluate g_real_eval  = nullptr;
-pf_create   g_real_create= nullptr;
-pf_release  g_real_release = nullptr;   // R183
-pf_evaluate11 g_real_eval11    = nullptr;   // R232
-pf_create11   g_real_create11  = nullptr;   // R232
-pf_release    g_real_release11 = nullptr;   // R232
+// NT1 (LR230: the D3D11 names; LR232: the D3D12 ones too): one hook per address handed out (ngx_targets.hpp).
+const unsigned NT_SLOTS = 32;
+mgpu::ngxtargets::targets<NT_SLOTS> g_t_eval12, g_t_create12, g_t_release12;
+thread_local unsigned t_ngx12_depth = 0;
+mgpu::ngxtargets::targets<NT_SLOTS> g_t_eval11, g_t_create11, g_t_release11;
+thread_local unsigned t_ngx11_depth = 0;
 std::atomic<unsigned long long> g_evals11{0}, g_copies11{0}, g_skips11{0};   // R232
 
 HMODULE g_self = nullptr;
@@ -645,11 +647,14 @@ HMODULE ngx_module();
 
 static void xt2_from_cmdlist(ID3D12GraphicsCommandList *cl);   // XT2 (IN87), defined below
 
-NVSDK_NGX_Result NVSDK_CONV hook_evaluate(ID3D12GraphicsCommandList *cl,
-                                          const NVSDK_NGX_Handle *h,
-                                          const NVSDK_NGX_Parameter *p,
-                                          void *cb)
+static NVSDK_NGX_Result evaluate12(pf_evaluate real, ID3D12GraphicsCommandList *cl,
+                                   const NVSDK_NGX_Handle *h,
+                                   const NVSDK_NGX_Parameter *p,
+                                   void *cb)
 {
+    if (real == nullptr) return NVSDK_NGX_Result_Fail;
+    mgpu::ngxtargets::nest in(t_ngx12_depth);
+    if (!in.outermost()) return real(cl, h, p, cb);   // NT1: the core on its way to the DLL behind it
     g_evals.fetch_add(1, std::memory_order_relaxed);
     xt2_from_cmdlist(cl);   // XT2 (IN87): one load after the first call; nothing in production builds
 
@@ -770,23 +775,7 @@ NVSDK_NGX_Result NVSDK_CONV hook_evaluate(ID3D12GraphicsCommandList *cl,
         }
     }
 
-    // R121. Same late resolve as hook_create, for the same reason. Evaluate's
-    // failure mode is different - it has no out-handle, so the caller is told
-    // Fail and nothing is left dangling - but a DLSS evaluate that silently
-    // fails for a whole window is a black frame, and the fix costs one lookup.
-    if (g_real_eval == nullptr)
-    {
-        HMODULE ngx = ngx_module();
-        if (ngx != nullptr)
-        {
-            void *late = (void *)(g_real_gpa ? g_real_gpa(ngx, NAME_EVAL)
-                                             : GetProcAddress(ngx, NAME_EVAL));
-            if (late != nullptr && late != (void *)&hook_evaluate)
-                g_real_eval = (pf_evaluate)late;
-        }
-    }
-    if (g_real_eval == nullptr) return NVSDK_NGX_Result_Fail;
-    return g_real_eval(cl, h, p, cb);
+    return real(cl, h, p, cb);
 }
 
 // ---- R183: COUNT THE RELEASES, AND GET OUT OF THE WAY ----
@@ -799,31 +788,21 @@ NVSDK_NGX_Result NVSDK_CONV hook_evaluate(ID3D12GraphicsCommandList *cl,
 // The counter is incremented before the call, not after, so a release that
 // crashes inside NGX still shows up as attempted. That matters: a create/release
 // pair that never completes is a different shape from one that never started.
-NVSDK_NGX_Result NVSDK_CONV hook_release(NVSDK_NGX_Handle *h)
+static NVSDK_NGX_Result release12(pf_release real, NVSDK_NGX_Handle *h)
 {
-    g_releases.fetch_add(1, std::memory_order_relaxed);
-
-    // R180. BEFORE the real release, while the handle value is still the one
-    // the evaluate filter is comparing against. Afterwards the pointer may be
-    // reused by the next create and unlatching it would free the wrong slot.
-    unlatch_scene_handle((unsigned long long)(uintptr_t)h);
-
-    if (g_real_release == nullptr)
-    {
-        HMODULE ngx = ngx_module();
-        if (ngx != nullptr)
-        {
-            void *late = (void *)(g_real_gpa ? g_real_gpa(ngx, NAME_RELEASE)
-                                             : GetProcAddress(ngx, NAME_RELEASE));
-            if (late != nullptr && late != (void *)&hook_release)
-                g_real_release = (pf_release)late;
-        }
-    }
     // No real pointer means we must not pretend to have released anything.
-    // Fail is the honest answer and it is what the caller would have got had
-    // the export been missing.
-    if (g_real_release == nullptr) return NVSDK_NGX_Result_Fail;
-    return g_real_release(h);
+    if (real == nullptr) return NVSDK_NGX_Result_Fail;
+    mgpu::ngxtargets::nest in(t_ngx12_depth);
+    if (in.outermost())
+    {
+        g_releases.fetch_add(1, std::memory_order_relaxed);
+
+        // R180. BEFORE the real release, while the handle value is still the one
+        // the evaluate filter is comparing against. Afterwards the pointer may be
+        // reused by the next create and unlatching it would free the wrong slot.
+        unlatch_scene_handle((unsigned long long)(uintptr_t)h);
+    }
+    return real(h);
 }
 
 // R232. What hook_create did after the real call, moved here verbatim so the
@@ -912,48 +891,16 @@ static void after_create(NVSDK_NGX_Feature id, NVSDK_NGX_Parameter *p,
     }
 }
 
-NVSDK_NGX_Result NVSDK_CONV hook_create(ID3D12GraphicsCommandList *cl,
-                                        NVSDK_NGX_Feature id,
-                                        NVSDK_NGX_Parameter *p,
-                                        NVSDK_NGX_Handle **out)
+// R121: never return without answering the out-handle. A hook is handed out only once its address is stored
+// (NT1), so the null test below cannot be true; it zeroes the handle all the same.
+static NVSDK_NGX_Result create12(pf_create real, ID3D12GraphicsCommandList *cl, NVSDK_NGX_Feature id,
+                                 NVSDK_NGX_Parameter *p, NVSDK_NGX_Handle **out)
 {
+    if (real == nullptr) { if (out != nullptr) *out = nullptr; return NVSDK_NGX_Result_Fail; }
+    mgpu::ngxtargets::nest in(t_ngx12_depth);
+    if (!in.outermost()) return real(cl, id, p, out);   // NT1
     g_creates.fetch_add(1, std::memory_order_relaxed);
-
-    // ---- R121: NEVER RETURN WITHOUT ANSWERING THE OUT-HANDLE ----
-    //
-    // The ordering fix above closes the window that made this reachable. This
-    // is the second line of defence, because the failure it produced was a
-    // crash in somebody else's module and the cost of being wrong again is
-    // too high to rely on one fix.
-    //
-    // Two changes. FIRST, try to resolve the real entry point here rather
-    // than giving up - by the time anything calls us the NGX module is loaded
-    // by definition, so a late resolve almost always succeeds. SECOND, if it
-    // genuinely cannot be resolved, ZERO THE OUT-HANDLE before returning
-    // Fail. A caller that ignores the result and dereferences *out then reads
-    // a null it can be blamed for, instead of whatever was on its stack.
-    if (g_real_create == nullptr)
-    {
-        HMODULE ngx = ngx_module();
-        if (ngx != nullptr)
-        {
-            void *late = (void *)(g_real_gpa ? g_real_gpa(ngx, NAME_CREATE)
-                                             : GetProcAddress(ngx, NAME_CREATE));
-            if (late != nullptr && late != (void *)&hook_create)
-                g_real_create = (pf_create)late;
-        }
-    }
-    if (g_real_create == nullptr)
-    {
-        if (out != nullptr) *out = nullptr;
-        mgpu::diag::error(
-            "[MGPU][R121] CreateFeature reached our hook with no real entry point behind it. "
-            "Returning Fail with the out-handle zeroed. THIS SHOULD NOW BE UNREACHABLE: the "
-            "real pointer is published before any slot is patched. If this line appears, the "
-            "ordering fix did not take and the window it closed is open again.");
-        return NVSDK_NGX_Result_Fail;
-    }
-    const NVSDK_NGX_Result r = g_real_create(cl, id, p, out);
+    const NVSDK_NGX_Result r = real(cl, id, p, out);
     after_create(id, p, out, r);   // R232: the post-call block, moved verbatim to after_create above
     return r;
 }
@@ -970,11 +917,14 @@ NVSDK_NGX_Result NVSDK_CONV hook_create(ID3D12GraphicsCommandList *cl,
 // D3D11 the evaluate is the only route there is, so auto has nothing to
 // fall back from; 0 copies nothing.
 
-NVSDK_NGX_Result NVSDK_CONV hook_evaluate11(ID3D11DeviceContext *ctx,
+static NVSDK_NGX_Result evaluate11(pf_evaluate11 real, ID3D11DeviceContext *ctx,
                                             const NVSDK_NGX_Handle *h,
                                             const NVSDK_NGX_Parameter *p,
                                             void *cb)
 {
+    if (real == nullptr) return NVSDK_NGX_Result_Fail;
+    mgpu::ngxtargets::nest in(t_ngx11_depth);
+    if (!in.outermost()) return real(ctx, h, p, cb);   // NT1: the core on its way to the DLL behind it
     g_evals.fetch_add(1, std::memory_order_relaxed);
     g_evals11.fetch_add(1, std::memory_order_relaxed);
 
@@ -1019,65 +969,29 @@ NVSDK_NGX_Result NVSDK_CONV hook_evaluate11(ID3D11DeviceContext *ctx,
         }
     }
 
-    if (g_real_eval11 == nullptr)
-    {
-        HMODULE ngx = ngx_module();
-        if (ngx != nullptr)
-        {
-            void *late = (void *)(g_real_gpa ? g_real_gpa(ngx, NAME_EVAL11)
-                                             : GetProcAddress(ngx, NAME_EVAL11));
-            if (late != nullptr && late != (void *)&hook_evaluate11)
-                g_real_eval11 = (pf_evaluate11)late;
-        }
-    }
-    if (g_real_eval11 == nullptr) return NVSDK_NGX_Result_Fail;
-    return g_real_eval11(ctx, h, p, cb);
+    return real(ctx, h, p, cb);
 }
 
-NVSDK_NGX_Result NVSDK_CONV hook_release11(NVSDK_NGX_Handle *h)
+static NVSDK_NGX_Result release11(pf_release real, NVSDK_NGX_Handle *h)
 {
-    g_releases.fetch_add(1, std::memory_order_relaxed);
-    unlatch_scene_handle((unsigned long long)(uintptr_t)h);
-    if (g_real_release11 == nullptr)
+    if (real == nullptr) return NVSDK_NGX_Result_Fail;
+    mgpu::ngxtargets::nest in(t_ngx11_depth);
+    if (in.outermost())
     {
-        HMODULE ngx = ngx_module();
-        if (ngx != nullptr)
-        {
-            void *late = (void *)(g_real_gpa ? g_real_gpa(ngx, NAME_RELEASE11)
-                                             : GetProcAddress(ngx, NAME_RELEASE11));
-            if (late != nullptr && late != (void *)&hook_release11)
-                g_real_release11 = (pf_release)late;
-        }
+        g_releases.fetch_add(1, std::memory_order_relaxed);
+        unlatch_scene_handle((unsigned long long)(uintptr_t)h);
     }
-    if (g_real_release11 == nullptr) return NVSDK_NGX_Result_Fail;
-    return g_real_release11(h);
+    return real(h);
 }
 
-NVSDK_NGX_Result NVSDK_CONV hook_create11(ID3D11DeviceContext *ctx,
-                                          NVSDK_NGX_Feature id,
-                                          NVSDK_NGX_Parameter *p,
-                                          NVSDK_NGX_Handle **out)
+static NVSDK_NGX_Result create11(pf_create11 real, ID3D11DeviceContext *ctx, NVSDK_NGX_Feature id,
+                                 NVSDK_NGX_Parameter *p, NVSDK_NGX_Handle **out)
 {
+    if (real == nullptr) { if (out != nullptr) *out = nullptr; return NVSDK_NGX_Result_Fail; }
+    mgpu::ngxtargets::nest in(t_ngx11_depth);
+    if (!in.outermost()) return real(ctx, id, p, out);   // NT1
     g_creates.fetch_add(1, std::memory_order_relaxed);
-    if (g_real_create11 == nullptr)
-    {
-        HMODULE ngx = ngx_module();
-        if (ngx != nullptr)
-        {
-            void *late = (void *)(g_real_gpa ? g_real_gpa(ngx, NAME_CREATE11)
-                                             : GetProcAddress(ngx, NAME_CREATE11));
-            if (late != nullptr && late != (void *)&hook_create11)
-                g_real_create11 = (pf_create11)late;
-        }
-    }
-    if (g_real_create11 == nullptr)
-    {
-        if (out != nullptr) *out = nullptr;
-        mgpu::diag::error("[MGPU][R121] D3D11 CreateFeature reached our hook with no real entry point "
-                          "behind it. Returning Fail with the out-handle zeroed (R232).");
-        return NVSDK_NGX_Result_Fail;
-    }
-    const NVSDK_NGX_Result r = g_real_create11(ctx, id, p, out);
+    const NVSDK_NGX_Result r = real(ctx, id, p, out);
     {
         static std::atomic<bool> said{false};
         if (!said.exchange(true))
@@ -1107,8 +1021,7 @@ const char *const NAME_INITEXT11  = "NVSDK_NGX_D3D11_Init_Ext";
 const char *const NAME_INITPID11  = "NVSDK_NGX_D3D11_Init_with_ProjectID";
 const char *const NAME_SHUTDOWN11 = "NVSDK_NGX_D3D11_Shutdown";
 const char *const NAME_SHUTDOWN111= "NVSDK_NGX_D3D11_Shutdown1";
-pf_any7 g_real_init11 = nullptr, g_real_initext11 = nullptr, g_real_initpid11 = nullptr,
-        g_real_shutdown11 = nullptr, g_real_shutdown111 = nullptr;
+mgpu::ngxtargets::targets<NT_SLOTS> g_t_init11, g_t_initext11, g_t_initpid11, g_t_shutdown11, g_t_shutdown111;   // NT1
 std::atomic<unsigned long long> g_game_init11_qpc{0};   // first game NGX init seen (D3D11), qpc
 std::atomic<unsigned long long> g_game_init_entered{0}, g_game_init_returned{0};   // R239
 
@@ -1122,28 +1035,66 @@ static void say_ngx_call(const char *name, unsigned long long r, bool before)
     if (!before) { const size_t n = strlen(l); snprintf(l + n, sizeof l - n, "%08llX", r); }
     mgpu::diag::info(l);
 }
-#define MGPU_NGX_OBSERVE(FN, REALPTR, NAME)                                                            \
-    unsigned long long NVSDK_CONV FN(unsigned long long a, unsigned long long b, unsigned long long c,  \
-                                     unsigned long long d, unsigned long long e, unsigned long long f,  \
-                                     unsigned long long g)                                              \
-    {                                                                                                   \
-        unsigned long long zero = 0ull;                                                                 \
-        g_game_init11_qpc.compare_exchange_strong(zero, qpc(), std::memory_order_acq_rel);              \
-        g_game_init_entered.fetch_add(1, std::memory_order_acq_rel);                                    \
-        say_ngx_call(NAME, 0ull, true);                                                                 \
-        if (REALPTR == nullptr) { g_game_init_returned.fetch_add(1, std::memory_order_acq_rel);          \
-                                  return (unsigned long long)NVSDK_NGX_Result_Fail; }                   \
-        const unsigned long long r = REALPTR(a, b, c, d, e, f, g);                                      \
-        g_game_init_returned.fetch_add(1, std::memory_order_acq_rel);                                   \
-        say_ngx_call(NAME, r, false);                                                                   \
-        return r;                                                                                       \
-    }
-MGPU_NGX_OBSERVE(hook_init11,     g_real_init11,     NAME_INIT11)
-MGPU_NGX_OBSERVE(hook_initext11,  g_real_initext11,  NAME_INITEXT11)
-MGPU_NGX_OBSERVE(hook_initpid11,  g_real_initpid11,  NAME_INITPID11)
-MGPU_NGX_OBSERVE(hook_shutdown11, g_real_shutdown11, NAME_SHUTDOWN11)
-MGPU_NGX_OBSERVE(hook_shutdown111,g_real_shutdown111,NAME_SHUTDOWN111)
-#undef MGPU_NGX_OBSERVE
+static unsigned long long observe11(pf_any7 real, const char *name, unsigned long long a, unsigned long long b, unsigned long long c,
+                                    unsigned long long d, unsigned long long e, unsigned long long f, unsigned long long g)
+{
+    if (real == nullptr) return (unsigned long long)NVSDK_NGX_Result_Fail;
+    mgpu::ngxtargets::nest in(t_ngx11_depth);
+    if (!in.outermost()) return real(a, b, c, d, e, f, g);   // NT1: the core starting the DLLs behind it
+    unsigned long long zero = 0ull;
+    g_game_init11_qpc.compare_exchange_strong(zero, qpc(), std::memory_order_acq_rel);
+    g_game_init_entered.fetch_add(1, std::memory_order_acq_rel);
+    say_ngx_call(name, 0ull, true);
+    const unsigned long long r = real(a, b, c, d, e, f, g);
+    g_game_init_returned.fetch_add(1, std::memory_order_acq_rel);
+    say_ngx_call(name, r, false);
+    return r;
+}
+// NT1: the hooks themselves, NT_SLOTS of each kind. Slot I forwards to address I and to no other.
+template <unsigned I> NVSDK_NGX_Result NVSDK_CONV th_eval11(ID3D11DeviceContext *c, const NVSDK_NGX_Handle *h, const NVSDK_NGX_Parameter *p, void *cb)
+{ return evaluate11((pf_evaluate11)g_t_eval11.real(I), c, h, p, cb); }
+template <unsigned I> NVSDK_NGX_Result NVSDK_CONV th_create11(ID3D11DeviceContext *c, NVSDK_NGX_Feature id, NVSDK_NGX_Parameter *p, NVSDK_NGX_Handle **o)
+{ return create11((pf_create11)g_t_create11.real(I), c, id, p, o); }
+template <unsigned I> NVSDK_NGX_Result NVSDK_CONV th_release11(NVSDK_NGX_Handle *h) { return release11((pf_release)g_t_release11.real(I), h); }
+#define MGPU_NT_ANY7(TH, TARGETS, NAME)                                                                                       \
+    template <unsigned I> unsigned long long NVSDK_CONV TH(unsigned long long a, unsigned long long b, unsigned long long c,  \
+        unsigned long long d, unsigned long long e, unsigned long long f, unsigned long long g)                               \
+    { return observe11((pf_any7)TARGETS.real(I), NAME, a, b, c, d, e, f, g); }
+MGPU_NT_ANY7(th_init11,      g_t_init11,      NAME_INIT11)
+MGPU_NT_ANY7(th_initext11,   g_t_initext11,   NAME_INITEXT11)
+MGPU_NT_ANY7(th_initpid11,   g_t_initpid11,   NAME_INITPID11)
+MGPU_NT_ANY7(th_shutdown11,  g_t_shutdown11,  NAME_SHUTDOWN11)
+MGPU_NT_ANY7(th_shutdown111, g_t_shutdown111, NAME_SHUTDOWN111)
+#undef MGPU_NT_ANY7
+#define MGPU_NT_TABLE(FN, TH)                                                             \
+    template <unsigned... I> FARPROC FN(int i, std::integer_sequence<unsigned, I...>)     \
+    { static const FARPROC T[] = { (FARPROC)&TH<I>... }; return T[i]; }
+MGPU_NT_TABLE(tb_eval11, th_eval11)
+MGPU_NT_TABLE(tb_create11, th_create11)
+MGPU_NT_TABLE(tb_release11, th_release11)
+MGPU_NT_TABLE(tb_init11, th_init11)
+MGPU_NT_TABLE(tb_initext11, th_initext11)
+MGPU_NT_TABLE(tb_initpid11, th_initpid11)
+MGPU_NT_TABLE(tb_shutdown11, th_shutdown11)
+MGPU_NT_TABLE(tb_shutdown111, th_shutdown111)
+#undef MGPU_NT_TABLE
+// The hook for this D3D11 name at this address, or the address itself: not one of the names, or no slot left.
+static FARPROC route11(const char *name, FARPROC real)
+{
+    typedef std::make_integer_sequence<unsigned, NT_SLOTS> seq;
+    int i = -1;
+#define MGPU_NT_ROUTE(NAME, TARGETS, TB) if (std::strcmp(name, NAME) == 0) { i = TARGETS.slot_for((void *)real); return i < 0 ? real : TB(i, seq()); }
+    MGPU_NT_ROUTE(NAME_EVAL11,      g_t_eval11,      tb_eval11)
+    MGPU_NT_ROUTE(NAME_CREATE11,    g_t_create11,    tb_create11)
+    MGPU_NT_ROUTE(NAME_RELEASE11,   g_t_release11,   tb_release11)
+    MGPU_NT_ROUTE(NAME_INIT11,      g_t_init11,      tb_init11)
+    MGPU_NT_ROUTE(NAME_INITEXT11,   g_t_initext11,   tb_initext11)
+    MGPU_NT_ROUTE(NAME_INITPID11,   g_t_initpid11,   tb_initpid11)
+    MGPU_NT_ROUTE(NAME_SHUTDOWN11,  g_t_shutdown11,  tb_shutdown11)
+    MGPU_NT_ROUTE(NAME_SHUTDOWN111, g_t_shutdown111, tb_shutdown111)
+#undef MGPU_NT_ROUTE
+    return real;
+}
 
 // ---- XT2 (IN86, diagnostic builds only): THE GAME'S NGX INIT/SHUTDOWN ON D3D12 ----
 //
@@ -1164,8 +1115,7 @@ const char *const NAME_INITEXT12   = "NVSDK_NGX_D3D12_Init_Ext";
 const char *const NAME_INITPID12   = "NVSDK_NGX_D3D12_Init_with_ProjectID";
 const char *const NAME_SHUTDOWN12  = "NVSDK_NGX_D3D12_Shutdown";
 const char *const NAME_SHUTDOWN112 = "NVSDK_NGX_D3D12_Shutdown1";
-pf_any7 g_real_init12 = nullptr, g_real_initext12 = nullptr, g_real_initpid12 = nullptr,
-        g_real_shutdown12 = nullptr, g_real_shutdown112 = nullptr;
+mgpu::ngxtargets::targets<NT_SLOTS> g_t_init12, g_t_initext12, g_t_initpid12, g_t_shutdown12, g_t_shutdown112;   // NT1 (LR232)
 // IN90: PASSIVE. No reference is held and no thread runs (IN86-IN89 held one
 // and could end the device's life on their own thread; the uninstall wait did
 // not guarantee that thread had left this DLL). The wrapper pointer is kept
@@ -1309,35 +1259,91 @@ static void xt2_from_cmdlist(ID3D12GraphicsCommandList *cl)
 #endif
 }
 
-// DEV: the device argument, or 0 for Shutdown(void) - then the one the game
-// passed to its Init is read instead. IS_INIT: remember the device.
-#define MGPU_NGX_OBSERVE12(FN, REALPTR, NAME, DEV, IS_INIT)                                            \
-    unsigned long long NVSDK_CONV FN(unsigned long long a, unsigned long long b, unsigned long long c,  \
-                                     unsigned long long d, unsigned long long e, unsigned long long f,  \
-                                     unsigned long long g)                                              \
-    {                                                                                                   \
-        /* IN90: only a device the GAME passed into this call is read - the game */                     \
-        /* holds it for the call. Shutdown(void) passes none: logged, not read.   */                    \
-        void *dev = (void *)(uintptr_t)(DEV);                                                           \
-        const bool remembered = false;                                                                  \
-        const long rb = (dev != nullptr) ? probe_refs(dev) : -1;                                        \
-        xt2_say(NAME, true, dev, remembered, rb, 0, 0ull);                                              \
-        if (REALPTR == nullptr) return (unsigned long long)NVSDK_NGX_Result_Fail;                       \
-        const unsigned long long r = REALPTR(a, b, c, d, e, f, g);                                      \
-        const long ra = (dev != nullptr && rb > 0) ? probe_refs(dev) : -1;                              \
-        if (IS_INIT && dev != nullptr) xt2_hold(dev);                                                   \
-        xt2_say(NAME, false, dev, remembered, rb, ra, r);                                               \
-        return r;                                                                                       \
-    }
+// dev_arg: the device argument, or 0 for Shutdown(void). is_init: remember the device.
+static unsigned long long observe12(pf_any7 real, const char *name, unsigned long long dev_arg, bool is_init,
+                                    unsigned long long a, unsigned long long b, unsigned long long c, unsigned long long d,
+                                    unsigned long long e, unsigned long long f, unsigned long long g)
+{
+    if (real == nullptr) return (unsigned long long)NVSDK_NGX_Result_Fail;
+    mgpu::ngxtargets::nest in(t_ngx12_depth);
+    if (!in.outermost()) return real(a, b, c, d, e, f, g);   // NT1: the core starting the DLLs behind it
+    // IN90: only a device the GAME passed into this call is read - the game
+    // holds it for the call. Shutdown(void) passes none: logged, not read.
+    void *dev = (void *)(uintptr_t)dev_arg;
+    const long rb = (dev != nullptr) ? probe_refs(dev) : -1;
+    xt2_say(name, true, dev, false, rb, 0, 0ull);
+    const unsigned long long r = real(a, b, c, d, e, f, g);
+    const long ra = (dev != nullptr && rb > 0) ? probe_refs(dev) : -1;
+    if (is_init && dev != nullptr) xt2_hold(dev);
+    xt2_say(name, false, dev, false, rb, ra, r);
+    return r;
+}
 // Device argument position: Init(appId, path, DEVICE, ...), Init_Ext(appId,
 // path, DEVICE, ...), Init_with_ProjectID(id, engine, ver, path, DEVICE, ...),
 // Shutdown1(DEVICE), Shutdown(void).
-MGPU_NGX_OBSERVE12(hook_init12,      g_real_init12,      NAME_INIT12,      c, true)
-MGPU_NGX_OBSERVE12(hook_initext12,   g_real_initext12,   NAME_INITEXT12,   c, true)
-MGPU_NGX_OBSERVE12(hook_initpid12,   g_real_initpid12,   NAME_INITPID12,   e, true)
-MGPU_NGX_OBSERVE12(hook_shutdown12,  g_real_shutdown12,  NAME_SHUTDOWN12,  0ull, false)
-MGPU_NGX_OBSERVE12(hook_shutdown112, g_real_shutdown112, NAME_SHUTDOWN112, a, false)
-#undef MGPU_NGX_OBSERVE12
+#define MGPU_NT_ANY7(TH, TARGETS, NAME, DEV, IS_INIT)                                                                         \
+    template <unsigned I> unsigned long long NVSDK_CONV TH(unsigned long long a, unsigned long long b, unsigned long long c,  \
+        unsigned long long d, unsigned long long e, unsigned long long f, unsigned long long g)                               \
+    { return observe12((pf_any7)TARGETS.real(I), NAME, DEV, IS_INIT, a, b, c, d, e, f, g); }
+MGPU_NT_ANY7(th_init12,      g_t_init12,      NAME_INIT12,      c, true)
+MGPU_NT_ANY7(th_initext12,   g_t_initext12,   NAME_INITEXT12,   c, true)
+MGPU_NT_ANY7(th_initpid12,   g_t_initpid12,   NAME_INITPID12,   e, true)
+MGPU_NT_ANY7(th_shutdown12,  g_t_shutdown12,  NAME_SHUTDOWN12,  0ull, false)
+MGPU_NT_ANY7(th_shutdown112, g_t_shutdown112, NAME_SHUTDOWN112, a, false)
+#undef MGPU_NT_ANY7
+template <unsigned I> NVSDK_NGX_Result NVSDK_CONV th_eval12(ID3D12GraphicsCommandList *c, const NVSDK_NGX_Handle *h, const NVSDK_NGX_Parameter *p, void *cb)
+{ return evaluate12((pf_evaluate)g_t_eval12.real(I), c, h, p, cb); }
+template <unsigned I> NVSDK_NGX_Result NVSDK_CONV th_create12(ID3D12GraphicsCommandList *c, NVSDK_NGX_Feature id, NVSDK_NGX_Parameter *p, NVSDK_NGX_Handle **o)
+{ return create12((pf_create)g_t_create12.real(I), c, id, p, o); }
+template <unsigned I> NVSDK_NGX_Result NVSDK_CONV th_release12(NVSDK_NGX_Handle *h) { return release12((pf_release)g_t_release12.real(I), h); }
+#define MGPU_NT_TABLE(FN, TH)                                                             \
+    template <unsigned... I> FARPROC FN(int i, std::integer_sequence<unsigned, I...>)     \
+    { static const FARPROC T[] = { (FARPROC)&TH<I>... }; return T[i]; }
+MGPU_NT_TABLE(tb_eval12, th_eval12)
+MGPU_NT_TABLE(tb_create12, th_create12)
+MGPU_NT_TABLE(tb_release12, th_release12)
+MGPU_NT_TABLE(tb_init12, th_init12)
+MGPU_NT_TABLE(tb_initext12, th_initext12)
+MGPU_NT_TABLE(tb_initpid12, th_initpid12)
+MGPU_NT_TABLE(tb_shutdown12, th_shutdown12)
+MGPU_NT_TABLE(tb_shutdown112, th_shutdown112)
+#undef MGPU_NT_TABLE
+// The hook for this D3D12 name at this address, or the address itself: not one of the names, or no slot left.
+static FARPROC route12(const char *name, FARPROC real)
+{
+    typedef std::make_integer_sequence<unsigned, NT_SLOTS> seq;
+    int i = -1;
+#define MGPU_NT_ROUTE(NAME, TARGETS, TB) if (std::strcmp(name, NAME) == 0) { i = TARGETS.slot_for((void *)real); return i < 0 ? real : TB(i, seq()); }
+    MGPU_NT_ROUTE(NAME_EVAL,        g_t_eval12,      tb_eval12)
+    MGPU_NT_ROUTE(NAME_CREATE,      g_t_create12,    tb_create12)
+    MGPU_NT_ROUTE(NAME_RELEASE,     g_t_release12,   tb_release12)
+#if MGPU_XT2
+    // XT2 (IN86): observe-only, diagnostic builds.
+    MGPU_NT_ROUTE(NAME_INIT12,      g_t_init12,      tb_init12)
+    MGPU_NT_ROUTE(NAME_INITEXT12,   g_t_initext12,   tb_initext12)
+    MGPU_NT_ROUTE(NAME_INITPID12,   g_t_initpid12,   tb_initpid12)
+    MGPU_NT_ROUTE(NAME_SHUTDOWN12,  g_t_shutdown12,  tb_shutdown12)
+    MGPU_NT_ROUTE(NAME_SHUTDOWN112, g_t_shutdown112, tb_shutdown112)
+#endif
+#undef MGPU_NT_ROUTE
+    return real;
+}
+// Every hook handed out so far with the address behind it (for the way back). Returns how many; n = room in out.
+struct nt_pair { void *hook, *real; };
+static unsigned nt_pairs(nt_pair *out, unsigned n)
+{
+    typedef std::make_integer_sequence<unsigned, NT_SLOTS> seq;
+    unsigned k = 0;
+#define MGPU_NT_LIST(TARGETS, TB) for (unsigned i = 0; i < NT_SLOTS && k < n; ++i) if (void *r = TARGETS.real(i)) { out[k].hook = (void *)TB((int)i, seq()); out[k].real = r; ++k; }
+    MGPU_NT_LIST(g_t_eval12, tb_eval12)         MGPU_NT_LIST(g_t_create12, tb_create12)       MGPU_NT_LIST(g_t_release12, tb_release12)
+    MGPU_NT_LIST(g_t_init12, tb_init12)         MGPU_NT_LIST(g_t_initext12, tb_initext12)     MGPU_NT_LIST(g_t_initpid12, tb_initpid12)
+    MGPU_NT_LIST(g_t_shutdown12, tb_shutdown12) MGPU_NT_LIST(g_t_shutdown112, tb_shutdown112)
+    MGPU_NT_LIST(g_t_eval11, tb_eval11)         MGPU_NT_LIST(g_t_create11, tb_create11)       MGPU_NT_LIST(g_t_release11, tb_release11)
+    MGPU_NT_LIST(g_t_init11, tb_init11)         MGPU_NT_LIST(g_t_initext11, tb_initext11)     MGPU_NT_LIST(g_t_initpid11, tb_initpid11)
+    MGPU_NT_LIST(g_t_shutdown11, tb_shutdown11) MGPU_NT_LIST(g_t_shutdown111, tb_shutdown111)
+#undef MGPU_NT_LIST
+    return k;
+}
 
 // ---- R245: the nvapi trace (TraceNvapi=1), see calibrator.hpp ----
 std::atomic<int> g_trace_nvapi{0};
@@ -2173,53 +2179,20 @@ FARPROC WINAPI hook_gpa(HMODULE mod, LPCSTR name)
         }
     }
 
-    if (std::strcmp(name, NAME_EVAL) == 0)
+    // R101 / R183 / XT2, NT1 (LR232): the D3D12 names - every DLL that exports one gets a hook of its own.
+    if (std::strncmp(name, "NVSDK_NGX_D3D12_", 16) == 0)
     {
-        g_real_eval = (pf_evaluate)real;
-        g_resolved.fetch_add(1, std::memory_order_relaxed);
-        return (FARPROC)&hook_evaluate;
+        const FARPROC f = route12(name, real);
+        if (f != real && std::strcmp(name, NAME_EVAL) == 0) g_resolved.fetch_add(1, std::memory_order_relaxed);
+        return f;
     }
-    if (std::strcmp(name, NAME_CREATE) == 0)
+    // R232 / R236, NT1 (LR230): the D3D11 names - every DLL that exports one gets a hook of its own.
+    if (std::strncmp(name, "NVSDK_NGX_D3D11_", 16) == 0)
     {
-        g_real_create = (pf_create)real;
-        return (FARPROC)&hook_create;
+        const FARPROC f = route11(name, real);
+        if (f != real && std::strcmp(name, NAME_EVAL11) == 0) g_resolved.fetch_add(1, std::memory_order_relaxed);
+        return f;
     }
-    if (std::strcmp(name, NAME_RELEASE) == 0)          // R183
-    {
-        g_real_release = (pf_release)real;
-        return (FARPROC)&hook_release;
-    }
-    // R232: the D3D11 three.
-    if (std::strcmp(name, NAME_EVAL11) == 0)
-    {
-        g_real_eval11 = (pf_evaluate11)real;
-        g_resolved.fetch_add(1, std::memory_order_relaxed);
-        return (FARPROC)&hook_evaluate11;
-    }
-    if (std::strcmp(name, NAME_CREATE11) == 0)
-    {
-        g_real_create11 = (pf_create11)real;
-        return (FARPROC)&hook_create11;
-    }
-    if (std::strcmp(name, NAME_RELEASE11) == 0)
-    {
-        g_real_release11 = (pf_release)real;
-        return (FARPROC)&hook_release11;
-    }
-    // R236: observe-only.
-    if (std::strcmp(name, NAME_INIT11) == 0)      { g_real_init11 = (pf_any7)real;      return (FARPROC)&hook_init11; }
-    if (std::strcmp(name, NAME_INITEXT11) == 0)   { g_real_initext11 = (pf_any7)real;   return (FARPROC)&hook_initext11; }
-    if (std::strcmp(name, NAME_INITPID11) == 0)   { g_real_initpid11 = (pf_any7)real;   return (FARPROC)&hook_initpid11; }
-    if (std::strcmp(name, NAME_SHUTDOWN11) == 0)  { g_real_shutdown11 = (pf_any7)real;  return (FARPROC)&hook_shutdown11; }
-    if (std::strcmp(name, NAME_SHUTDOWN111) == 0) { g_real_shutdown111 = (pf_any7)real; return (FARPROC)&hook_shutdown111; }
-#if MGPU_XT2
-    // XT2 (IN86): observe-only, diagnostic builds.
-    if (std::strcmp(name, NAME_INIT12) == 0)      { g_real_init12 = (pf_any7)real;      return (FARPROC)&hook_init12; }
-    if (std::strcmp(name, NAME_INITEXT12) == 0)   { g_real_initext12 = (pf_any7)real;   return (FARPROC)&hook_initext12; }
-    if (std::strcmp(name, NAME_INITPID12) == 0)   { g_real_initpid12 = (pf_any7)real;   return (FARPROC)&hook_initpid12; }
-    if (std::strcmp(name, NAME_SHUTDOWN12) == 0)  { g_real_shutdown12 = (pf_any7)real;  return (FARPROC)&hook_shutdown12; }
-    if (std::strcmp(name, NAME_SHUTDOWN112) == 0) { g_real_shutdown112 = (pf_any7)real; return (FARPROC)&hook_shutdown112; }
-#endif
     return real;
 }
 
@@ -2604,7 +2577,7 @@ struct data_hit
 data_hit g_hits[16] = {};
 unsigned g_hit_n = 0;
 
-// WHAT IS SKIPPED AND WHY IT MATTERS. Our own module, always: g_real_eval
+// WHAT IS SKIPPED AND WHY IT MATTERS. Our own module, always: g_t_eval12
 // holds that exact address, and swapping it would point this file's
 // pass-through at itself - unbounded recursion on the first frame. The nvngx
 // module itself is skipped for the same class of reason. Executable sections
@@ -2708,9 +2681,6 @@ unsigned scan_cached_pointers()
     void *rl = (void *)(g_real_gpa ? g_real_gpa(ngx, NAME_RELEASE)
                                    : GetProcAddress(ngx, NAME_RELEASE));
 
-    // Already ours: a previous scan took. Nothing to do.
-    if (ev == (void *)&hook_evaluate) return 0;
-
     // ---- R121: PUBLISH THE REAL POINTERS BEFORE PATCHING A SINGLE SLOT ----
     //
     // THIS ORDERING IS THE BUG. These two assignments used to sit AFTER the
@@ -2736,9 +2706,11 @@ unsigned scan_cached_pointers()
     // The fix is free: the addresses are already resolved above. Publish them
     // first and the window does not exist. Guarded so a rescan cannot
     // overwrite a good pointer with a stale one.
-    if (g_real_eval == nullptr) g_real_eval = (pf_evaluate)ev;
-    if (cr != nullptr && g_real_create == nullptr) g_real_create = (pf_create)cr;
-    if (rl != nullptr && g_real_release == nullptr) g_real_release = (pf_release)rl;   // R183
+    // NT1 (LR232): and each hook keeps THIS address. It used to be one address per name, overwritten by the next DLL
+    // that was asked for it, so these swapped words led into nvngx_dlssd.dll (Shadow of the Tomb Raider, DX12).
+    void *const ev_h = (void *)route12(NAME_EVAL, (FARPROC)ev);
+    void *const cr_h = cr != nullptr ? (void *)route12(NAME_CREATE, (FARPROC)cr) : nullptr;
+    void *const rl_h = rl != nullptr ? (void *)route12(NAME_RELEASE, (FARPROC)rl) : nullptr;   // R183
 
     unsigned hits = 0;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
@@ -2763,11 +2735,12 @@ unsigned scan_cached_pointers()
             // Costs nothing when nothing is patched, which is every module
             // but one or two.
             const unsigned before = hits;
-            hits += patch_module_data(me.hModule, ngx, ev, (void *)&hook_evaluate);
-            if (cr != nullptr)
-                hits += patch_module_data(me.hModule, ngx, cr, (void *)&hook_create);
-            if (rl != nullptr)
-                hits += patch_module_data(me.hModule, ngx, rl, (void *)&hook_release);   // R183
+            if (ev_h != ev)   // equal = no slot was left: not hooked
+                hits += patch_module_data(me.hModule, ngx, ev, ev_h);
+            if (cr != nullptr && cr_h != cr)
+                hits += patch_module_data(me.hModule, ngx, cr, cr_h);
+            if (rl != nullptr && rl_h != rl)
+                hits += patch_module_data(me.hModule, ngx, rl, rl_h);   // R183
             if (hits != before)
             {
                 char ml[420];
@@ -3017,33 +2990,63 @@ void report_hits(int probe_mode)
     }
 }
 
-// The reverse, for detach. Same walk, swapped arguments.
+// NT1 (LR232). The reverse, for detach: any word in a module's writable data that is one of our hooks gets the address
+// behind it back. One pass per module; a word outside this DLL is dismissed by the first test. No C++ objects (SEH).
+static void restore_module_data(HMODULE mod, const nt_pair *pr, unsigned n, const BYTE *self, SIZE_T self_size)
+{
+    if (mod == nullptr || mod == g_self) return;
+    BYTE *base = (BYTE *)mod;
+    IMAGE_DOS_HEADER *dos = (IMAGE_DOS_HEADER *)base;
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+    IMAGE_NT_HEADERS *nt = (IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+    IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+    __try
+    {
+        for (unsigned i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec)
+        {
+            if ((sec->Characteristics & IMAGE_SCN_MEM_WRITE) == 0) continue;
+            if ((sec->Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0) continue;
+            BYTE *p = base + sec->VirtualAddress;
+            const SIZE_T len = (SIZE_T)sec->Misc.VirtualSize;
+            for (SIZE_T off = 0; off + sizeof(void *) <= len; off += sizeof(void *))
+            {
+                void **slot = (void **)(p + off);
+                const BYTE *v = (const BYTE *)*slot;
+                if (v < self || v >= self + self_size) continue;
+                for (unsigned k = 0; k < n; ++k)
+                {
+                    if (pr[k].hook != (const void *)v) continue;
+                    DWORD old = 0;
+                    if (VirtualProtect(slot, sizeof(void *), PAGE_READWRITE, &old))
+                    {
+                        *slot = pr[k].real;
+                        VirtualProtect(slot, sizeof(void *), old, &old);
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { }
+}
+
 void unscan_cached_pointers()
 {
-    HMODULE ngx = ngx_module();
-    if (ngx == nullptr || g_real_eval == nullptr) return;
+    static nt_pair pr[16u * NT_SLOTS];   // under g_install_cs
+    const unsigned n = nt_pairs(pr, 16u * NT_SLOTS);
+    if (n == 0u || g_self == nullptr) return;
+    const BYTE *self = (const BYTE *)g_self;
+    const IMAGE_NT_HEADERS *snt = (const IMAGE_NT_HEADERS *)(self + ((const IMAGE_DOS_HEADER *)self)->e_lfanew);
+    const SIZE_T self_size = (SIZE_T)snt->OptionalHeader.SizeOfImage;
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
     if (snap == INVALID_HANDLE_VALUE) return;
     MODULEENTRY32W me{};
     me.dwSize = sizeof(me);
     if (Module32FirstW(snap, &me))
     {
-        do
-        {
-            patch_module_data(me.hModule, ngx, (void *)&hook_evaluate,
-                              (void *)g_real_eval);
-            if (g_real_create != nullptr)
-                patch_module_data(me.hModule, ngx, (void *)&hook_create,
-                                  (void *)g_real_create);
-#if MGPU_XT2
-            // XT2 (IN86): the game may have stored these from GetProcAddress.
-            if (g_real_init12)      patch_module_data(me.hModule, ngx, (void *)&hook_init12,      (void *)g_real_init12);
-            if (g_real_initext12)   patch_module_data(me.hModule, ngx, (void *)&hook_initext12,   (void *)g_real_initext12);
-            if (g_real_initpid12)   patch_module_data(me.hModule, ngx, (void *)&hook_initpid12,   (void *)g_real_initpid12);
-            if (g_real_shutdown12)  patch_module_data(me.hModule, ngx, (void *)&hook_shutdown12,  (void *)g_real_shutdown12);
-            if (g_real_shutdown112) patch_module_data(me.hModule, ngx, (void *)&hook_shutdown112, (void *)g_real_shutdown112);
-#endif
-        } while (Module32NextW(snap, &me));
+        do restore_module_data(me.hModule, pr, n, self, self_size);
+        while (Module32NextW(snap, &me));
     }
     CloseHandle(snap);
 }
@@ -3449,10 +3452,6 @@ void uninstall()
     scan_and_patch((void *)&hook_gpa, (void *)g_real_gpa);
     g_mode.store(0, std::memory_order_relaxed);
     g_installed.store(false, std::memory_order_relaxed);
-    // R183. The gpa restore above covers the dispatch route for all three
-    // symbols. Data-section slots are NOT restored here and were not before
-    // this change either - that gap belongs to the crash entry, not to this
-    // one, and it is named rather than quietly inherited.
     mgpu::diag::info("[MGPU][R101] CALIBRATOR REMOVED. Import slots restored.");
 }
 
@@ -3690,21 +3689,6 @@ void xt2_forget_device(void *api_device)
         }
 #else
     (void)api_device;
-#endif
-}
-
-long xt2_read_if_device(void *holder_device_native)
-{
-#if MGPU_XT2
-    void *w = g_game_dev12.load(std::memory_order_acquire);
-    if (w == nullptr || holder_device_native == nullptr ||
-        holder_device_native != g_game_dev12_native.load(std::memory_order_acquire)) return -3;
-    const long n = probe_refs(w);
-    g_game_dev12_refs.store(n, std::memory_order_release);
-    return n;
-#else
-    (void)holder_device_native;
-    return -3;
 #endif
 }
 

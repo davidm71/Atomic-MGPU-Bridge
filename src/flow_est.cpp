@@ -54,8 +54,13 @@
 //   3b CUT    (LR188) one 64-thread group reads the finest field: when most of
 //             the picture's detail cannot be explained by any motion in reach
 //             (MVecEstCut), it is a scene cut and OUT writes zero vectors.
+//             LR201 (MVecEstCutJump): only when that is also a jump above the
+//             running level kept in texel (1,0) - near-limit scenes stay uncut.
 //   4 SMOOTH  a confidence-weighted 3x3 vector median over the finest field,
 //             which removes isolated wrong blocks without blurring edges.
+//   4b ERR/ESUM (LR201, MVecEstCheck) the self-check: how much of each
+//             block's detail the final vector leaves unexplained, summed for the
+//             log and painted by MVecEstView=2. Reads only.
 //   5 OUT     one vector per full-resolution pixel (bilinear between block
 //             centres, x2 to full-resolution pixels) into the stream's MVec
 //             texture.
@@ -82,6 +87,7 @@
 
 #include "flow_est.hpp"
 #include "flow_ref.hpp"   // LR191: plan() - the level/scale/radius plan, shared with the CPU twin
+#include "shader_cache.hpp"   // SHC (LR220)
 #include "d3dc.hpp"
 #include "diag.hpp"
 
@@ -238,7 +244,7 @@ namespace
         "    g_lam = f0.y * energy; g_hp = false; g_pred = float2(0, 0);\n"
         "    if ((p1.w & 1u) != 0u)\n"
         "    {\n"
-        "        int2 cb = int2(id.xy) / 2; int2 cmax = int2(p1.xy) - 1;\n"
+        "        int2 cb = int2(id.xy >> 1u); int2 cmax = int2(p1.xy) - 1;\n"   // LR207: unsigned halving (X3556) - id is never negative, same value
         "        float2 a = coarse[clamp(cb, int2(0, 0), cmax)].xy, b = coarse[clamp(cb + int2(1, 0), int2(0, 0), cmax)].xy;\n"
         "        float2 e = coarse[clamp(cb + int2(-1, 0), int2(0, 0), cmax)].xy, f = coarse[clamp(cb + int2(0, 1), int2(0, 0), cmax)].xy;\n"
         "        float2 h = coarse[clamp(cb + int2(0, -1), int2(0, 0), cmax)].xy;\n"
@@ -269,7 +275,7 @@ namespace
         "    g_bc = cost_of(g_best, g_bs); g_c2 = 3.0e38;\n"
         "    if ((p1.w & 1u) != 0u)\n"
         "    {\n"
-        "        int2 cb = int2(id.xy) / 2; int2 cmax = int2(p1.xy) - 1;\n"
+        "        int2 cb = int2(id.xy >> 1u); int2 cmax = int2(p1.xy) - 1;\n"   // LR207: unsigned halving (X3556) - id is never negative, same value
         "        const int2 o[5] = { int2(0, 0), int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };\n"
         "        [unroll] for (int k = 0; k < 5; ++k)\n"
         "            consider(c, int2(round(coarse[clamp(cb + o[k], int2(0, 0), cmax)].xy * 2.0)), lmax);\n"
@@ -409,6 +415,7 @@ namespace
         "#elif KERNEL == 6\n"   // VIEW: direction = hue, speed = saturation, low confidence = grey
         "RWTexture2D<float4> vf : register(u0);\n"
         "RWTexture2D<float4> dst : register(u1);\n"
+        "RWTexture2D<float4> errm : register(u2);\n"   // LR201: the self-check (p1.x = 2)
         "RWTexture2D<float4> cutf : register(u5);\n"
         "float3 hue(float h) { return saturate(abs(frac(h + float3(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0 - 3.0) - 1.0); }\n"
         "[numthreads(8,8,1)] void main(uint3 id : SV_DispatchThreadID)\n"
@@ -420,6 +427,14 @@ namespace
         "    float m = length(v);\n"
         "    float3 col = lerp(float3(1, 1, 1), hue(atan2(v.y, v.x) / 6.2831853 + 0.5), saturate(m / 24.0));\n"
         "    col = lerp(float3(0.35, 0.35, 0.35), col, e.z);\n"
+        // LR201 (MVecEstView=2): the self-check - green = the motion sent on
+        // explains the block, yellow = half, red = it does not; grey = nothing to judge.
+        "    if (p1.x == 2u)\n"
+        "    {\n"
+        "        float er = errm[clamp(int2(g), int2(0, 0), int2(p0.zw) - 1)].x;\n"
+        "        float t = saturate(er / 0.8);\n"
+        "        col = (er >= 3.5) ? float3(0.35, 0.35, 0.35) : float3(saturate(2.0 * t), saturate(2.0 - 2.0 * t) * 0.8, 0.0);\n"
+        "    }\n"
         "    if (p1.y != 0u && cutf[int2(0, 0)].x > 0.5) col = float3(0.55, 0.0, 0.0);\n"   // LR188: a scene cut paints dark red
 
         "    float4 o = dst[id.xy];\n"
@@ -452,7 +467,16 @@ namespace
         "    {\n"
         "        float mr = gs_n[0] > 0u ? gs_r[0] / (float)gs_n[0] : 0.0;\n"
         "        bool cut = f0.x > 0.0 && gs_n[0] * 4u >= total && mr > f0.x;\n"
+        // LR201 (MVecEstCutJump, f0.y; 0 = off): texel (1,0) keeps the running
+        // level of mr (x; p1.x = 1 when it is valid). A cut that is not a jump
+        // of more than f0.y above that level is held back (z = 1). Mirrors
+        // flow_ref.hpp cut_hold().
+        "        float4 cs = cutf[int2(1, 0)];\n"
+        "        float lvl = (p1.x != 0u) ? cs.x : mr;\n"
+        "        bool held = cut && f0.y > 0.0 && mr - lvl <= f0.y;\n"
+        "        if (held) cut = false;\n"
         "        cutf[int2(0, 0)] = float4(cut ? 1.0 : 0.0, mr, gs_k[0] / (float)max(total, 1u), (float)gs_n[0] / (float)max(total, 1u));\n"
+        "        cutf[int2(1, 0)] = float4((p1.x != 0u) ? lvl + 0.25 * (mr - lvl) : mr, 1.0, held ? 1.0 : 0.0, lvl);\n"
         "    }\n"
         "}\n"
         "#elif KERNEL == 8\n"   // MEAN (LR188): the 8x8 window average (offsets -4..+3) per pixel
@@ -511,9 +535,163 @@ namespace
         "    float lo = min(min(min(a0, a1), min(a2, a3)), c), hi = max(max(max(a0, a1), max(a2, a3)), c);\n"
         "    bdep[int2(id.xy)] = float4(c, alike(lo, hi), 0, 0);\n"
         "}\n"
+        "#elif KERNEL == 11\n"   // ERR (LR201, MVecEstCheck): the self-check per level-1 block
+        "RWTexture2D<float> cur : register(u0);\n"
+        "RWTexture2D<float> prv : register(u1);\n"
+        "RWTexture2D<float4> vfin : register(u2);\n"   // the final level-1 field (SMOOTH's output; w = -1 on a cut)
+        "RWTexture2D<float4> errm : register(u3);\n"
+        "RWTexture2D<float4> vmat : register(u5);\n"   // the matcher's finest field (w = its unexplained share)
+        "float bil(float2 q, int2 lmax)\n"
+        "{\n"
+        "    int2 a = int2(floor(q)); float2 t = q - float2(a);\n"
+        "    float v00 = prv[clamp(a, int2(0, 0), lmax)], v10 = prv[clamp(a + int2(1, 0), int2(0, 0), lmax)];\n"
+        "    float v01 = prv[clamp(a + int2(0, 1), int2(0, 0), lmax)], v11 = prv[clamp(a + int2(1, 1), int2(0, 0), lmax)];\n"
+        "    float top = v00 + (v10 - v00) * t.x, bot = v01 + (v11 - v01) * t.x;\n"
+        "    return top + (bot - top) * t.y;\n"
+        "}\n"
+        // p0.xy level-1 size, p0.zw grid, p1.w bit 4 zero-mean. Mirrors flow_ref.hpp self_check().
+        "[numthreads(8,8,1)] void main(uint3 id : SV_DispatchThreadID)\n"
+        "{\n"
+        "    if (id.x >= p0.z || id.y >= p0.w) return;\n"
+        "    float4 fv = vfin[int2(id.xy)];\n"
+        "    float mw = vmat[int2(id.xy)].w;\n"
+        "    if (fv.w < -0.5) { errm[int2(id.xy)] = float4(4.0, mw, 0, 0); return; }\n"   // a cut: not judged
+        "    int2 lmax = int2(p0.xy) - 1; int2 c = int2(id.xy) * 4 + 2;\n"
+        "    float cw[64], pw[64]; float mc = 0, mp = 0;\n"
+        "    [loop] for (int j = 0; j < 8; ++j)\n"
+        "        [unroll] for (int i = 0; i < 8; ++i)\n"
+        "        {\n"
+        "            float a = cur[clamp(c + int2(i - 4, j - 4), int2(0, 0), lmax)];\n"
+        "            float b = bil(float2(c + int2(i - 4, j - 4)) + fv.xy, lmax);\n"
+        "            cw[j * 8 + i] = a; pw[j * 8 + i] = b; mc += a; mp += b;\n"
+        "        }\n"
+        "    mc *= (1.0 / 64.0); mp *= (1.0 / 64.0);\n"
+        "    bool zm = (p1.w & 4u) != 0u; float energy = 0, s = 0;\n"
+        "    [unroll] for (int k = 0; k < 64; ++k)\n"
+        "    {\n"
+        "        energy += abs(cw[k] - mc);\n"
+        "        s += zm ? abs((cw[k] - mc) - (pw[k] - mp)) : abs(cw[k] - pw[k]);\n"
+        "    }\n"
+        "    float e = (energy / 64.0 >= 0.0025) ? min(s / energy, 3.0) : 4.0;\n"
+        "    errm[int2(id.xy)] = float4(e, mw, 0, 0);\n"
+        "}\n"
+        "#elif KERNEL == 12\n"   // ESUM (LR201): one group of 1024 sums the self-check
+        "RWTexture2D<float4> errm : register(u3);\n"
+        "RWTexture2D<float4> errs : register(u5);\n"
+        "groupshared float gs_e[1024]; groupshared float gs_m[1024]; groupshared uint gs_n[1024]; groupshared uint gs_b[1024];\n"
+        "[numthreads(1024,1,1)] void main(uint3 t : SV_GroupThreadID)\n"
+        "{\n"
+        "    uint total = p0.z * p0.w; float e = 0, m = 0; uint n = 0, b = 0;\n"
+        "    [loop] for (uint i = t.x; i < total; i += 1024u)\n"
+        "    {\n"
+        "        float4 q = errm[int2(i % p0.z, i / p0.z)];\n"
+        "        if (q.x < 4.0) { e += min(q.x, 2.0); m += (q.y < 4.0) ? min(q.y, 2.0) : min(q.x, 2.0); ++n; if (q.x > 0.5) ++b; }\n"
+        "    }\n"
+        "    gs_e[t.x] = e; gs_m[t.x] = m; gs_n[t.x] = n; gs_b[t.x] = b;\n"
+        "    GroupMemoryBarrierWithGroupSync();\n"
+        "    [unroll] for (uint s = 512u; s > 0u; s >>= 1)\n"
+        "    {\n"
+        "        if (t.x < s) { gs_e[t.x] += gs_e[t.x + s]; gs_m[t.x] += gs_m[t.x + s]; gs_n[t.x] += gs_n[t.x + s]; gs_b[t.x] += gs_b[t.x + s]; }\n"
+        "        GroupMemoryBarrierWithGroupSync();\n"
+        "    }\n"
+        "    if (t.x == 0u)\n"
+        "    {\n"
+        "        float nn = (float)max(gs_n[0], 1u);\n"
+        "        errs[int2(0, 0)] = float4(gs_e[0] / nn, (float)gs_b[0] / nn, gs_m[0] / nn, (float)gs_n[0]);\n"
+        "    }\n"
+        "}\n"
+        "#elif KERNEL == 13\n"   // FIX (LR211, MVecEstFix): per-area repair of the final level-1 field
+        "RWTexture2D<float> cur : register(u0);\n"
+        "RWTexture2D<float> prv : register(u1);\n"
+        "RWTexture2D<float4> vfin : register(u2);\n"   // SMOOTH's output (w = -1 on a cut frame)
+        "RWTexture2D<float4> vfx : register(u3);\n"    // the repaired field, copied back over vfin afterwards
+        "RWTexture2D<float4> gmt : register(u5);\n"    // this frame's camera motion (coarsest-level px, n, valid)
+        "RWTexture2D<float4> vraw : register(u6);\n"   // the matcher's finest field, before smoothing
+        "float bil(float2 q, int2 lmax)\n"
+        "{\n"
+        "    int2 a = int2(floor(q)); float2 t = q - float2(a);\n"
+        "    float v00 = prv[clamp(a, int2(0, 0), lmax)], v10 = prv[clamp(a + int2(1, 0), int2(0, 0), lmax)];\n"
+        "    float v01 = prv[clamp(a + int2(0, 1), int2(0, 0), lmax)], v11 = prv[clamp(a + int2(1, 1), int2(0, 0), lmax)];\n"
+        "    float top = v00 + (v10 - v00) * t.x, bot = v01 + (v11 - v01) * t.x;\n"
+        "    return top + (bot - top) * t.y;\n"
+        "}\n"
+        // the self-check's measure (kernel 11) for one block and one vector:
+        // the share of the block's detail the vector leaves unexplained; 4 = no detail.
+        "float blk_err(int2 c, float2 v, int2 lmax, bool zm)\n"
+        "{\n"
+        "    float mc = 0, mp = 0;\n"
+        "    [loop] for (int j = 0; j < 8; ++j)\n"
+        "        [unroll] for (int i = 0; i < 8; ++i)\n"
+        "        {\n"
+        "            mc += cur[clamp(c + int2(i - 4, j - 4), int2(0, 0), lmax)];\n"
+        "            mp += bil(float2(c + int2(i - 4, j - 4)) + v, lmax);\n"
+        "        }\n"
+        "    mc *= (1.0 / 64.0); mp *= (1.0 / 64.0);\n"
+        "    float energy = 0, s = 0;\n"
+        "    [loop] for (int j2 = 0; j2 < 8; ++j2)\n"
+        "        [unroll] for (int i2 = 0; i2 < 8; ++i2)\n"
+        "        {\n"
+        "            float a = cur[clamp(c + int2(i2 - 4, j2 - 4), int2(0, 0), lmax)];\n"
+        "            float b = bil(float2(c + int2(i2 - 4, j2 - 4)) + v, lmax);\n"
+        "            energy += abs(a - mc);\n"
+        "            s += zm ? abs((a - mc) - (b - mp)) : abs(a - b);\n"
+        "        }\n"
+        "    return (energy / 64.0 >= 0.0025) ? min(s / energy, 3.0) : 4.0;\n"
+        "}\n"
+        // lower median (rank 3 of 8)
+        "float med8(float x[8])\n"
+        "{\n"
+        "    float r = x[0];\n"
+        "    [unroll] for (int i = 0; i < 8; ++i)\n"
+        "    {\n"
+        "        int lt = 0, le = 0;\n"
+        "        [unroll] for (int k = 0; k < 8; ++k) { lt += (x[k] < x[i]) ? 1 : 0; le += (x[k] <= x[i]) ? 1 : 0; }\n"
+        "        if (lt <= 3 && le > 3) r = x[i];\n"
+        "    }\n"
+        "    return r;\n"
+        "}\n"
+        // p0.xy level-1 size, p0.zw grid; p1.z bit 4 zero-mean, bit 8 camera motion usable;
+        // f0.x badly off (0.5), f0.y nothing explains it (1.0), f0.z keep a candidate only
+        // below this share of the block's own error (0.8), f0.w coarsest -> level-1 px.
+        // Mirrors flow_ref.hpp repair().
+        "[numthreads(8,8,1)] void main(uint3 id : SV_DispatchThreadID)\n"
+        "{\n"
+        "    if (id.x >= p0.z || id.y >= p0.w) return;\n"
+        "    float4 fv = vfin[int2(id.xy)];\n"
+        "    int2 lmax = int2(p0.xy) - 1; int2 gmax = int2(p0.zw) - 1; int2 c = int2(id.xy) * 4 + 2;\n"
+        "    bool zm = (p1.z & 4u) != 0u;\n"
+        "    float2 w0 = float2(c - 4), w1 = w0 + 8.0, lm = float2(lmax);\n"
+        // a window that leaves the frame (here or where its vector points) samples clamped
+        // edge pixels: its error says nothing, so it is left alone (as flow_ref.hpp)
+        "    bool inside = all(w0 >= 0.0) && all(w1 <= lm) && all(w0 + fv.xy >= 0.0) && all(w1 + fv.xy <= lm);\n"
+        "    float e0 = inside ? blk_err(c, fv.xy, lmax, zm) : 0.0;\n"
+        "    float2 best = fv.xy;\n"
+        "    if (inside && e0 > f0.x && e0 < 3.5)\n"
+        "    {\n"
+        "        float4 gv = gmt[int2(0, 0)];\n"
+        "        bool gok = (p1.z & 8u) != 0u && gv.w > 0.5;\n"
+        "        float2 gvec = gv.xy * f0.w;\n"
+        "        float nx[8], ny[8];\n"
+        "        [unroll] for (int k = 0; k < 8; ++k)\n"
+        "        {\n"
+        "            int kk = (k < 4) ? k : k + 1;\n"   // skip the centre (index 4 of the 3x3)
+        "            float4 e = vfin[clamp(int2(id.xy) + int2(kk % 3 - 1, kk / 3 - 1), int2(0, 0), gmax)];\n"
+        "            nx[k] = e.x; ny[k] = e.y;\n"
+        "        }\n"
+        "        float2 med = float2(med8(nx), med8(ny));\n"
+        "        float2 raw = vraw[int2(id.xy)].xy;\n"
+        "        float be = 1e30; float2 bv = fv.xy;\n"
+        "        if (gok) { float e = blk_err(c, gvec, lmax, zm); if (e < be) { be = e; bv = gvec; } }\n"
+        "        { float e = blk_err(c, med, lmax, zm); if (e < be) { be = e; bv = med; } }\n"
+        "        { float e = blk_err(c, raw, lmax, zm); if (e < be) { be = e; bv = raw; } }\n"
+        "        if (be < e0 * f0.z) best = bv;\n"
+        "        if (min(be, e0) >= f0.y && gok) best = gvec;\n"   // nothing explains it: the camera motion (a per-area cut)
+        "    }\n"
+        "    vfx[int2(id.xy)] = float4(best, fv.z, fv.w);\n"
+        "}\n"
         "#endif\n";
 
-    enum { K_LUMA = 0, K_DOWN, K_MATCH, K_SMOOTH, K_OUT, K_VIEW, K_CUT, K_MEAN, K_GM, K_BDEP, K_N };
+    enum { K_LUMA = 0, K_DOWN, K_MATCH, K_SMOOTH, K_OUT, K_VIEW, K_CUT, K_MEAN, K_GM, K_BDEP, K_ERR, K_ESUM, K_FIX, K_N };   // LR211: K_FIX = kernel 13
     constexpr int kMaxLevels = mgpu::flow_ref::kMaxLevels;   // LR191: 8
     constexpr UINT kGroupDesc = 7;   // UAVs per dispatch table (u0..u6; LR194: u6 = last frame's field)
     constexpr UINT kViewTables = 4;  // debug-view targets remembered (LR188: 2 -> 4, see draw_view)
@@ -536,6 +714,10 @@ namespace
         bool cut_global = true;    // MVecEstCutGlobal (LR195): on a scene cut use the camera motion, not zero
         bool pyramid = true;       // MVecEstPyramid (LR194): 1 = binomial downsampling, 0 = 2x2 average (LR196 default 1)
         int anchor = 20;           // MVecEstAnchor (LR197, percent 0..50): hold repeating patterns to the camera turn; 0 = off (LR198 default 20)
+        float cut_jump = 0.0f;     // MVecEstCutJump (LR201, 0..1): a cut must also jump this much above the recent level; 0 = off
+        bool check = false;        // MVecEstCheck (LR201): the self-check (log + MVecEstView=2); changes no vector
+        bool fix = false;          // MVecEstFix (LR211): per-area repair of badly-off blocks; per-area scene cuts
+        float fix_cut = 0.0f;      // MVecEstFixCut (LR214): with MVecEstFix, a higher whole-frame cut threshold; 0 = MVecEstCut
     };
 
     // Background build (LR188): compile + root signature + pipelines.
@@ -584,6 +766,17 @@ namespace
         bool cut_rec[4] = {};                         // ring slot holds a result
         bool ts_rec[4] = {};                          // ring slot holds a timestamp pair (LR188)
         unsigned long long cuts_win = 0, cuts_all = 0, cut_lines = 0;
+        // LR201: MVecEstCutJump state + MVecEstCheck
+        bool cut_st_ok = false;                       // cutf texel (1,0) holds a valid running level
+        unsigned long long held_win = 0, held_all = 0;
+        ID3D12Resource *errm = nullptr;               // the self-check per level-1 block
+        ID3D12Resource *errs = nullptr;               // 1x1 summary
+        ID3D12Resource *erb = nullptr;                // its readback ring (4 x 512 bytes)
+        UINT g_errp[2] = {}, g_esum = 0;
+        bool err_rec[4] = {};
+        ID3D12Resource *vfx = nullptr;                // LR211 (MVecEstFix): the repaired level-1 field
+        UINT g_fix[2] = {};
+        double chk_e = 0.0, chk_m = 0.0, chk_b = 0.0; unsigned chk_n = 0;
         double resid_sum = 0.0; unsigned resid_n = 0;
         unsigned parity = 0;
         bool primed = false;      // the other pyramid holds a usable previous frame
@@ -637,7 +830,11 @@ namespace
         wchar_t *s = wcsrchr(p, L'\\');
         if (s == nullptr) return k;
         wcscpy_s(s + 1, (size_t)(MAX_PATH * 2 - (s + 1 - p)), L"mgpu.ini");
-        k.view = (int)GetPrivateProfileIntW(L"MGPU", L"MVecEstView", 0, p) == 1 ? 1 : 0;
+        {   // LR201: 2 = the self-check heat map (turns MVecEstCheck on)
+            const int vw = (int)GetPrivateProfileIntW(L"MGPU", L"MVecEstView", 0, p);
+            k.view = (vw == 1 || vw == 2) ? vw : 0;
+        }
+        k.check = GetPrivateProfileIntW(L"MGPU", L"MVecEstCheck", 0, p) != 0 || k.view == 2;
         k.zero_mean = GetPrivateProfileIntW(L"MGPU", L"MVecEstZeroMean", 1, p) != 0;
         k.new_conf = GetPrivateProfileIntW(L"MGPU", L"MVecEstConf", 1, p) != 0;
         k.reach = std::clamp((int)GetPrivateProfileIntW(L"MGPU", L"MVecEstReach", 20, p), 5, 50);
@@ -656,12 +853,28 @@ namespace
         k.cut_global = GetPrivateProfileIntW(L"MGPU", L"MVecEstCutGlobal", 1, p) != 0;
         k.anchor = std::clamp((int)GetPrivateProfileIntW(L"MGPU", L"MVecEstAnchor", 20, p), 0, 50);
         k.pyramid = GetPrivateProfileIntW(L"MGPU", L"MVecEstPyramid", 1, p) != 0;
+        k.fix = GetPrivateProfileIntW(L"MGPU", L"MVecEstFix", 0, p) != 0;   // LR211
+        if (k.fix) k.check = true;   // LR211: the self-check's log line shows what the repair achieved
         wchar_t v[32] = {};
         GetPrivateProfileStringW(L"MGPU", L"MVecEstCut", L"", v, 32, p);
         if (v[0] != L'\0')
         {
             const double d = _wtof(v);
             if (d >= 0.0 && d <= 3.0) k.cut = (float)d;
+        }
+        v[0] = L'\0';
+        GetPrivateProfileStringW(L"MGPU", L"MVecEstCutJump", L"", v, 32, p);   // LR201
+        if (v[0] != L'\0')
+        {
+            const double d = _wtof(v);
+            if (d >= 0.0 && d <= 1.0) k.cut_jump = (float)d;
+        }
+        v[0] = L'\0';
+        GetPrivateProfileStringW(L"MGPU", L"MVecEstFixCut", L"", v, 32, p);   // LR214
+        if (v[0] != L'\0')
+        {
+            const double d = _wtof(v);
+            if (d >= 0.0 && d <= 3.0) k.fix_cut = (float)d;
         }
         return k;
     }
@@ -725,6 +938,8 @@ namespace
         rel(g.gm, keep);
         rel(g.bdep, keep);
         rel(g.crb, keep);
+        rel(g.errm, keep); rel(g.errs, keep); rel(g.erb, keep);   // LR201
+        rel(g.vfx, keep);   // LR211
         for (int k = 0; k < K_N; ++k) rel(g.pso[k], keep);
         rel(g.rs, keep);
         rel(g.heap, keep);
@@ -740,27 +955,40 @@ namespace
     DWORD WINAPI prep_main(LPVOID)
     {
         const ULONGLONG t0 = GetTickCount64();
+        ULONGLONG t1 = t0;                     // SHC (LR220): shaders ready, pipelines next
+        mgpu::shcache::counts cc;
         ID3D12Device *dev = gp.dev;
         pfn_d3dcompile_t compile = mgpu::d3dcompile();
         if (compile == nullptr) { snprintf(gp.err, sizeof gp.err, "no D3DCompile"); return 0; }
         ID3DBlob *cs[K_N] = {};
         bool ok = true;
-        for (int k = 0; k < K_N && ok; ++k)
+        // SHC (LR220): fresh = compile it again although the cache had it (the driver refused that one).
+        auto make_cs = [&](int k, bool fresh) -> bool
         {
+            if (cs[k] != nullptr) { cs[k]->Release(); cs[k] = nullptr; }
             char kv[4]; snprintf(kv, sizeof kv, "%d", k + 1);
             const D3D_SHADER_MACRO defs[2] = { { "KERNEL", kv }, { nullptr, nullptr } };
             ID3DBlob *err = nullptr;
-            const HRESULT hr = compile(kHLSL, sizeof kHLSL - 1, "flow_est", defs, nullptr, "main", "cs_5_1",
-                                       D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &cs[k], &err);
-            if (FAILED(hr) || cs[k] == nullptr)
+            const HRESULT hr = mgpu::shcache::compile(compile, kHLSL, sizeof kHLSL - 1, "flow_est", defs, nullptr, 0ull, "main",
+                                                      "cs_5_1", D3DCOMPILE_OPTIMIZATION_LEVEL3, &cs[k], &err, cc, fresh);
+            const bool made = SUCCEEDED(hr) && cs[k] != nullptr;
+            if (!made)
             {
                 snprintf(gp.err, sizeof gp.err, "shader %d failed to compile (0x%08X): %.480s", k + 1, (unsigned)hr,
                          err != nullptr ? (const char *)err->GetBufferPointer() : "");
-                ok = false;
             }
             if (err != nullptr) err->Release();
+            return made;
+        };
+        bool cached[K_N] = {};
+        for (int k = 0; k < K_N && ok; ++k)
+        {
+            const unsigned before = cc.loaded;
+            ok = make_cs(k, false);
+            cached[k] = cc.loaded != before;
         }
         HRESULT hr = ok ? S_OK : E_FAIL;
+        t1 = GetTickCount64();
         if (ok)
         {
             // Root signature: t0 table, u0..u6 table (LR194: 7), 12 constants (b0), t1 table (LR193 depth).
@@ -793,12 +1021,27 @@ namespace
                 pd.CS.pShaderBytecode = cs[k]->GetBufferPointer();
                 pd.CS.BytecodeLength = cs[k]->GetBufferSize();
                 hr = dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&gp.pso[k]));
+                if (FAILED(hr) && cached[k] && make_cs(k, true))   // SHC: not the cached one, then - a new one, once
+                {
+                    ++cc.refused;
+                    pd.CS.pShaderBytecode = cs[k]->GetBufferPointer();
+                    pd.CS.BytecodeLength = cs[k]->GetBufferSize();
+                    hr = dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&gp.pso[k]));
+                }
             }
             if (FAILED(hr)) snprintf(gp.err, sizeof gp.err, "pipeline setup failed (0x%08X)", (unsigned)hr);
         }
         for (int k = 0; k < K_N; ++k) if (cs[k] != nullptr) cs[k]->Release();
         gp.ms = GetTickCount64() - t0;
         gp.ok = ok && SUCCEEDED(hr);
+        if (gp.ok)
+        {
+            char l[300];
+            snprintf(l, sizeof l, "[MGPU][SHC] motion estimator: %u shader(s) from the disk cache, %u compiled (%u stored, %u replaced after the driver "
+                     "refused the stored one) in %llu ms, pipelines in %llu ms (ShaderCache=%d).", cc.loaded, cc.compiled, cc.stored, cc.refused, (unsigned long long)(t1 - t0),
+                     (unsigned long long)(gp.ms - (t1 - t0)), mgpu::shcache::on() ? 1 : 0);
+            mgpu::diag::info(l);
+        }
         return 0;
     }
 
@@ -900,24 +1143,34 @@ namespace
         for (int p = 0; p < 2 && SUCCEEDED(hr); ++p)
             for (int k = 1; k <= g.L && SUCCEEDED(hr); ++k)
                 hr = make_tex(g.lw[k], g.lh[k], DXGI_FORMAT_R32_FLOAT, &g.mn[p][k]);
-        if (SUCCEEDED(hr)) hr = make_tex(1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, &g.cutf);
+        if (SUCCEEDED(hr)) hr = make_tex(2, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, &g.cutf);   // LR201: + texel (1,0) MVecEstCutJump state
+        if (SUCCEEDED(hr) && g.k.check) hr = make_tex(g.bw[1], g.bh[1], DXGI_FORMAT_R32G32B32A32_FLOAT, &g.errm);
+        if (SUCCEEDED(hr) && g.k.check) hr = make_tex(1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, &g.errs);
+        if (SUCCEEDED(hr) && g.k.fix) hr = make_tex(g.bw[1], g.bh[1], DXGI_FORMAT_R32G32B32A32_FLOAT, &g.vfx);   // LR211
         if (SUCCEEDED(hr)) hr = make_tex(1, 1, DXGI_FORMAT_R32G32B32A32_FLOAT, &g.gm);
         if (SUCCEEDED(hr)) hr = make_tex(g.bw[1], g.bh[1], DXGI_FORMAT_R32G32B32A32_FLOAT, &g.bdep);
         if (SUCCEEDED(hr))
         {
             D3D12_HEAP_PROPERTIES hp{}; hp.Type = D3D12_HEAP_TYPE_READBACK;
             D3D12_RESOURCE_DESC bd{};
-            bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = 4 * 256; bd.Height = 1;
+            // LR201: 4 x 512 (was 4 x 256): a texture-to-buffer copy's offset must
+            // be a multiple of D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT (512).
+            bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = 4 * 512; bd.Height = 1;
             bd.DepthOrArraySize = 1; bd.MipLevels = 1; bd.SampleDesc.Count = 1;
             bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
             if (FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
                                                     nullptr, IID_PPV_ARGS(&g.crb))))
                 g.crb = nullptr;   // no cut statistics in the log; the cut itself still works
+            if (g.k.check && FAILED(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                                 nullptr, IID_PPV_ARGS(&g.erb))))
+                g.erb = nullptr;   // LR201: no self-check numbers in the log; the heat map still works
         }
 
         // Descriptors: 8 SRV slots + groups (luma 2, down 2*(L-1), mean 2*L, match 2*L, gm, cut, smooth, out,
         // bdep (LR193), views).
-        const UINT groups = 2u + 2u * (UINT)g.L + 2u * (UINT)g.L + 2u * (UINT)g.L + 1u + 1u + 1u + 1u + 1u + kViewTables;
+        const UINT groups = 2u + 2u * (UINT)g.L + 2u * (UINT)g.L + 2u * (UINT)g.L + 1u + 1u + 1u + 1u + 1u + kViewTables
+                            + 2u * 2u    // LR201: ERR per parity + ESUM
+                            + 2u;        // LR211: FIX per parity
         if (SUCCEEDED(hr))
         {
             D3D12_DESCRIPTOR_HEAP_DESC hd{};
@@ -959,6 +1212,17 @@ namespace
         g.g_cut = group(next, nullptr, nullptr, nullptr, g.vec[1], nullptr, g.cutf);
         g.g_smooth = group(next, g.vec[1], g.vsm, g.bdep, g.cutf, nullptr, g.gm);   // LR193: + block depth, camera motion; LR194: + cut
         g.g_bdep = group(next, nullptr, nullptr, g.bdep, nullptr);                  // LR193: kernel 10
+        if (g.k.check)
+        {   // LR201: kernel 11 per parity (this frame's pyramid vs the other), kernel 12
+            for (int p = 0; p < 2; ++p)
+                g.g_errp[p] = group(next, g.lum[p][1], g.lum[1 - p][1], g.vsm, g.errm, nullptr, g.vec[1]);
+            g.g_esum = group(next, nullptr, nullptr, nullptr, g.errm, nullptr, g.errs);
+        }
+        if (g.k.fix)
+        {   // LR211: kernel 13 per parity - this frame's level-1 luma vs the other's
+            for (int p = 0; p < 2; ++p)
+                g.g_fix[p] = group(next, g.lum[p][1], g.lum[1 - p][1], g.vsm, g.vfx, nullptr, g.gm, g.vec[1]);
+        }
         {   // OUT: u1 is the R32G32_FLOAT MVec texture
             g.g_out = next;
             uav_at(next + 0, g.vsm, DXGI_FORMAT_R32G32B32A32_FLOAT);
@@ -988,7 +1252,8 @@ namespace
                    "MVecEstReach=%d), camera motion (MVecEstGlobal) %s, look-alike preference (MVecEstSmooth) %d%%, unsure blocks "
                    "filled from their neighbours (MVecEstFill) %s, depth-guided edges (MVecEstDepth) %s, last-frame motion (MVecEstTemporal) %d%%, coarse levels (MVecEstPyramid) %s, "
                    "on a scene cut (MVecEstCutGlobal) %s, camera-turn anchor (MVecEstAnchor) %d%%%s; shaders built in the background in %llu ms, "
-                   "resources in %llu ms. MVecEstZeroMean=%d MVecEstConf=%d MVecEstCut=%.2f%s. Debug view (MVecEstView): %s.",
+                   "resources in %llu ms. MVecEstZeroMean=%d MVecEstConf=%d MVecEstCut=%.2f%s, MVecEstCutJump %.2f%s, "
+                   "self-check (MVecEstCheck) %s, per-area repair (MVecEstFix) %s. Debug view (MVecEstView): %s.",
             g.w, g.h, g.pl.s, g.lw[1], g.lh[1], g.bw[1], g.bh[1], g.L, g.pl.rc, g.pl.reach,
             (int)(100ll * g.pl.reach / (long long)g.w), g.k.reach, g.k.global ? "on" : "off", g.k.smooth,
             g.k.fill ? "on" : "off", g.k.depth ? "on when the game's depth reaches the neural card" : "off",
@@ -996,7 +1261,11 @@ namespace
             (g.k.cut_global && g.k.global) ? "camera motion" : "zero vectors", g.k.anchor,
             (g.k.anchor > 0 && !g.k.global) ? " (needs MVecEstGlobal=1)" : "", gp.ms,
             (unsigned long long)(GetTickCount64() - t0), g.k.zero_mean ? 1 : 0, g.k.new_conf ? 1 : 0, g.k.cut,
-            g.k.cut > 0.0f ? "" : " (off)", g.view ? "ON (scene cuts paint dark red)" : "off");
+            g.k.cut > 0.0f ? "" : " (off)", g.k.cut_jump, g.k.cut_jump > 0.0f ? "" : " (off)",
+            g.k.check ? (g.erb != nullptr ? "on" : "on (no log numbers: readback not made)") : "off",
+            g.k.fix ? "ON (badly-off blocks re-tested per area; whole-frame scene cuts as usual, MVecEstFixCut can raise their threshold)" : "off",
+            g.view == 2 ? "self-check heat map (green explained, yellow half, red not; scene cuts dark red)"
+                        : (g.view ? "ON (scene cuts paint dark red)" : "off"));
         return true;
     }
 
@@ -1112,13 +1381,15 @@ namespace
         if (!g.cut_rec[slot]) return;
         g.cut_rec[slot] = false;
         float *p = nullptr;
-        D3D12_RANGE rr{ slot * 256u, slot * 256u + 16u };
+        D3D12_RANGE rr{ slot * 512u, slot * 512u + 32u };   // LR201: 512 stride, + texel (1,0)
         if (FAILED(g.crb->Map(0, &rr, reinterpret_cast<void **>(&p))) || p == nullptr) return;
-        const float cut = p[slot * 64 + 0], resid = p[slot * 64 + 1], conf = p[slot * 64 + 2], detail = p[slot * 64 + 3];
+        const float cut = p[slot * 128 + 0], resid = p[slot * 128 + 1], conf = p[slot * 128 + 2], detail = p[slot * 128 + 3];
+        const float held = p[slot * 128 + 6];   // LR201: MVecEstCutJump held a cut back
         D3D12_RANGE none{ 0, 0 };
         g.crb->Unmap(0, &none);
         if (!(resid >= 0.0f && resid <= 3.0f)) return;   // not a finished result
         g.resid_sum += resid; ++g.resid_n;
+        if (held > 0.5f) { ++g.held_win; ++g.held_all; }
         if (cut > 0.5f)
         {
             ++g.cuts_win; ++g.cuts_all;
@@ -1133,15 +1404,41 @@ namespace
         }
     }
 
+    // LR201: the self-check summary three records ago.
+    void read_check()
+    {
+        if (g.erb == nullptr || g.recs < 4) return;
+        const UINT slot = (UINT)((g.recs - 3) & 3u);
+        if (!g.err_rec[slot]) return;
+        g.err_rec[slot] = false;
+        float *p = nullptr;
+        D3D12_RANGE rr{ slot * 512u, slot * 512u + 16u };
+        if (FAILED(g.erb->Map(0, &rr, reinterpret_cast<void **>(&p))) || p == nullptr) return;
+        const float e = p[slot * 128 + 0], b = p[slot * 128 + 1], m = p[slot * 128 + 2], n = p[slot * 128 + 3];
+        D3D12_RANGE none{ 0, 0 };
+        g.erb->Unmap(0, &none);
+        if (!(n >= 1.0f) || !(e >= 0.0f && e <= 2.0f)) return;   // nothing judged (a cut, a flat picture)
+        g.chk_e += e; g.chk_b += b; g.chk_m += m; ++g.chk_n;
+    }
+
     void periodic()
     {
         const unsigned long long now = GetTickCount64();
         if (g.t_win == 0) { g.t_win = now; return; }
         if (now - g.t_win < 30000ull) return;
-        char cuts[160] = "";
+        char cuts[520] = "";
         if (g.resid_n > 0)
-            snprintf(cuts, sizeof cuts, "; unexplained detail %.0f%% average; scene cuts %llu (%llu in all)",
-                     100.0 * g.resid_sum / g.resid_n, g.cuts_win, g.cuts_all);
+        {
+            int at = snprintf(cuts, sizeof cuts, "; unexplained detail %.0f%% average; scene cuts %llu (%llu in all)",
+                              100.0 * g.resid_sum / g.resid_n, g.cuts_win, g.cuts_all);
+            if (g.k.cut_jump > 0.0f && at > 0 && at < (int)sizeof cuts)   // LR201
+                at += snprintf(cuts + at, sizeof cuts - at, ", near-limit cuts held back (MVecEstCutJump) %llu (%llu in all)",
+                               g.held_win, g.held_all);
+            if (g.chk_n > 0 && at > 0 && at < (int)sizeof cuts)            // LR201
+                snprintf(cuts + at, sizeof cuts - at, "; self-check (MVecEstCheck): the motion sent on leaves %.0f%% of the "
+                         "detail unexplained (best matches alone %.0f%%), %.0f%% of blocks badly off (over half)",
+                         100.0 * g.chk_e / g.chk_n, 100.0 * g.chk_m / g.chk_n, 100.0 * g.chk_b / g.chk_n);
+        }
         if (g.ms_n > 0)
             say(false, "estimated motion: %llu frames in the last %llu s (%llu in all); estimator GPU time %.2f ms "
                        "average, %.2f ms worst%s.", g.frames_win, (now - g.t_win) / 1000ull, g.frames_all,
@@ -1151,6 +1448,7 @@ namespace
                 g.frames_win, (now - g.t_win) / 1000ull, g.frames_all, cuts);
         g.t_win = now; g.frames_win = 0; g.ms_sum = 0.0; g.ms_max = 0.0; g.ms_n = 0;
         g.cuts_win = 0; g.resid_sum = 0.0; g.resid_n = 0;
+        g.held_win = 0; g.chk_e = 0.0; g.chk_m = 0.0; g.chk_b = 0.0; g.chk_n = 0;   // LR201
     }
 }
 
@@ -1186,6 +1484,7 @@ int record(ID3D12Device *dev, ID3D12GraphicsCommandList *cl, ID3D12Resource *tex
 
     read_timing();
     read_cuts();
+    read_check();   // LR201
     const UINT slot = (UINT)(g.recs & 3u);
     if (g.qh != nullptr) cl->EndQuery(g.qh, D3D12_QUERY_TYPE_TIMESTAMP, slot * 2u);
 
@@ -1290,8 +1589,12 @@ int record(ID3D12Device *dev, ID3D12GraphicsCommandList *cl, ID3D12Resource *tex
         // do not read its result (p1.y = 0).
         if (g.k.cut > 0.0f)
         {
-            UINT c[12] = { 0, 0, g.bw[1], g.bh[1], 0, 0, 0, 0, 0, 0, 0, 0 };
-            memcpy(&c[8], &g.k.cut, sizeof g.k.cut);
+            UINT c[12] = { 0, 0, g.bw[1], g.bh[1], g.cut_st_ok ? 1u : 0u, 0, 0, 0, 0, 0, 0, 0 };
+            // LR214: MVecEstFixCut can raise the whole-frame cut threshold while MVecEstFix is on (same rule as flow_ref.hpp)
+            const float cut_thr = (g.k.fix && g.k.fix_cut > g.k.cut) ? g.k.fix_cut : g.k.cut;
+            memcpy(&c[8], &cut_thr, sizeof cut_thr);
+            memcpy(&c[9], &g.k.cut_jump, sizeof g.k.cut_jump);   // LR201: f0.y MVecEstCutJump
+            g.cut_st_ok = true;                                  // texel (1,0) is written from here on
             cl->SetPipelineState(g.pso[K_CUT]);
             cl->SetComputeRootDescriptorTable(1, gpu_at(g.g_cut));
             cl->SetComputeRoot32BitConstants(2, 12, c, 0);
@@ -1318,12 +1621,48 @@ int record(ID3D12Device *dev, ID3D12GraphicsCommandList *cl, ID3D12Resource *tex
         memcpy(&c[11], &gmul, sizeof gmul);
         dispatch(cl, K_SMOOTH, g.g_smooth, c, g.bw[1], g.bh[1]);
         uav_barrier(cl);
+        // 4a FIX (LR211, MVecEstFix): re-test the blocks the final field leaves badly
+        // off against the camera motion, the neighbours' median and the matcher's own
+        // vector; keep a clearly better one. A block nothing explains gets the camera
+        // motion - the scene cut decided per area. Written to vfx, copied back over vsm
+        // so OUT, the self-check and next frame's MVecEstTemporal all see the repair.
+        if (g.k.fix && g.vfx != nullptr)
+        {
+            UINT fc[12] = { g.lw[1], g.lh[1], g.bw[1], g.bh[1], 0, 0,
+                            (g.k.zero_mean ? 4u : 0u) | (g.k.global ? 8u : 0u), 0, 0, 0, 0, 0 };
+            const float fbad = 0.5f, fnone = 1.0f, fkeep = 0.8f;
+            memcpy(&fc[8], &fbad, sizeof fbad);
+            memcpy(&fc[9], &fnone, sizeof fnone);
+            memcpy(&fc[10], &fkeep, sizeof fkeep);
+            memcpy(&fc[11], &gmul, sizeof gmul);
+            dispatch(cl, K_FIX, g.g_fix[p], fc, g.bw[1], g.bh[1]);
+            uav_barrier(cl);
+            transition(cl, g.vfx, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            transition(cl, g.vsm, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+            cl->CopyResource(g.vsm, g.vfx);
+            transition(cl, g.vsm, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            transition(cl, g.vfx, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        }
+        // 4b ERR + ESUM (LR201, MVecEstCheck): how much of each block's detail
+        // the final field leaves unexplained. Reads only; changes no vector.
+        if (g.k.check && g.errm != nullptr)
+        {
+            UINT ec[12] = { g.lw[1], g.lh[1], g.bw[1], g.bh[1], 0, 0, 0, g.k.zero_mean ? 4u : 0u, 0, 0, 0, 0 };
+            dispatch(cl, K_ERR, g.g_errp[p], ec, g.bw[1], g.bh[1]);
+            uav_barrier(cl);
+            UINT sc[12] = { 0, 0, g.bw[1], g.bh[1], 0, 0, 0, 0, 0, 0, 0, 0 };
+            cl->SetPipelineState(g.pso[K_ESUM]);
+            cl->SetComputeRootDescriptorTable(1, gpu_at(g.g_esum));
+            cl->SetComputeRoot32BitConstants(2, 12, sc, 0);
+            cl->Dispatch(1, 1, 1);
+            uav_barrier(cl);
+        }
     }
     // 5 OUT (zero vectors when there was no previous frame to match, or on a scene cut)
     transition(cl, mvec, mvec_before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     {
         const float scale = (float)g.w / (float)g.lw[1];   // 2, or a hair less for odd sizes
-        UINT c[12] = { g.w, g.h, g.bw[1], g.bh[1], match ? 0u : 1u, g.k.cut > 0.0f ? 1u : 0u,
+        UINT c[12] = { g.w, g.h, g.bw[1], g.bh[1], match ? 0u : 1u, g.k.cut > 0.0f ? 1u : 0u,   // LR214: whole-frame cuts again with MVecEstFix (at MVecEstFixCut)
                        match ? (dflags | (g.k.cut_global && g.k.global ? 64u : 0u)) : 0u, dep_dims, 0, 0, 0, 0 };
         memcpy(&c[8], &scale, sizeof scale);
         const float gfull = (float)(1u << (g.L - 1)) * scale;   // LR195: coarsest-level px -> full px
@@ -1342,13 +1681,29 @@ int record(ID3D12Device *dev, ID3D12GraphicsCommandList *cl, ID3D12Resource *tex
         D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
         src.pResource = g.cutf; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; src.SubresourceIndex = 0;
         dst.pResource = g.crb; dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        dst.PlacedFootprint.Offset = (UINT64)slot * 256u;
+        dst.PlacedFootprint.Offset = (UINT64)slot * 512u;   // LR201: 512 (the placement alignment)
         dst.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
-        dst.PlacedFootprint.Footprint.Width = 1; dst.PlacedFootprint.Footprint.Height = 1;
+        dst.PlacedFootprint.Footprint.Width = 2; dst.PlacedFootprint.Footprint.Height = 1;   // LR201: + the cut-jump state
         dst.PlacedFootprint.Footprint.Depth = 1; dst.PlacedFootprint.Footprint.RowPitch = 256;
         cl->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
         transition(cl, g.cutf, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         g.cut_rec[slot] = true;
+    }
+    // LR201: the self-check summary, read three frames later like the cut.
+    g.err_rec[slot] = false;
+    if (match && g.k.check && g.errs != nullptr && g.erb != nullptr)
+    {
+        transition(cl, g.errs, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+        D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
+        src.pResource = g.errs; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; src.SubresourceIndex = 0;
+        dst.pResource = g.erb; dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dst.PlacedFootprint.Offset = (UINT64)slot * 512u;
+        dst.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R32G32B32A32_FLOAT;
+        dst.PlacedFootprint.Footprint.Width = 1; dst.PlacedFootprint.Footprint.Height = 1;
+        dst.PlacedFootprint.Footprint.Depth = 1; dst.PlacedFootprint.Footprint.RowPitch = 256;
+        cl->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+        transition(cl, g.errs, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        g.err_rec[slot] = true;
     }
 
     if (g.qh != nullptr)
@@ -1399,7 +1754,7 @@ void draw_view(ID3D12GraphicsCommandList *cl, ID3D12Resource *dst)
         const UINT base = g.g_view[vi];
         uav_at(base + 0, g.vsm, DXGI_FORMAT_R32G32B32A32_FLOAT);
         uav_at(base + 1, dst, dd.Format);
-        uav_at(base + 2, nullptr, DXGI_FORMAT_R32G32B32A32_FLOAT);
+        uav_at(base + 2, g.errm, DXGI_FORMAT_R32G32B32A32_FLOAT);   // LR201: the self-check (null without it)
         uav_at(base + 3, nullptr, DXGI_FORMAT_R32G32B32A32_FLOAT);
         uav_at(base + 4, nullptr, DXGI_FORMAT_R32_FLOAT);
         uav_at(base + 5, g.cutf, DXGI_FORMAT_R32G32B32A32_FLOAT);
@@ -1414,7 +1769,8 @@ void draw_view(ID3D12GraphicsCommandList *cl, ID3D12Resource *dst)
     const float scale = (float)g.w / (float)g.lw[1];
     // Brightness of the paint: 1.0 for SDR; float (HDR) outputs get the same 1.0 - it is a debug view.
     const float bright = 1.0f;
-    UINT c[12] = { g.w, g.h, g.bw[1], g.bh[1], 0, g.k.cut > 0.0f ? 1u : 0u, 0, 0, 0, 0, 0, 0 };
+    UINT c[12] = { g.w, g.h, g.bw[1], g.bh[1], (g.view == 2 && g.errm != nullptr) ? 2u : 1u, g.k.cut > 0.0f ? 1u : 0u,
+                   0, 0, 0, 0, 0, 0 };   // LR201: p1.x 2 = the self-check heat map
     memcpy(&c[8], &scale, sizeof scale);
     memcpy(&c[9], &bright, sizeof bright);
     dispatch(cl, K_VIEW, g.g_view[vi], c, g.w, g.h);
@@ -1426,6 +1782,7 @@ void forget_previous()
     g.primed = false;
     g.have_field = false;
     g.gm_ok = false;
+    g.cut_st_ok = false;   // LR201: the running level starts again
 }
 
 void release(bool keep)
