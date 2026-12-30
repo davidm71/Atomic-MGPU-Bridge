@@ -77,6 +77,11 @@ inline const char *op_name(unsigned o)
 // flags on P_SHOW / P_HITCH: why this gap may be deliberate.
 enum : unsigned { X_MENU = 1, X_PANEL = 2, X_AWAY = 4, X_RESIZE = 8, X_RESTART = 16 };
 
+// LR250: event::slot is the PHYSICAL slot of the hand-over memory for every frame event (-1 = not known).
+// The logical place follows from the frame number - six, whatever the adaptive ring moves - so it is not stored.
+constexpr unsigned PLACES = 6;
+inline int place(unsigned long long frame) { return frame != 0ull ? (int)((frame - 1ull) % PLACES) : -1; }
+
 struct event
 {
     long long qpc = 0;
@@ -441,21 +446,21 @@ public:
         {
         case G_FRAME: snprintf(b, sizeof b, "game frame ends: %.2f since the last (game %.2f, waits %.2f, mod %.2f)", f[0], f[1], f[2], f[3]); break;
         case G_DONE: snprintf(b, sizeof b, "frame %llu handed over (mod's work %.2f)", e.frame, e.dur()); break;
-        case B_SEEN: snprintf(b, sizeof b, "frame %llu picked up, slot %d: hand-over to landed %.2f, landed to picked up %.2f", e.frame, e.slot, f[0], f[1]); break;
-        case B_COPY: snprintf(b, sizeof b, "frame %llu copy times, slot %d: neural card %.2f, game card %.2f", e.frame, e.slot, e.dur(), f[0]); break;
-        case B_NRSUB: snprintf(b, sizeof b, "frame %llu neural work sent, %.2f after pick-up", e.frame, f[0]); break;
-        case B_NRDONE: snprintf(b, sizeof b, "frame %llu neural work done, %.2f after sending", e.frame, f[0]); break;
-        case B_HAND: snprintf(b, sizeof b, "frame %llu pair handed to the present thread (%.0f in-between)", e.frame, f[0]); break;
-        case B_DROP: snprintf(b, sizeof b, "frame %llu PAIR THROWN AWAY, slot %d: age %.2f, copy %.2f, %.0f generated lost, %.0f present(s) still on the GPU, "
-                              "present thread %s for %.2f, first frame overdue by %.2f, real frame by %.2f", e.frame, e.slot, f[0], f[1], f[2], f[3],
+        case B_SEEN: snprintf(b, sizeof b, "frame %llu picked up, slot %d (place %d): hand-over to landed %.2f, landed to picked up %.2f", e.frame, e.slot, place(e.frame), f[0], f[1]); break;
+        case B_COPY: snprintf(b, sizeof b, "frame %llu copy times, slot %d (place %d): neural card %.2f, game card %.2f", e.frame, e.slot, place(e.frame), e.dur(), f[0]); break;
+        case B_NRSUB: snprintf(b, sizeof b, "frame %llu neural work sent, slot %d (place %d), %.2f after pick-up", e.frame, e.slot, place(e.frame), f[0]); break;
+        case B_NRDONE: snprintf(b, sizeof b, "frame %llu neural work done, slot %d (place %d), %.2f after sending", e.frame, e.slot, place(e.frame), f[0]); break;
+        case B_HAND: snprintf(b, sizeof b, "frame %llu pair handed to the present thread, slot %d (place %d) (%.0f in-between)", e.frame, e.slot, place(e.frame), f[0]); break;
+        case B_DROP: snprintf(b, sizeof b, "frame %llu PAIR THROWN AWAY, slot %d (place %d): age %.2f, copy %.2f, %.0f generated lost, %.0f present(s) still on the GPU, "
+                              "present thread %s for %.2f, first frame overdue by %.2f, real frame by %.2f", e.frame, e.slot, place(e.frame), f[0], f[1], f[2], f[3],
                               pstate_name((unsigned)f[4]), f[5], f[6], f[7]); break;
-        case P_PICK: snprintf(b, sizeof b, "frame %llu pair taken: waited %.2f, %.2f after hand-over, %.0f in-between", e.frame, f[0], f[1], f[2]); break;
+        case P_PICK: snprintf(b, sizeof b, "frame %llu pair taken, slot %d (place %d): waited %.2f, %.2f after hand-over, %.0f in-between", e.frame, e.slot, place(e.frame), f[0], f[1], f[2]); break;
         case P_WAKE:
             if (f[2] > 0.0f) snprintf(b, sizeof b, "slot was already %.2f past when reached", f[2]);
             else snprintf(b, sizeof b, "wait %.2f, woke %+.3f", f[0], f[1]);
             break;
-        case P_SHOW: snprintf(b, sizeof b, "SHOWN gap %.2f (expected %.2f) | lock %.2f latency %.2f fence %.2f record %.2f submit %.2f Present %.2f%s",
-                              f[6], f[7], f[0], f[1], f[2], f[3], f[4], f[5], e.flags ? " (menu/panel/Alt-Tab/resize: not counted)" : ""); break;
+        case P_SHOW: snprintf(b, sizeof b, "SHOWN frame %llu, slot %d (place %d), gap %.2f (expected %.2f) | lock %.2f latency %.2f fence %.2f record %.2f submit %.2f Present %.2f%s",
+                              e.frame, e.slot, place(e.frame), f[6], f[7], f[0], f[1], f[2], f[3], f[4], f[5], e.flags ? " (menu/panel/Alt-Tab/resize: not counted)" : ""); break;
         case P_HITCH: snprintf(b, sizeof b, "<<<<<<<< HITCH, gap %.2f", f[0]); break;
         case OP: snprintf(b, sizeof b, "background: %s %.3f", op_name((unsigned)e.slot), e.dur()); break;
         default: break;

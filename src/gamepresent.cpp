@@ -1,5 +1,6 @@
 // gamepresent.cpp - GP1/GP2 (experiment). See gamepresent.hpp.
 #include "gamepresent.hpp"
+#include "crashlog.hpp"       // LR257 (PG4): guarded_game_present
 #include "diag.hpp"
 #include "flight_rec.hpp"
 #include "gpu1_context.hpp"   // ui_ini_read, dcomp_visual_rooted, gp_brake
@@ -228,7 +229,11 @@ HRESULT STDMETHODCALLTYPE hk_present(IDXGISwapChain *sc, UINT sync, UINT flags)
         return o(sc, sync, flags);
     }
     struct guard { guard() { ++t_depth; } ~guard() { --t_depth; } } gd;
-    if ((void *)sc == g_game.load(std::memory_order_acquire) && try_skip(flags)) return S_OK;
+    if ((void *)sc == g_game.load(std::memory_order_acquire))
+    {
+        if (!(flags & DXGI_PRESENT_TEST)) mgpu::gpu1::stream_on_submitted();   // LR247 (SA2)
+        if (try_skip(flags)) return S_OK;
+    }
     return o(sc, sync, flags);
 }
 
@@ -244,7 +249,11 @@ HRESULT STDMETHODCALLTYPE hk_present1(IDXGISwapChain1 *sc, UINT sync, UINT flags
         return o(sc, sync, flags, pp);
     }
     struct guard { guard() { ++t_depth; } ~guard() { --t_depth; } } gd;
-    if ((void *)sc == g_game.load(std::memory_order_acquire) && try_skip(flags)) return S_OK;
+    if ((void *)sc == g_game.load(std::memory_order_acquire))
+    {
+        if (!(flags & DXGI_PRESENT_TEST)) mgpu::gpu1::stream_on_submitted();   // LR247 (SA2)
+        if (try_skip(flags)) return S_OK;
+    }
     return o(sc, sync, flags, pp);
 }
 
@@ -414,15 +423,16 @@ HRESULT STDMETHODCALLTYPE hp_present(IDXGISwapChain *sc, UINT sync, UINT flags)
     const int k = ctx_for(sc);
     ctx_in cin(k);   // GP6
     if (k < 0)   // not ours any more: the object wears Windows' table again - go through it
-        return ((present_fn)vptr_of(sc)[SLOT_PRESENT])(sc, sync, flags);
+        return (HRESULT)mgpu::crashlog::guarded_game_present(vptr_of(sc)[SLOT_PRESENT], sc, sync, flags, nullptr, false);   // PG4
     pv_ctx &c = g_ctx[(unsigned)k];
     const present_fn o = (present_fn)c.orig.load(std::memory_order_acquire)[SLOT_PRESENT];
     if (t_depth == 0 && (void *)sc == g_game.load(std::memory_order_acquire))
     {
         struct guard { guard() { ++t_depth; } ~guard() { --t_depth; } } gd;
+        if (!(flags & DXGI_PRESENT_TEST)) mgpu::gpu1::stream_on_submitted();   // LR247 (SA2)
         if (try_skip(flags)) return S_OK;
     }
-    return pv_forward(c, sc, [&] { return o(sc, sync, flags); });
+    return pv_forward(c, sc, [&] { return (HRESULT)mgpu::crashlog::guarded_game_present((void *)o, sc, sync, flags, nullptr, false); });   // PG4
 }
 
 HRESULT STDMETHODCALLTYPE hp_present1(IDXGISwapChain1 *sc, UINT sync, UINT flags, const DXGI_PRESENT_PARAMETERS *pp)
@@ -431,15 +441,16 @@ HRESULT STDMETHODCALLTYPE hp_present1(IDXGISwapChain1 *sc, UINT sync, UINT flags
     const int k = ctx_for(sc);
     ctx_in cin(k);   // GP6
     if (k < 0)
-        return ((present1_fn)vptr_of(sc)[SLOT_PRESENT1])(sc, sync, flags, pp);
+        return (HRESULT)mgpu::crashlog::guarded_game_present(vptr_of(sc)[SLOT_PRESENT1], sc, sync, flags, pp, true);   // PG4
     pv_ctx &c = g_ctx[(unsigned)k];
     const present1_fn o = (present1_fn)c.orig.load(std::memory_order_acquire)[SLOT_PRESENT1];
     if (t_depth == 0 && (void *)sc == g_game.load(std::memory_order_acquire))
     {
         struct guard { guard() { ++t_depth; } ~guard() { --t_depth; } } gd;
+        if (!(flags & DXGI_PRESENT_TEST)) mgpu::gpu1::stream_on_submitted();   // LR247 (SA2)
         if (try_skip(flags)) return S_OK;
     }
-    return pv_forward(c, sc, [&] { return o(sc, sync, flags, pp); });
+    return pv_forward(c, sc, [&] { return (HRESULT)mgpu::crashlog::guarded_game_present((void *)o, sc, sync, flags, pp, true); });   // PG4
 }
 
 // Puts Windows' table back on the live context's object (if it still wears ours) and waits,
@@ -577,7 +588,7 @@ bool on()
     return v != 0;
 }
 
-void stop_session(const char *why) { stop(why); }   // LR158
+void stop_session(const char *why) { stop(why); mgpu::gpu1::picture_stop(why); }   // LR158; LR255 (SE1): and the picture goes
 
 void bridge_presented()
 {

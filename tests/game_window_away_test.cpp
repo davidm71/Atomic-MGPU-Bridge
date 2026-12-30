@@ -75,6 +75,56 @@ int main()
     p = choose_offscreen(mon, 0, rect{ 0, 0, 10, 10 });
     CHECK(!p.move);
 
+    // ---- LR256 (GW2): back again after a stop ----
+    struct desk
+    {
+        rect win; rect pend{}; bool has = false;   // the game's window, and an asynchronous move on its way
+        void apply() { if (has) { win = pend; has = false; } }
+        void ask(long x, long y) { apply(); pend = rect{ x, y, x + width(win), y + height(win) }; has = true; }
+    };
+    const rect home{ 3000, 200, 5560, 1640 };
+    for (int off = 0; off < 2; ++off) for (int slow = 0; slow < 2; ++slow)   // GameWindowAway=1 and 2; the move done, or still on its way
+    {
+        desk d; d.win = home; returning r; long x = 0, y = 0;
+        CHECK(r.next(true, false, false, d.win, mon, 2, &x, &y) == back::none);   // never moved: never touched
+        const plan q = off ? choose_offscreen(mon, 2, d.win) : choose(mon, neural, 2, d.win);
+        r.note_move(d.win, q.x, q.y); d.ask(q.x, q.y); if (!slow) d.apply();
+        if (off && !slow) CHECK(!visible(mon, 2, d.win));                          // LR255 left it there
+        back b = back::none; int n = 0;
+        for (; n < 10; ++n) { b = r.next(true, false, false, d.win, mon, 2, &x, &y); if (b == back::send) d.ask(x, y); if (b == back::home) break; if (n > 0 || !slow) d.apply(); }
+        CHECK(b == back::home); CHECK(same_place(d.win, home)); CHECK(!r.moved); CHECK(n <= 3);
+        CHECK(r.next(true, false, false, d.win, mon, 2, &x, &y) == back::none);
+    }
+    {   // the user dragged it somewhere else since: theirs
+        returning r; long x = 0, y = 0; r.note_move(home, 0, 0);
+        CHECK(r.next(true, false, false, rect{ 700, 90, 3260, 1530 }, mon, 2, &x, &y) == back::left_alone); CHECK(!r.moved);
+        r.note_move(home, 0, 0); CHECK(r.next(true, false, true, rect{ 0, 0, 2560, 1440 }, mon, 2, &x, &y) == back::left_alone);   // maximised
+        // ... but not where nobody can see it
+        r.note_move(home, 6656, 0); CHECK(r.next(true, false, false, rect{ 9000, 0, 11560, 1440 }, mon, 2, &x, &y) == back::send); CHECK(x == 3000 && y == 200);
+        // moved back by the user, taken away again: the place they chose last is home
+        const rect chosen{ 2600, 40, 5160, 1480 }; r.note_move(home, 0, 0); r.note_move(chosen, 0, 0);
+        CHECK(r.next(true, false, false, rect{ 0, 0, 2560, 1440 }, mon, 2, &x, &y) == back::send); CHECK(x == 2600 && y == 40);
+    }
+    {   // another window, another process, a closed one: not ours to move
+        returning r; long x = 7, y = 7; r.note_move(home, 0, 0);
+        CHECK(r.next(false, false, false, rect{ 0, 0, 2560, 1440 }, mon, 2, &x, &y) == back::gone); CHECK(x == 7 && y == 7); CHECK(!r.moved);
+    }
+    {   // minimised: waits for it, however long
+        returning r; long x = 0, y = 0; r.note_move(home, 6656, 0);
+        for (int i = 0; i < 100; ++i) CHECK(r.next(true, true, false, rect{ -32000, -32000, -31840, -31972 }, mon, 2, &x, &y) == back::later);
+        CHECK(r.next(true, false, false, rect{ 6656, 0, 9216, 1440 }, mon, 2, &x, &y) == back::send);
+    }
+    {   // its monitor was unplugged: the middle of the main one, and never off it at the top or left
+        returning r; long x = 0, y = 0; r.note_move(home, 6656, 0);
+        CHECK(r.next(true, false, false, rect{ 6656, 0, 7936, 720 }, mon, 1, &x, &y) == back::send); CHECK(x == 640 && y == 360);
+        r.note_move(home, 6656, 0); CHECK(r.next(true, false, false, rect{ 6656, 0, 10496, 2160 }, mon, 1, &x, &y) == back::send); CHECK(x == 0 && y == 0);
+    }
+    {   // a window that will not move: five tries, then said so
+        returning r; long x = 0, y = 0; r.note_move(home, 6656, 0); int sends = 0; back b = back::none;
+        for (int i = 0; i < 20; ++i) { b = r.next(true, false, false, rect{ 6656, 0, 9216, 1440 }, mon, 2, &x, &y); if (b != back::send) break; ++sends; }
+        CHECK(sends == 5); CHECK(b == back::gave_up); CHECK(!r.moved);
+    }
+
     std::printf("game_window_away_test: %d passed, %d failed\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

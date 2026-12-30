@@ -88,4 +88,58 @@ inline plan choose_offscreen(const rect *mon, int n, const rect &win)
     return p;
 }
 
+// ---- LR256 (GW2): BACK AGAIN WHEN THE PICTURE HAS STOPPED ----
+// Without the picture the game's own window is all there is to see, and it may be on another monitor or on none.
+inline bool same_place(const rect &a, const rect &b) { return a.l == b.l && a.t == b.t; }
+// Enough of it on some monitor to see and grab.
+inline bool visible(const rect *mon, int n, const rect &w)
+{
+    for (int i = 0; i < n; ++i)
+    {
+        const long cl = w.l > mon[i].l ? w.l : mon[i].l, cr = w.r < mon[i].r ? w.r : mon[i].r;
+        const long ct = w.t > mon[i].t ? w.t : mon[i].t, cb = w.b < mon[i].b ? w.b : mon[i].b;
+        if (cr - cl >= 64 && cb - ct >= 64) return true;
+    }
+    return false;
+}
+
+enum class back { none, later, send, home, left_alone, gone, gave_up };
+struct returning
+{
+    bool moved = false;          // we moved a window and have not brought it back
+    rect home{}, put{};          // where it was before our last move, and where we put it
+    unsigned sent = 0;
+    static constexpr unsigned MAX_SENDS = 5;
+
+    // Before each move. If it came back by itself in between, that place is the user's or the game's own choice: the new home.
+    void note_move(const rect &before, long x, long y)
+    {
+        moved = true; sent = 0; home = before;
+        put = rect{ x, y, x + width(before), y + height(before) };
+    }
+    // Once a second after the stop. ours: the same live window, of this process and thread. *x, *y: where it goes on `send`.
+    back next(bool ours, bool minimised, bool maximised, const rect &cur, const rect *mon, int n, long *x, long *y)
+    {
+        if (!moved) return back::none;
+        if (!ours) { moved = false; return back::gone; }
+        if (minimised) return back::later;                              // its place reads as (-32000,-32000): when it is up again
+        if (maximised) { moved = false; return back::left_alone; }      // someone did that, and it fills a monitor
+        rect to = home;
+        if (n > 0 && !visible(mon, n, to))                              // that monitor is gone: the middle of the main one
+        {
+            int m = 0;
+            for (int i = 0; i < n; ++i) if (mon[i].l <= 0 && mon[i].t <= 0 && mon[i].r > 0 && mon[i].b > 0) { m = i; break; }
+            const long w = width(cur), h = height(cur), dx = (width(mon[m]) - w) / 2, dy = (height(mon[m]) - h) / 2;
+            to.l = mon[m].l + (dx > 0 ? dx : 0); to.t = mon[m].t + (dy > 0 ? dy : 0); to.r = to.l + w; to.b = to.t + h;
+        }
+        if (same_place(cur, to) && sent != 0) { moved = false; return back::home; }
+        // Moved since by the user or the game, and to be seen there: theirs. At `to` with nothing sent, our own
+        // (asynchronous) move may still be on its way: sent after it.
+        if (!same_place(cur, put) && !same_place(cur, to) && visible(mon, n, cur)) { moved = false; return sent != 0 ? back::home : back::left_alone; }
+        if (sent >= MAX_SENDS) { moved = false; return back::gave_up; }
+        ++sent; *x = to.l; *y = to.t;
+        return back::send;
+    }
+};
+
 }}   // namespace mgpu::game_window_away

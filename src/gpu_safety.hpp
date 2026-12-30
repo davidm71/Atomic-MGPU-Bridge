@@ -59,6 +59,97 @@ inline fence_read fence_now(unsigned long long completed, unsigned long long tar
     return completed >= target ? fence_read::reached : fence_read::pending;
 }
 
+// ---- LR253 (FW7): AN EVENT IS A HINT, THE FENCE VALUE IS THE ANSWER ----
+// A wait that timed out leaves its registration behind: when that value is reached later, the driver sets
+// the (auto-reset) event with nobody waiting, and the NEXT wait returns at once - its own registration then
+// sets the event for the one after it, so every wait from there on ends a frame early. So after each wake
+// the value is read. An early wake uses up what is left of the same deadline; a normal one costs one read.
+enum class wake { signalled, timed_out, failed, stopped, other };   // stopped: released while we waited; other: another handle of the wait
+enum class waited { done, timed_out, failed, other };
+template <class Now, class Wait, class Read>
+waited verified_wait(unsigned long long value, unsigned timeout_ms, Now now_ms, Wait wait, Read completed)
+{
+    const unsigned long long t0 = now_ms();
+    unsigned left = timeout_ms;
+    for (;;)
+    {
+        const wake w = wait(left);
+        if (w == wake::stopped) return waited::failed;   // the fence may be gone: not read
+        const unsigned long long c = completed();
+        if (c == FENCE_REMOVED_VALUE) return waited::failed;
+        if (c >= value) return waited::done;             // also when it got there as the time ran out
+        if (w == wake::other) return waited::other;
+        if (w == wake::timed_out) return waited::timed_out;
+        if (w == wake::failed) return waited::failed;
+        const unsigned long long gone = now_ms() - t0;
+        if (gone >= timeout_ms) return waited::timed_out;
+        left = timeout_ms - (unsigned)gone;
+    }
+}
+
+// One deadline over several waits: what is left of `total_ms` after `gone_ms`.
+inline unsigned left_ms(unsigned total_ms, unsigned long long gone_ms)
+{
+    return gone_ms >= total_ms ? 0u : total_ms - (unsigned)gone_ms;
+}
+
+// A wait of `want_ms` that must also end with the shared deadline.
+inline unsigned capped_ms(double want_ms, unsigned left)
+{
+    if (!(want_ms > 0.0)) return 0u;
+    return want_ms >= (double)left ? left : (unsigned)want_ms;
+}
+
+// ---- LR255 (SE1): WHEN THE NEURAL CARD CANNOT GO ON ----
+// Its lists reuse one allocator, so nothing is recorded while the last one may still run. After a wait that ran out
+// that is a pause: the fence can still get there. A Signal that FAILED never will - the stream has to stop, or it
+// waits for good behind a picture that stands still. The same after `limit_ms` without an end.
+enum class carry { go, hold, stop };
+struct hold_watch
+{
+    unsigned long long since = 0; bool holding = false;
+    carry look(bool signal_failed, fence_read last_list, unsigned long long now_ms, unsigned long long limit_ms)
+    {
+        if (signal_failed) return carry::stop;
+        if (last_list != fence_read::pending) { holding = false; return carry::go; }   // removed: the present's own failure ends the bridge
+        if (!holding) { holding = true; since = now_ms; }
+        return now_ms - since >= limit_ms ? carry::stop : carry::hold;
+    }
+};
+
+// ---- LR254 (RB1): REBUILDING A FEATURE WHILE THE GAME RUNS ----
+// Its objects go only when all three queues were SEEN to finish. Never waited for: the copy ahead may be held on
+// the GPU until the game hands over its next frame, and the game cannot while the wait keeps the stream lock.
+// Instead nothing more is copied ahead and each poll looks again; the old feature runs on meanwhile.
+enum class rebuild { go, later, give_up, removed };
+struct rebuild_gate
+{
+    bool holding = false;          // nothing is copied ahead while this is set
+    unsigned long long since = 0;
+    rebuild look(fence_read neural, fence_read copy, fence_read hud, unsigned long long now_ms, unsigned long long limit_ms)
+    {
+        if (neural == fence_read::removed || copy == fence_read::removed || hud == fence_read::removed)
+        { holding = false; return rebuild::removed; }
+        if (neural == fence_read::reached && copy == fence_read::reached && hud == fence_read::reached)
+        { holding = false; return rebuild::go; }
+        if (!holding) { holding = true; since = now_ms; return rebuild::later; }
+        if (now_ms - since < limit_ms) return rebuild::later;
+        holding = false;
+        return rebuild::give_up;
+    }
+};
+
+// ---- LR254 (RB2): A FEATURE WHOSE FIRST LIST FAILED ----
+// Never submitted: the GPU knows nothing of it, it may go now. Submitted, but the Signal or the wait failed: the
+// list may still run and uses the feature, so it is kept for the teardown, which drains the queue first (rule 3).
+enum class first_list { finished, never_sent, unknown };
+inline first_list first_list_end(bool sent, bool signalled, bool seen_done)
+{
+    if (!sent) return first_list::never_sent;
+    return signalled && seen_done ? first_list::finished : first_list::unknown;
+}
+inline bool may_release_now(first_list e) { return e != first_list::unknown; }
+
 // ---- SF2: GPU 0 TEARDOWN AND RESOURCE OWNERSHIP ----
 // What teardown learnt about one queue.
 struct queue_state

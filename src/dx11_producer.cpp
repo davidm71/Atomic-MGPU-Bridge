@@ -773,6 +773,16 @@ void on_finish_effects(void *context, void *back_buffer, void *depth)
     hr = ctx4->Signal(g_fence11, g_value);
     ctx4->Release();
     if (FAILED(hr)) { fail("ID3D11DeviceContext4::Signal", hr); return; }
+    // SA7 (LR258): the copies and the signal wait in the driver's queue until it sends a batch; how long differs per game.
+    // Flush only submits - it does not wait for the card. Off unless SendSooner chose it (sooner_governor.hpp).
+    if (mgpu::gpu1::stream_push_d3d11())
+    {
+        LARGE_INTEGER a{}, b{}, fq{};
+        QueryPerformanceFrequency(&fq); QueryPerformanceCounter(&a);
+        ctx->Flush();
+        QueryPerformanceCounter(&b);
+        mgpu::gpu1::stream_push_note_d3d11(fq.QuadPart > 0 ? (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)fq.QuadPart : 0.0);
+    }
 
     // ---- D3D12: our queue waits for those copies ON THE GPU, then the
     //      existing producer records its copies into the ring slot ----
@@ -851,6 +861,7 @@ void on_finish_effects(void *context, void *back_buffer, void *depth)
     g_queue->ExecuteCommandLists(1, ls);
     ++g_done_value;
     g_queue->Signal(g_done, g_done_value);
+    mgpu::gpu1::stream_on_submitted_d3d11();   // SA7 (LR258): the copy is on our queue - from here on the frame may be announced
     ++g_frames;
 
     if ((g_frames % 1800ull) == 0ull)

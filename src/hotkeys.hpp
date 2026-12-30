@@ -94,6 +94,10 @@ bool in_front();
 // False when the hooks are not running.
 bool real_input_ages(unsigned long long &key_ms, unsigned long long &mouse_ms);
 
+// HK17 (LR263): game thread, once per Present: keep the game's input back this frame? (a hotkey is held and the
+// keyboard hook is blind)
+bool hold_game_input();
+
 // Bridge thread, once per loop iteration. Fills `out`; returns true when any
 // key fired. Does nothing (and reports nothing) unless a window of this
 // process is in the foreground.

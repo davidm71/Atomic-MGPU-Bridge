@@ -64,6 +64,15 @@ bool startup_hud_text(char *out, size_t n);
 void ring_reserve_start(unsigned w, unsigned h, unsigned pixel_bytes, bool d3d11);   // RV1 (LR228)
 // SD1 (LR239). SmallDepth: 0 off, 1 the depth travels at the game's size and is stretched on the neural card for NR,
 // 2 NR gets the small one. DepthEdges: 0 blended, 1 nearest. The region: what the depth tap drew this frame, w<<16|h, 0 = all.
+int  ui_send_sooner(); void ui_set_send_sooner(int v);   // LR247 (SA2)
+const char *ui_send_sooner_state();
+void stream_on_submitted();   // the game's own Present, on its thread
+// SA7 (LR258): D3D11 games. The producer submits the copy itself, so it announces the frame itself, right after that.
+void stream_on_submitted_d3d11();
+bool stream_push_d3d11();                 // send the game's queued D3D11 commands now? (one atomic load)
+void stream_push_note_d3d11(double ms);   // what that took on the game's thread
+int  ui_sooner_d3d11(); void ui_set_sooner_d3d11(int v);   // SendSoonerDX11: 0 automatic, 1 sooner, 2 sooner + push
+bool ui_game_d3d11();                     // a D3D11 game is streaming
 int  ui_small_depth(); void ui_set_small_depth(int v);
 int  ui_depth_edges(); void ui_set_depth_edges(int v);
 void set_depth_region(unsigned packed); unsigned depth_region();
@@ -537,7 +546,7 @@ struct ui_state
     bool     sr_mv_lowres = false;      // the flag as actually passed
     float    sr_mv_fix_x = 1.0f, sr_mv_fix_y = 1.0f;
     // V27. A rebuild staged by the panel and committed by stream_poll.
-    // sr_rebuild_last_ok: -1 none yet, 0 the last one failed, 1 it worked.
+    // sr_rebuild_last_ok: -1 none yet, 0 the last one failed, 1 it worked, 2 not applied - the old one runs on (LR254), 3 the neural card is gone (LR255).
     // ---- V28: the inner loop ("Auto") ----
     // auto_last_mean is the measured evaluate mean over the last window, and
     // auto_budget_ms is 1000/target. The controller compares those two and
@@ -853,6 +862,7 @@ void ui_set_mvec_mode(int mode);
 //   2 every pass resets every frame - no temporal history anywhere. If the
 //     artifact largely goes at 2, it IS the model's own misaligned history.
 void ui_set_pass_reset(int mode);
+int  ui_history_gate(); void ui_set_history_gate(int v);   // HG1 (LR260): HistoryGate 0 / 1 / 2, live
 
 // which: 0 dx, 1 dy, 2 scaleX, 3 scaleY. Sign and units are NVIDIA's
 // convention, cannot be read back, and are live for exactly that reason.
@@ -1129,6 +1139,8 @@ void stream_hud_copy(void *cmd_list, unsigned long long handle);
 // arrived, checks each seal, and prints the summary once the producer has
 // stopped and drained.
 void stream_poll();
+void picture_stop(const char *why);   // LR255 (SE1): the stream stopped for this session - its picture leaves the screen
+bool ui_stream_stopped();
 
 // P5.1. Bridge thread, called immediately before present_frame. Returns true
 // when the bridge should put a frame on screen.

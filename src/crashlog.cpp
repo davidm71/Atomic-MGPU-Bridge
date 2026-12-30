@@ -517,6 +517,7 @@ bool pg_bytes_before(uint64_t f_start, unsigned char out[32])
 
 thread_local CONTEXT *t_pg_ctx = nullptr;           // set only while guarded_present is inside Present
 thread_local volatile LONG t_pg_hit = 0;            // the handler resumed guarded_present at its snapshot
+thread_local volatile bool t_pg_game = false;       // PG4 (LR257): that snapshot is guarded_game_present's
 std::atomic<long>     g_so_attempts{0}, g_so_declined{0}, g_so_resumed{0}, g_so_failed{0};
 std::atomic<long>     g_fatal_seen{0};              // every fatal first-chance exception
 thread_local int      t_in_handler = 0;             // a fault inside this handler is never handled
@@ -547,6 +548,7 @@ struct so_rec
                               // PG1: 2 = the bridge's own Present faulted in a hook being rewritten
                               // PG2: 3 = the GAME's Present faulted there (LR103)
     int      pg_where;        // PG1: 1 = Present's first bytes in dxgi.dll, 2 = code outside any module
+    bool     pg_game;         // PG4 (LR257): variant 2, but the game's Present passed on by our hook
     bool     pg2_on;          // PG2 (LR104): PresentGuardGame=1 (else: a report of what it would have done)
     int      pg2_why;         //      sg::pg2_why
     int      fp_reg;          //      the frame register in that Present's unwind data (0 none)
@@ -592,7 +594,7 @@ void so_record(const so_rec &r)
     GetLocalTime(&t);
     line_buf l;
     l.d2(t.wHour); l.s(":"); l.d2(t.wMinute); l.s(":"); l.d2(t.wSecond);
-    l.s(r.variant == 3 ? " [MGPU][PG2] " : r.variant == 2 ? " [MGPU][PG1] " : r.variant == 1 ? " [MGPU][SO5] " : " [MGPU][SO1] ");
+    l.s(r.variant == 3 ? " [MGPU][PG2] " : r.variant == 2 ? (r.pg_game ? " [MGPU][PG4] " : " [MGPU][PG1] ") : r.variant == 1 ? " [MGPU][SO5] " : " [MGPU][SO1] ");
     if (r.outcome == SO_STEPPED) { l.s("STEPPED OVER #"); l.d((unsigned long long)r.n); l.s(" (attempt; verdict follows as SO2)"); }
     else l.s("NOT stepped over");
     if (r.variant == 3)
@@ -605,7 +607,7 @@ void so_record(const so_rec &r)
     }
     else if (r.variant == 2)
     {
-        l.s(": the bridge's own Present faulted at "); l.x(r.rip);
+        l.s(r.pg_game ? ": the game's Present faulted at " : ": the bridge's own Present faulted at "); l.x(r.rip);
         l.s(r.pg_where == 1 ? " (the first bytes of Windows' Present - a hook rewriting them)"
             : r.pg_where == 3 ? " (the first bytes of a hook's function on Present - another hook rewriting them)"
                               : " (hook code outside any module)");
@@ -905,8 +907,9 @@ bool fh_try(PEXCEPTION_POINTERS ep)
 //  - the process does not run with hardware shadow stacks (CET), where moving a
 //    thread back to a snapshot is refused by Windows - checked at install.
 // It gets an SO2 health verdict like every other step-over. The GAME's own
-// Present is not covered here (no snapshot of its caller); SO1 and SO5 stay its
-// guards.
+// Present is covered the same way when GamePresentSkip's hook passes it on (PG4,
+// LR257: guarded_game_present - our code is its caller then). Reached any other
+// way there is no snapshot; PG2, SO1 and SO5 stay its guards.
 bool pg_try(PEXCEPTION_POINTERS ep)
 {
     CONTEXT *saved = t_pg_ctx;
@@ -936,7 +939,7 @@ bool pg_try(PEXCEPTION_POINTERS ep)
     if (where_at == 0) return false;   // somewhere else in a module: not this guard's fault
 
     so_rec r{};
-    r.variant = 2; r.pg_where = where_at; r.hp_slot = -1;
+    r.variant = 2; r.pg_where = where_at; r.hp_slot = -1; r.pg_game = t_pg_game;
     r.tid = GetCurrentThreadId(); r.code = code;
     r.kind = er->NumberParameters >= 1 ? er->ExceptionInformation[0] : 0;
     r.addr = er->NumberParameters >= 2 ? er->ExceptionInformation[1] : 0;
@@ -1006,7 +1009,7 @@ bool pg_try(PEXCEPTION_POINTERS ep)
 // not under CET (g_pg_mode is 0 there, and PG2 follows it).
 bool pg2_try(PEXCEPTION_POINTERS ep)
 {
-    if (t_pg_ctx != nullptr) return false;                                  // the bridge's own call: PG1
+    if (t_pg_ctx != nullptr) return false;                                  // the bridge's own call, or PG4's: PG1 decided
     if (g_pg_mode.load(std::memory_order_relaxed) == 0) return false;      // PresentGuard=0 or CET: nothing
     const EXCEPTION_RECORD *er = ep->ExceptionRecord;
     CONTEXT *cx = ep->ContextRecord;
@@ -1288,17 +1291,17 @@ void so_log_record(const so_rec &e)
                                            "one) - the bytes a second hook such as RivaTuner's rewrites there (PG3)"
                                          : "in code that belongs to no module - a hook's trampoline being replaced or freed";
         if (e.outcome == SO_STEPPED)
-            n = snprintf(l, sizeof l, "[MGPU][PG1] STEPPED OVER #%ld (an attempt - the SO2 line says whether rendering came "
-                         "back): the bridge's own Present faulted (%s at %s, %s 0x%llx), %s. ONE FRAME WAS NOT SHOWN; the "
+            n = snprintf(l, sizeof l, "[MGPU][%s] STEPPED OVER #%ld (an attempt - the SO2 line says whether rendering came "
+                         "back): %s Present faulted (%s at %s, %s 0x%llx), %s. ONE FRAME WAS NOT SHOWN; the "
                          "present thread went on from its snapshot just before the call (rsp 0x%llx) with Present's S_OK. "
                          "Present was last seen going through: %s | this session: %ld stepped over, %ld passed on",
-                         e.n, code_name(e.code), rip, e.kind == 1 ? "writing" : e.kind == 8 ? "executing" : "reading",
+                         e.pg_game ? "PG4" : "PG1", e.n, e.pg_game ? "the game's" : "the bridge's own", code_name(e.code), rip, e.kind == 1 ? "writing" : e.kind == 8 ? "executing" : "reading",
                          (unsigned long long)e.addr, at, (unsigned long long)e.dest_rsp, who,
                          g_so_attempts.load(), g_so_declined.load());
         else
-            n = snprintf(l, sizeof l, "[MGPU][PG1] NOT STEPPED OVER: the bridge's own Present faulted (%s at %s), %s | %s | "
+            n = snprintf(l, sizeof l, "[MGPU][%s] NOT STEPPED OVER: %s Present faulted (%s at %s), %s | %s | "
                          "the fault was passed on as before (see the CR1 line) | Present was last seen going through: %s",
-                         code_name(e.code), rip, at,
+                         e.pg_game ? "PG4" : "PG1", e.pg_game ? "the game's" : "the bridge's own", code_name(e.code), rip, at,
                          e.outcome == SO_DECLINED_RATE ? "LIMIT REACHED: 5 in the last 60 s"
                                                        : "raised while another exception was being handled", who);
     }
@@ -1901,6 +1904,36 @@ __declspec(noinline) long guarded_present(IDXGISwapChain *sc, unsigned interval,
     t_pg_ctx = &snap;
     const HRESULT hr = sc->Present(interval, flags);
     t_pg_ctx = nullptr;
+    return (long)hr;
+}
+
+// PG4 (LR257): Rise of the Tomb Raider, 2026-12-29 08:41:00, LR256 (D3D12): PG3's fault - Steam's function for Present,
+// its first instruction, RivaTuner's hook on it being rewritten - but on the GAME's thread, in the Present that hp_present
+// passed on. PG1/PG3 had no snapshot there and PG2 only knows Present's own first bytes, so the game closed. The caller
+// is this add-on, so the snapshot is taken like guarded_present's. NOT inlined, for the same reason.
+// `prev`: set before the snapshot, so it is good on both ways out (a guarded call inside a guarded call).
+__declspec(noinline) long guarded_game_present(void *fn, IDXGISwapChain *sc, unsigned interval, unsigned flags, const void *pp,
+                                               bool present1)
+{
+    typedef HRESULT (STDMETHODCALLTYPE *p_fn)(IDXGISwapChain *, UINT, UINT);
+    typedef HRESULT (STDMETHODCALLTYPE *p1_fn)(IDXGISwapChain *, UINT, UINT, const void *);
+    if (g_pg_mode.load(std::memory_order_relaxed) == 0 || g_pg2_mode.load(std::memory_order_relaxed) == 0)
+        return (long)(present1 ? ((p1_fn)fn)(sc, interval, flags, pp) : ((p_fn)fn)(sc, interval, flags));
+    CONTEXT snap;
+    CONTEXT *volatile prev = t_pg_ctx;
+    volatile bool prev_game = t_pg_game;
+    t_pg_hit = 0;
+    RtlCaptureContext(&snap);
+    if (t_pg_hit != 0)   // the handler came back here: see guarded_present
+    {
+        t_pg_hit = 0;
+        t_pg_ctx = prev; t_pg_game = prev_game;
+        return (long)S_OK;
+    }
+    t_pg_game = true;
+    t_pg_ctx = &snap;
+    const HRESULT hr = present1 ? ((p1_fn)fn)(sc, interval, flags, pp) : ((p_fn)fn)(sc, interval, flags);
+    t_pg_ctx = prev; t_pg_game = prev_game;
     return (long)hr;
 }
 

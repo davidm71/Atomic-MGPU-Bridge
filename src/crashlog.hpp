@@ -47,6 +47,10 @@ void note_device(long removed_reason);    // GetDeviceRemovedReason of the prese
 // Such a fault puts the thread back where it was just before the call and
 // returns S_OK: one frame not shown instead of a crash. [MGPU][PG1].
 long guarded_present(IDXGISwapChain *sc, unsigned interval, unsigned flags);
+// PG4 (LR257): the same for the GAME's Present / Present1 that GamePresentSkip's hook passes on (gamepresent.cpp): there the
+// add-on is the caller, so an exact snapshot exists. PresentGuardGame=0 or PresentGuard=0: a plain call.
+// pp is only used with present1 = true. [MGPU][PG4].
+long guarded_game_present(void *fn, IDXGISwapChain *sc, unsigned interval, unsigned flags, const void *pp, bool present1);
 // hookprobe: the addresses of dxgi.dll's vtable slots for Present and Present1.
 void set_present_slots(uintptr_t present_slot, uintptr_t present1_slot);
 

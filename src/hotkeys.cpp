@@ -12,6 +12,7 @@
 #include <thread>
 
 #include "diag.hpp"
+#include "hotkey_hold.hpp"   // HK17 (LR263)
 #include "gpu1_context.hpp"
 
 namespace mgpu
@@ -835,6 +836,51 @@ void commit_capture(int cap, unsigned char mods, int vk, const char *src)
     g_recheck.store(true);
 }
 
+// HK17 (LR263): see hotkey_hold.hpp. Game thread, once per Present of the game: true = have ReShade keep the game's input
+// back for this frame. Three key reads a frame; never waits (the list of combinations is only tried for).
+bool hold_game_input()
+{
+    static const bool on = mgpu::gpu1::ui_ini_read("HotkeyHold", 1) != 0;
+    static mgpu::hotkey_hold::state st = [] {   // LR264
+        mgpu::hotkey_hold::state x; const int v = mgpu::gpu1::ui_ini_read("HotkeyHoldMs", (int)mgpu::hotkey_hold::hold_ms);
+        x.limit = v < 0 ? 0ull : (unsigned long long)v > mgpu::hotkey_hold::hold_ms_max ? mgpu::hotkey_hold::hold_ms_max : (unsigned long long)v;
+        return x;
+    }();
+    static mgpu::hotkey_hold::combo cs[A_COUNT];
+    static unsigned n = 0;
+    static std::atomic<bool> busy{false};
+    if (!on || !g_inited || g_cap.load(std::memory_order_relaxed) >= 0) return false;
+    if (busy.exchange(true, std::memory_order_acquire)) return false;   // a second game thread presenting
+    {
+        std::unique_lock<std::mutex> gl(g_guard_mx, std::try_to_lock);
+        if (gl.owns_lock())
+        {
+            n = (unsigned)A_COUNT;   // an empty entry has vk 0 and is skipped
+            for (unsigned a = 0; a < n; ++a) cs[a] = { g_guard[a].mods, g_guard[a].vk, a == A_SEAM_L || a == A_SEAM_R };
+        }
+    }
+    unsigned char m = 0;
+    if ((raw_async(VK_CONTROL) & 0x8000) != 0) m |= M_CTRL;
+    if ((raw_async(VK_MENU) & 0x8000) != 0)    m |= M_ALT;
+    if ((raw_async(VK_SHIFT) & 0x8000) != 0)   m |= M_SHIFT;
+    const unsigned long long now = GetTickCount64(), lc = g_kb_last_call.load(std::memory_order_relaxed);
+    const bool esc = now < g_esc_until.load(std::memory_order_relaxed);
+    bool r = false;
+    if (m != 0 || st.mods != 0 || st.vk != 0 || esc)   // no key of ours: nothing to look at
+        r = st.step(now, m, lc != 0 ? (now >= lc ? now - lc : 0ull) : ~0ull, own_foreground(), esc, cs, n,
+                    [](int vk) { return (raw_async(vk) & 0x8000) != 0; });
+    if (r && st.vk != 0 && st.vk != VK_ESCAPE)
+    {
+        static std::atomic<bool> said{false};
+        if (!said.exchange(true, std::memory_order_relaxed))
+            mgpu::diag::info("[MGPU][HK17] this game reads the keyboard as raw input, so Windows does not call the add-on's keyboard "
+                             "hook. ReShade keeps the hotkeys from the game instead (keyboard and mouse, while they are held). "
+                             "HotkeyHoldMs (700): how long in advance, with only CTRL+ALT held; 0 = from the key itself on. HotkeyHold=0 turns this off.");
+    }
+    busy.store(false, std::memory_order_release);
+    return r;
+}
+
 // ---- HK14: IS THE KEYBOARD HOOK GETTING THE KEYS? ----
 // REPORTED 2026-11-22: CTRL+ALT+H reached the game, although HK2 keeps our
 // combinations from it - and that works only through the hook. The same day
@@ -897,7 +943,10 @@ static void hook_watch()
                          lc ? now - lc : ~0ull, g_kb_max_us.load(std::memory_order_relaxed), pong ? now - pong : 0ull);
                 mgpu::diag::warn(l);
             }
-            if (tid != 0 && now - last_rehook >= 1000)
+            // LR263 (HK17): never called at all is raw input, not a lost hook - putting it back does not help.
+            const bool never = misses > 3 && g_kb_last_call.load(std::memory_order_relaxed) == 0;
+            if (never) said = 8;
+            if (tid != 0 && !never && now - last_rehook >= 1000)
             {
                 last_rehook = now;
                 PostThreadMessageW(tid, WM_KB_REHOOK, 0, 0);

@@ -1533,7 +1533,8 @@ void slots_text(const bm_stats &r, char *out, size_t n)
 void fig(char *out, size_t n, double v, const char *fmt) { if (v < 0.0) snprintf(out, n, "-"); else snprintf(out, n, fmt, v); }
 
 // results.csv: one line per run. BM3 added the pacing and card columns; an
-// older file is kept as results-before-BM3.csv and a new one started.
+// older file is kept as results-before-BM3.csv and a new one started. LR251:
+// likewise results-before-LR251.csv, whose latencies are one real frame higher.
 void results_append(const char *when, const char *run, const bm_stats &r, const char *settings)
 {
     wchar_t res[MAX_PATH * 2] = {};
@@ -1548,12 +1549,13 @@ void results_append(const char *when, const char *run, const bm_stats &r, const 
         char first[1200] = {};
         if (fgets(first, sizeof first, f) == nullptr) first[0] = 0;
         fclose(f); f = nullptr;
-        if (strstr(first, "oddeven_ms") == nullptr)
+        const bool pre_bm3 = strstr(first, "oddeven_ms") == nullptr;
+        if (pre_bm3 || strstr(first, "added_latency_avg_ms") == nullptr)
         {
             wchar_t old[MAX_PATH * 2];
             wcscpy_s(old, MAX_PATH * 2, res);
             wchar_t *dot = wcsrchr(old, L'.');
-            if (dot) wcscpy_s(dot, (size_t)(MAX_PATH * 2 - (dot - old)), L"-before-BM3.csv");
+            if (dot) wcscpy_s(dot, (size_t)(MAX_PATH * 2 - (dot - old)), pre_bm3 ? L"-before-BM3.csv" : L"-before-LR251.csv");
             if (MoveFileExW(res, old, MOVEFILE_REPLACE_EXISTING)) header = true;
         }
     }
@@ -1561,7 +1563,7 @@ void results_append(const char *when, const char *run, const bm_stats &r, const 
     if (header)
         fprintf(f, "date,run,duration_s,avg_fps,1pct_low_fps,0p1pct_low_fps,ft_median_ms,ft_p95_ms,ft_p99_ms,ft_max_ms,"
                    "stutters,real_fps,real_pacing_sd_ms,ran_as_x,oddeven_ms,oddeven_pct,slot_spread_pct,jitter_ms,"
-                   "latency_avg_ms,latency_p95_ms,latency_p99_ms,game_fps,neural_fps,generated_share,"
+                   "added_latency_avg_ms,added_latency_p95_ms,added_latency_p99_ms,game_fps,neural_fps,generated_share,"
                    "nr_scale_pct,neural_power_pct,neural_busy_pct,settings\n");
     char dr[16], pw[16], bz[16];
     fig(dr, sizeof dr, r.dr, "%.0f"); fig(pw, sizeof pw, r.pw, "%.0f");
@@ -1651,7 +1653,8 @@ void bench_write(bm_job &j)
         if (!r.has_lat) fprintf(f, "  not measured (no real frames carried a hand-over time)\n\n");
         else fprintf(f, "  Average           %.1f ms\n  Median            %.1f ms\n  95th / 99th       %.1f / %.1f ms\n"
                         "  Includes transport, neural rendering, upscaling and frame generation's hold-back.\n"
-                        "  Not included: the game's own input-to-render time and the monitor.\n\n",
+                        "  Not included: the game's own input-to-render time and the monitor.\n"
+                        "  Measured from this frame's own hand-over (since LR251). Older reports read one real frame higher.\n\n",
                      r.lat_avg, r.lat50, r.lat95, r.lat99);
         fprintf(f, "GAME / NEURAL CARD\n  Game frames       %.1f fps\n  Neural card took  %.1f fps\n", r.game_fps, r.nr_fps);
         if (r.dr >= 0.0)   fprintf(f, "  Neural resolution %.0f%% average (dynamic)\n", r.dr);
@@ -2078,6 +2081,8 @@ void sweep_write(const char *state, bool final, std::vector<sw_score> &rows,
           "  spread    longest minus shortest slot, % of the average gap. Under ~10% is even;\n"
           "            over ~25% is a short-long pattern you can see as judder.\n"
           "  jitter    average change from one gap to the next. Lower = smoother.\n"
+          "  latency   from the game handing a frame over to that frame on screen. Until LR250 it was measured from\n"
+          "            the frame BEFORE it: take one real frame (1000 / real fps, in ms) off older results to compare.\n"
           "  NR %      neural resolution (- = not dynamic). Lower = the card had to cut resolution to keep up.\n"
           "  power     neural card power, % of its limit. busy = neural card busy %.\n"
           "  stut/m    frames over 2.5x the median gap, per minute.\n", f);   // fputs: the text has plain % signs

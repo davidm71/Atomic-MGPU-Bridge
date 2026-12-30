@@ -134,6 +134,11 @@ For 3x or 4x frame generation, cap the game's frame rate (in the game, RTSS
 or the NVIDIA Control Panel) so that game fps times the multiplier fits your
 monitor - about 40 fps for 4x on a 240 Hz screen.
 
+In a DirectX 12 game, try SendSooner=1 (in mgpu.ini, or in the panel under
+Latency And Display > Copy, Queue And Late-Latch): frames reach the second card
+sooner, so there is less delay. Turn it off again if the picture feels less even.
+It does nothing in Cyberpunk 2077.
+
 Recommended (needs Windows Pro): give your Windows user the right "Lock pages
 in memory". Run secpol.msc, open Local Policies > User Rights Assignment >
 Lock pages in memory, add your user, then restart Windows. The bridge can then
@@ -194,6 +199,12 @@ get slower memory for the copies between the cards than others.
 It crashes with RivaTuner (MSI Afterburner's overlay) running: set RivaTuner's
 "Application detection level" to None for that game, or close RivaTuner. If it
 still crashes, turn off the Steam overlay for the game.
+
+You see a trace of the old scene after loading or a cut: set HistoryGate=1 in
+mgpu.ini (experimental).
+
+The game itself uses CTRL+ALT and loses the mouse for a moment: add
+HotkeyHoldMs=0 to mgpu.ini, under [MGPU].
 
 The game's anti-cheat blocks ReShade: the bridge cannot run there. Halo:
 Campaign Evolved is one such game as of December 2026.

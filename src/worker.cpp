@@ -558,6 +558,8 @@ namespace
     unsigned  g_gw_moves = 0;
     const unsigned GW_MAX_MOVES = 10;
     HWND      g_gw_hwnd = nullptr;
+    DWORD     g_gw_tid = 0;                                // LR256 (GW2): the thread that owned it - a reused handle is not it
+    mgpu::game_window_away::returning g_gw_back;           // LR256 (GW2): where it was, and the way back
     long      g_gw_w = 0, g_gw_h = 0;
     bool      g_gw_watch = false;
     bool      g_gw_said_ccd = false, g_gw_said_none = false, g_gw_said_max = false, g_gw_said_zoom = false;
@@ -567,6 +569,52 @@ namespace
         IDXGIAdapter1 *a = static_cast<IDXGIAdapter1 *>(adapter);
         DXGI_ADAPTER_DESC1 d{};
         if (a != nullptr && SUCCEEDED(a->GetDesc1(&d))) { g_gw_luid = d.AdapterLuid; g_gw_luid_ok = true; }
+    }
+
+    // LR256 (GW2): the picture has stopped (or the bridge ends): the game's own window goes back to where it was before we
+    // moved it. Asynchronous like the move, never activated, size unchanged. False: nothing (more) to do.
+    bool gw_return_step(const char *why)
+    {
+        namespace gwa = mgpu::game_window_away;
+        if (!g_gw_back.moved) return false;
+        const HWND gw = g_gw_hwnd;
+        DWORD pid = 0;
+        const DWORD tid = (gw != nullptr && IsWindow(gw)) ? GetWindowThreadProcessId(gw, &pid) : 0;
+        RECT wr{};
+        const bool ours = tid != 0 && tid == g_gw_tid && pid == GetCurrentProcessId() && GetWindowRect(gw, &wr);
+        desktop_monitors mons;
+        enumerate_desktop_monitors(mons);
+        gwa::rect mr[8]{};
+        for (UINT i = 0; i < mons.count; ++i)
+            mr[i] = gwa::rect{ mons.rect[i].left, mons.rect[i].top, mons.rect[i].right, mons.rect[i].bottom };
+        long x = 0, y = 0;
+        const gwa::back b = g_gw_back.next(ours, ours && IsIconic(gw), ours && IsZoomed(gw),
+                                           gwa::rect{ wr.left, wr.top, wr.right, wr.bottom }, mr, (int)mons.count, &x, &y);
+        char l[360];
+        switch (b)
+        {
+        case gwa::back::send:
+        {
+            const BOOL ok = SetWindowPos(gw, nullptr, (int)x, (int)y, 0, 0,
+                                         SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+            if (g_gw_back.sent == 1u || !ok)
+            {
+                snprintf(l, sizeof l, "[MGPU][GW2] %s: the game's own window goes back to (%ld,%ld)%s.", why, x, y, ok ? "" : " - Windows refused, trying again");
+                mgpu::diag::info(l);
+            }
+            return true;
+        }
+        case gwa::back::later: return true;
+        case gwa::back::home:       mgpu::diag::info("[MGPU][GW2] the game's own window is back."); break;
+        case gwa::back::left_alone: mgpu::diag::info("[MGPU][GW2] the game's own window was moved or maximised since - left where it is."); break;
+        case gwa::back::gone:       mgpu::diag::info("[MGPU][GW2] the window that was moved is gone - nothing to bring back."); break;
+        case gwa::back::gave_up:
+            mgpu::diag::warn("[MGPU][GW2] the game's own window did not go back after 5 tries. Click it in the taskbar and press "
+                             "Windows+Shift+Left or Right to bring it to a monitor, or restart the game.");
+            break;
+        default: break;
+        }
+        return false;
     }
 
     void game_window_away_tick()
@@ -591,8 +639,12 @@ namespace
         }
         if (g_gw_on == 0 || (g_gw_on == 1 && !g_gw_luid_ok)) return;
         const ULONGLONG now = GetTickCount64();
+        static bool stopped_seen = false;
+        const bool stopped = mgpu::gpu1::ui_stream_stopped();
+        if (stopped && !stopped_seen) { stopped_seen = true; g_gw_next = 0; }   // LR256 (GW2): at once, not up to a second later
         if (now < g_gw_next) return;
         g_gw_next = now + 1000ull;
+        if (stopped) { (void)gw_return_step("the picture has stopped"); return; }   // and never moved away again
         if (mgpu::gpu1::dcomp_overlay_mode() || mgpu::gpu1::bridge_window_hidden()) return;
         HWND gw = (HWND)mgpu::gpu1::dcomp_game_hwnd();
         if (gw == nullptr || !IsWindow(gw)) return;
@@ -680,6 +732,8 @@ namespace
             return;
         }
         g_gw_hwnd = gw; g_gw_w = ww; g_gw_h = wh; g_gw_watch = true;
+        g_gw_tid = GetWindowThreadProcessId(gw, nullptr);   // LR256 (GW2)
+        g_gw_back.note_move(wrr, pl.x, pl.y);
         char where[64];
         if (pl.target >= 0) snprintf(where, sizeof where, "\"%s\"", dn);
         else snprintf(where, sizeof where, "outside every monitor");
@@ -1266,7 +1320,7 @@ namespace
                     {
                         // HW1: shown at the first neural frame (or an error
                         // screen) unless BridgeShowIdle=1 asks for it now.
-                        if (!mgpu::gpu1::bridge_window_hidden())
+                        if (!mgpu::gpu1::bridge_window_hidden() && !mgpu::gpu1::ui_stream_stopped())   // LR255 (SE1)
                             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
                         else
                             mgpu::diag::info("[MGPU][HW1] the bridge window stays hidden until the first "
@@ -2092,6 +2146,7 @@ namespace
         // the GPU before releasing the chain, and is a no-op for the chain
         // when none was created (the no-window path is unaffected).
         (void)hotkey_ok;   // HK1: nothing registered, nothing to unregister
+        (void)gw_return_step("the bridge ends");   // LR256 (GW2): the picture goes with it; once, not waited for
         // RR1: was this exit a device loss? Read before the device is released.
         bool rr_lost = false;
         {

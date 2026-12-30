@@ -1657,6 +1657,12 @@ static void draw_mgpu_overlay_body(reshade::api::effect_runtime *)
     else if (st.summarised)
         ImGui::TextUnformatted("Finished - ran to its bound. Restart the game to run another.");
 
+    if (mgpu::gpu1::ui_stream_stopped())   // LR255 (SE1)
+    {
+        ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.25f, 1.0f), "The second card's picture has stopped for this session (ReShade.log says why).");
+        ImGui::TextDisabled("The game shows its own frames. Restart the game to start it again.");
+    }
+
     // UI6: every part of the panel folds; these open or close them all.
     if (ui_tip(ImGui::SmallButton("Expand All"), "Open every section.")) g_ui_force = 1;
     ImGui::SameLine();
@@ -1785,6 +1791,20 @@ static void draw_mgpu_overlay_body(reshade::api::effect_runtime *)
             if (ui_tip(ImGui::SmallButton("Reset"), "Stops applying the tuning group, so NR runs with its defaults.")) mgpu::gpu1::ui_set_tuning(false);
         }
         ImGui::TextDisabled("Washed or flat colour? Take tone down - 0.00 fixed it on the dev rig.");
+
+        // HG1 (LR260)
+        ImGui::SeparatorText("New scenes");
+        {
+            int hg = mgpu::gpu1::ui_history_gate();
+            if (ui_tip(ImGui::RadioButton("As before##hg", &hg, 0), "Neural rendering blends every frame with the one before, also across\nloading screens, menus and camera cuts."))
+                mgpu::gpu1::ui_set_history_gate(0);
+            ImGui::SameLine();
+            if (ui_tip(ImGui::RadioButton("Start afresh##hg", &hg, 1), "Forget the previous picture when the game's own DLSS stops (loading,\nmenus, films), when it is back, and when the game reports a new scene;\nand build on nothing while it is stopped. Needs DLSS on in the game. Live.\nWith 'neural on 1 of 2 / 3 frames' (NrInterval) every frame may be neural\nmeanwhile: more work for the second GPU in menus; the third choice avoids it."))
+                mgpu::gpu1::ui_set_history_gate(1);
+            ImGui::SameLine();
+            if (ui_tip(ImGui::RadioButton("At the change only##hg", &hg, 2), "The same, but loading screens and menus themselves are blended as before.\nTry it if they shimmer with 'Start afresh'. Live."))
+                mgpu::gpu1::ui_set_history_gate(2);
+        }
 
         // ---- Passes ----
         ImGui::SeparatorText("Passes");
@@ -2712,6 +2732,36 @@ static void draw_mgpu_overlay_body(reshade::api::effect_runtime *)
                     mgpu::gpu1::ui_set_predict_send(pt);
                     (void)mgpu::gpu1::ui_ini_write("PredictSend", pt ? 1 : 0);
                 }
+            }
+
+            // SA2 (LR247): announce each frame as soon as it is submitted, live.
+            {
+                bool ss = mgpu::gpu1::ui_send_sooner() != 0;
+                if (ui_tip(ImGui::Checkbox("Send frames sooner (experiment)", &ss),
+                           "The second GPU is told about each frame as soon as the game has finished\n"
+                           "handing it over, not one game frame later. Should lower the delay between\n"
+                           "your mouse and the picture; the Limiter works as before.\n"
+                           "DirectX 11 games: starts after 20 seconds of steady play, see below.\n"
+                           "Live. Logged every 10 s as [MGPU][SA2]."))
+                    mgpu::gpu1::ui_set_send_sooner(ss ? 1 : 0);
+                if (ss && mgpu::gpu1::ui_game_d3d11())   // SA7 (LR258)
+                {
+                    int dm = mgpu::gpu1::ui_sooner_d3d11();
+                    if (ui_tip(ImGui::RadioButton("Automatic##ss11", &dm, 0),
+                               "Measures about a minute of steady play: off, sooner, and sooner with a push\n"
+                               "(the game's drawing commands are sent to the card at once). Keeps the fastest\n"
+                               "one that costs nothing measurable, or none. Small bumps while it measures.\n"
+                               "Switch 'Send frames sooner' off and on to measure again. Logged as [MGPU][SA7]."))
+                        mgpu::gpu1::ui_set_sooner_d3d11(0);
+                    ImGui::SameLine();
+                    if (ui_tip(ImGui::RadioButton("Sooner##ss11", &dm, 1), "Always, without the push. After 20 seconds of steady play."))
+                        mgpu::gpu1::ui_set_sooner_d3d11(1);
+                    ImGui::SameLine();
+                    if (ui_tip(ImGui::RadioButton("Sooner + push##ss11", &dm, 2), "Always, with the push. After 20 seconds of steady play."))
+                        mgpu::gpu1::ui_set_sooner_d3d11(2);
+                }
+                const char *st2 = mgpu::gpu1::ui_send_sooner_state();
+                if (st2[0] != 0) ImGui::TextDisabled("%s", st2);
             }
 
             // SD1 / SD2 (LR239): the depth map's edges and size, live.
@@ -3996,7 +4046,17 @@ static void draw_mgpu_overlay_body(reshade::api::effect_runtime *)
                 ImGui::TextDisabled("No change staged - the panel matches what is running.");
             }
 
-            if (st.sr_rebuild_count != 0)
+            if (st.sr_rebuild_last_ok == 3)   // LR255
+            {
+                ImGui::TextColored(ImVec4(1.0f, 0.35f, 0.25f, 1.0f), "Not applied: Windows reports that the second card's driver was reset.");
+                ImGui::TextDisabled("Applying again will not help. Restart the game.");
+            }
+            else if (st.sr_rebuild_last_ok == 2)   // LR254 (RB1)
+            {
+                ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "The last change was not applied: the neural card was busy for 5 s.");
+                ImGui::TextDisabled("The old setting still runs. Press APPLY to try again.");
+            }
+            else if (st.sr_rebuild_count != 0)
             {
                 snprintf(dl, sizeof dl, "%u rebuild%s this run, last one %s",
                          st.sr_rebuild_count, (st.sr_rebuild_count == 1) ? "" : "s",
@@ -4873,6 +4933,20 @@ static void po_close_all()
     mgpu::diag::info("[MGPU][PO1] panel closed; the game's input is released.");
 }
 
+// LR255 (SE1): the stream stopped, so the picture the panel is drawn on goes away. The game's Present thread, which
+// owns the panel's state: closed here first, or the game's input would stay blocked for a panel nobody can see.
+static void so_close_panel()
+{
+    if (!mgpu::gpu1::ui_stream_stopped()) return;
+    if (mgpu::live_panel::po_up() && (mgpu::gpu1::bw_panel() || (mgpu::gpu1::dcomp_overlay_mode() && mgpu::live_panel::live()))) po_close_all();
+    if (mgpu::gpu1::bw_active() && mgpu::gpu1::bw_panel())
+    {
+        mgpu::gpu1::bw_set_panel(false);
+        mgpu::live_panel::set_picture_panel(nullptr, false);
+    }
+    if (mgpu::gpu1::dcomp_overlay_mode() && mgpu::live_panel::live()) mgpu::live_panel::set_live(false);
+}
+
 // The banner button (from the panel's own draw on runtime rt) and Shift+Home
 // (PO2, from the game's runtime, rt = the game's runtime): ReShade's own menu,
 // opened the way Home opened it before PO1, the MGPU panel inside it.
@@ -5354,6 +5428,11 @@ static void on_present(reshade::api::command_queue *queue,
     sw2_stack("present");   // SW2
     if (queue == nullptr) return;
     rf1_update(swapchain);   // RF1: one load and out unless ReShadeIdleHint=1 marked this chain
+    // LR256 (SE2): before every condition below, for D3D11 and D3D12 games alike. The picture itself is taken away by
+    // the bridge's thread whatever happens here; this only gives the game its mouse and keyboard back.
+    if (mgpu::gpu1::ui_stream_stopped() && swapchain != nullptr)
+        if (reshade::api::device *xd = swapchain->get_device())
+            if (xd->get_api() == reshade::api::device_api::d3d11 || hp_is_game_chain(swapchain)) so_close_panel();
     // SO2: a present reached - the milestone a Steam overlay step-over is judged
     // by. One relaxed atomic per frame; the device check runs only for a few
     // seconds after a step-over.
@@ -5415,6 +5494,13 @@ static void on_present(reshade::api::command_queue *queue,
     // lands on the runtime's own thread) and drops the dependency that broke
     // it. The runtime POINTER still comes from R160's re-latch and from
     // init_effect_runtime; only the moment of the call moved.
+    // HK17 (LR263): a hotkey is held and the keyboard hook is blind - ReShade keeps the game's input back this frame.
+    // LR264: here, on its own. Inside the block below it ran only with the panel settings that block is about, so not with
+    // PanelOverPicture=0 on two monitors. (A D3D11 game: further down.)
+    if (swapchain != nullptr && hp_is_game_chain(swapchain) && mgpu::hotkeys::hold_game_input())
+        if (auto *grt = (reshade::api::effect_runtime *)g_live_rts.callable(swapchain->get_native(), g_rt_game))   // LV1
+            grt->block_input_next_frame();
+
     if (swapchain != nullptr && (mgpu::gpu1::dcomp_explicit_off_single_display() ||
                                  (mgpu::live_panel::on() && mgpu::gpu1::dcomp_overlay_mode()) ||   // PP1
                                  (mgpu::live_panel::on() && mgpu::gpu1::bw_active())))             // BT5
@@ -5505,6 +5591,14 @@ static void on_present(reshade::api::command_queue *queue,
                                          "keyboard input until it closes.");
                 }
             }
+
+    if (swapchain != nullptr && mgpu::dx11producer::on())   // HK17 (LR263): the same for a D3D11 game
+        if (reshade::api::device *gd = swapchain->get_device())
+            if (gd->get_api() == reshade::api::device_api::d3d11 &&
+                mgpu::dx11producer::is_game_device(reinterpret_cast<void *>(static_cast<uintptr_t>(gd->get_native()))) &&
+                mgpu::hotkeys::hold_game_input())
+                if (auto *grt = (reshade::api::effect_runtime *)g_live_rts.callable(swapchain->get_native(), g_rt_game))   // LV1
+                    grt->block_input_next_frame();
 
     // R138. Log-only. Nothing below changes what the bridge does.
     if (swapchain == nullptr || g_r138_said.load(std::memory_order_relaxed)) return;

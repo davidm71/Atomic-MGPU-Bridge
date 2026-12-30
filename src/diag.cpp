@@ -39,6 +39,9 @@ const char *const kRelease[] = {
     "[MGPU][PG2]",                         // PG2 (LR103): the game's Present guard - a step-over or why not
     "[MGPU][SD1]", "[MGPU][SD2]",          // SD1 / SD2 (LR239): SmallDepth, DepthEdges - only when used
     "[MGPU][MV1]",                         // MV1 (LR242): the arm refused a texture that cannot be motion vectors - only when it happens
+    "[MGPU][HG1]",                         // HG1 (LR260): DLSS 5 starts afresh after loading, menus, cuts (first 40 a session)
+    "[MGPU][SA7]",                         // SA7 (LR258): SendSooner in D3D11 games - measured, chosen (a few lines a session)
+    "[MGPU][SA2]",                         // SA2 (LR247): SendSooner - on, off, and what it gains (only when used)
     "[MGPU][MC1]",                         // MC1 (LR243): the motion-vector check is skipped (once per start)
     "[MGPU][LR1]",                         // LR1 (LR97): a vector / depth change followed live, or why not
     "[MGPU][BM2]",                         // LR102: input path record / save and its recording report (a few lines per use)
@@ -77,6 +80,7 @@ const char *const kRelease[] = {
     "[MGPU][HK12]",                        // HK12: a hotkey could not be written to mgpu.ini
     "[MGPU][HK13]",                        // HK13: a fixed hotkey put back
     "[MGPU][HK14]",                        // HK14: the keyboard hook missed a key / its thread is stuck
+    "[MGPU][HK17]",                        // HK17 (LR263): hotkeys kept from a raw-input game through ReShade
     "[MGPU][HK15]",                        // HK15: a hotkey moved off an earlier default
     "[MGPU][LP2]",                         // LP2 (LR175): low-latency present set aside / paused for frame generation
     "[MGPU][GC1]",                         // GC1 (LR175): crash recorder on (GpuCrashInfo=1) and its report

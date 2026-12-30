@@ -89,6 +89,15 @@
 #include "fg_early.hpp"          // FE1: may the early AMD contexts be used, tested
 #include "ring_job.hpp"          // RB1: the hand-over of a ring made on its own thread, tested
 #include "hc_rg_policy.hpp"      // LR158: HC1 / RG1 failure-path decisions, tested
+#include "scene_time.hpp"         // LR252 (FW6): the scene time of a shown frame, tested
+#include "copy_gate.hpp"      // LR262 (CG1)
+#include "lane_mark.hpp"      // LR264 (LM1)
+#include "calm_meter.hpp"     // LR264 (CM1)
+#include "history_gate.hpp"       // LR260 (HG1): when DLSS 5 must not build on its previous picture, tested
+#include "stop_policy.hpp"        // LR256 (SE2): taking the picture away after a stop, tested
+#include "seal_check.hpp"         // LR250 (SK1): what a frame's seal says, tested
+#include "sooner_governor.hpp"    // LR258 (SA7): SendSooner in D3D11 games, tested
+#include "send_sooner.hpp"        // LR247 (SA2): when a finished frame is announced, tested
 #include "copy_after_draw.hpp"   // LR153 (CAD1): a new frame's copy held until the running drawing has finished, tested
 #include "predict_send.hpp"   // LR122 (PT1): predictive frame transport (PredictSend), tested
 #include "nb_logic.hpp"   // NB3: the timestamp / budget decisions (tested in tests/nb_logic_test.cpp)
@@ -699,21 +708,49 @@ static thread_local unsigned long long t_fg_cap = 0;
 // neural stage finished. The bridge thread shows it right away; with frame
 // generation it travels with the job to the present thread.
 static std::atomic<unsigned long long> g_lat_cap_qpc{0};
+// LR251 (BM7): the same time for the BENCHMARK, set once the frame's own seal was read. g_lat_cap_qpc is
+// stored while the frame is recorded, when the newest seal read is still the frame before's: measured from
+// it, every latency was one real frame too high. LR252: Frame Warp and the cushion use the frame's own time
+// too; the dynamic multiplier's even clock (fg_clock) and NrPaceHold keep the old one.
+static std::atomic<unsigned long long> g_bm_cap_qpc{0};
 // LR156-psc2 (PS2): when the bridge first saw that frame land on the neural card
 // (the poll that saw the copy fence move, L2's seen_fence_at), carried like g_lat_cap_qpc.
 static std::atomic<unsigned long long> g_lat_seen_qpc{0};
+static DWORD fence_wait_ev(ID3D12Fence *fence, UINT64 value, HANDLE ev, DWORD timeout_ms);   // LR253 (FW7), defined beside fence_poll_wait
 static std::atomic<int> g_lat_slot{-1};   // LR156-psc3 (PS2): that frame's hand-over ring slot
 static std::atomic<unsigned long long> g_lat_ne_rec{0};   // LR156-psc4 (PS2): its neural job finished recording
 // LR156-psc6 (PS3): the neural card's own steps for each job, by the ring slot its frame came
 // through (GPU timestamps P2.2: 0 start, 1 seal read, 2 slot unpacked, 3 NR evaluated, 4 list end
 // - frame generation included). Sums in microseconds; the stream thread adds, PS2's report reads.
-static const int PS3_SLOTS = 8;
+static const int PS3_SLOTS = 12;   // LR250: physical slots (adaptive_ring::capacity); 8 left the spare ones out
 static std::atomic<unsigned long long> g_ps3_n[PS3_SLOTS];
 static std::atomic<unsigned long long> g_ps3_us[PS3_SLOTS][4];
 // LR156-psc6 (RR1): RingResidency, as applied (-1 = not asked yet).
 static std::atomic<int> g_rr_on{-1};
 // PS2: the frame cap on the game's render thread (tf_game_frame), read and reset
 // by the present thread every 30 s. Waits in microseconds.
+// LR247 (SA2): SendSooner. The frame waiting for its announcement belongs to the thread that recorded it.
+static std::atomic<int> g_sa2_mode{ -1 };
+static std::atomic<bool> g_sa2_bad{ false }, g_sa2_nohook{ false };
+static std::atomic<unsigned long long> g_sa2_n{ 0 };
+static thread_local unsigned long long t_sa2_frame = 0ull;
+static thread_local void *t_sa2_queue = nullptr;
+static thread_local bool t_sa2_d3d11 = false;       // LR258 (SA7): the D3D11 producer announces this one, not the Present hook
+// LR258 (SA7): written by the bridge thread (the governor), read by the game's and the present thread.
+static std::atomic<int> g_sa7_level{ 0 }, g_sa7_mode{ -1 }, g_sa7_state{ 0 };
+static std::atomic<bool> g_sa7_reset{ true }, g_sa7_on{ false };
+static std::atomic<unsigned long long> g_sa7_gap_n{ 0 }, g_sa7_gap_us{ 0 }, g_sa7_gap_us2{ 0 }, g_sa7_calm_n{ 0 }, g_sa7_calm_us{ 0 }, g_sa7_calm_us2{ 0 }, g_sa7_push_n{ 0 }, g_sa7_push_us{ 0 };
+static std::atomic<unsigned long long> g_sa7_load_n{ 0 }, g_sa7_load_x10{ 0 };
+static int sa_level();
+static void sa7_shown();
+// LR260 (HG1): HistoryGate. The gate runs on the game's thread; each sealed frame's stamp is kept by frame number
+// (frame << 32 | stamp), deeper than any backlog the ring allows.
+static std::atomic<int> g_hg_mode{ -1 };
+static std::atomic<unsigned long long> g_hg_ring[64];
+static std::atomic<unsigned> g_hg_now{ 0 };
+static bool sa7_tuning();   // auto-tune or a benchmark sweep changes settings right now
+static std::atomic<void*> g_tf_game_queue{nullptr};   // TF1: the game's own queue, for the frame cap
+static void sa2_missed();
 static std::atomic<unsigned long long> g_ps2_cap_n{0}, g_ps2_cap_wait_us{0}, g_ps2_cap_wait_max_us{0};
 static std::atomic<unsigned long long> g_ps2_cap_tight{0}, g_ps2_cap_late{0}, g_ps2_cap_work_max_us{0};
 static std::atomic<unsigned long long> g_ne_t0{0};
@@ -1098,6 +1135,7 @@ static void sc_cover_sync(bool force_log)
 static std::atomic<bool> g_bw_on{false};      // acting as the top picture (styled, same monitor)
 static std::atomic<bool> g_bw_console{false}; // the game's ReShade overlay is open (BT2)
 static std::atomic<bool> g_rc2{false};        // RC2: the game's picture no longer matches the stream's size
+static std::atomic<bool> g_so_stopped{false}; // LR255 (SE1): the neural stream stopped for this session - its picture goes away for good
 static std::atomic<bool> g_bw_peek{false};    // CTRL+ALT+F6
 static std::atomic<bool> g_bw_panel{false};   // BT5: the ReShade panel is open on the picture's own runtime
 static std::atomic<bool> g_bw_top_pub{false}; // g_bw_top for other threads
@@ -1535,6 +1573,50 @@ static bool hide_pointer_cfg()
 // on the picture if it is opened meanwhile.
 static std::atomic<bool> g_rc3_hidden{false};
 bool picture_hidden_for_resize() { return g_rc3_hidden.load(std::memory_order_relaxed); }
+
+// LR255 (SE1): every stop said "the game's own frames return", but only the skipping of the game's Presents
+// ended: the last picture stayed on top of them. Bridge thread, ~10x a second; what to do is decided in stop_policy.hpp.
+// LR256 (SE2): in both modes, and from here only. With DcompOverlay=1 the picture is a visual on the GAME's window, and
+// its removal hung on the game's present handler, which asks for the panel on the picture (PanelOverPicture=1) first.
+static bool dcomp_set_rooted(bool want, const char *why);
+static bool so_sync()
+{
+    const bool stopped = g_so_stopped.load(std::memory_order_relaxed);
+    if (!stopped) return false;
+    static mgpu::stop_policy::view v;
+    const bool overlay = dcomp_overlay_mode();
+    switch (v.next(stopped, overlay, g_dcomp_rooted_fwd(), g_bw_panel.load(), GetTickCount64()))
+    {
+    case mgpu::stop_policy::act::take_visual:
+    {
+        static ULONGLONG retry = 0;           // after a refusal by DirectComposition: once a second (it logs each one)
+        const ULONGLONG now = GetTickCount64();
+        if (now < retry) break;
+        if (dcomp_set_rooted(false, "the neural stream stopped")) retry = now + 1000;   // hides the cover too; true = still on the screen
+        break;
+    }
+    case mgpu::stop_policy::act::hide_window:
+    {
+        // An open panel is closed first by the game's thread (dllmain: it owns that state); after a second it is not waited for.
+        if (g_bw_panel.load()) bw_set_panel(false);
+        HWND w = nullptr;
+        { auto &S = st(); std::lock_guard<std::mutex> lk(S.cs); w = S.hwnd; }
+        if (w != nullptr && IsWindow(w))
+        {
+            SetWindowPos(w, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            ShowWindow(w, SW_HIDE);
+        }
+        g_bw_top = false; g_bw_top_pub.store(false);
+        g_bw_on.store(false);                     // Home opens the panel in the game's own window from here
+        mgpu::cursormap::tick(false);             // the pointer is the desktop's again
+        g_rc3_hidden.store(true, std::memory_order_relaxed);
+        mgpu::diag::info("[MGPU][SE1] the picture's window is hidden.");
+        break;
+    }
+    default: break;
+    }
+    return true;
+}
 
 static void bw_sync()
 {
@@ -2200,6 +2282,7 @@ static void gb_report(double dt, double real_fps, double shown_fps)
 
 static void perf_present(unsigned long long evals, unsigned long long gens)
 {
+    if (g_sa7_on.load(std::memory_order_relaxed)) sa7_shown();   // LR258: only while SendSooner measures in a D3D11 game
     if (!g_pf_on.load(std::memory_order_relaxed))
     {
         std::lock_guard<std::mutex> lk(g_pf_mx);
@@ -2350,6 +2433,8 @@ static bool dcomp_set_rooted(bool want, const char *why)
 {
     if (g_dcomp_target == nullptr || g_dcomp_visual == nullptr || g_dcomp_device == nullptr)
         return false;
+    // LR256 (SE2): the one way onto the screen, so the one place that has to say no after a stop.
+    if (want && !mgpu::stop_policy::may_show(want, g_so_stopped.load(std::memory_order_relaxed))) return g_dcomp_rooted;
     if (want == g_dcomp_rooted)
         return g_dcomp_rooted;
 
@@ -2404,6 +2489,11 @@ void dcomp_root_on_first_neural_frame()
 // header at the top of this file for what was tried instead.
 void dcomp_set_visible(bool on)
 {
+    if (on && g_so_stopped.load(std::memory_order_relaxed))   // LR255 (SE1): nothing to show any more
+    {
+        if (g_sc_cover != nullptr) { g_sc_console.store(false); g_sc_sync_req.store(true); }   // LR256: SC9's magnifier still ends with the console
+        return;
+    }
     // R241a. Before the first neural frame there is nothing of ours worth
     // covering the game with: an overlay-closed before the arm rooted the
     // present chain's stale content over the game (Rise, the 'stuck logo
@@ -2426,6 +2516,7 @@ void dcomp_set_visible(bool on)
 // V52. CTRL+ALT+F6. Returns whether the bridge is on screen AFTER the call.
 bool dcomp_peek_toggle()
 {
+    if (g_so_stopped.load(std::memory_order_relaxed)) return false;   // LR255 (SE1)
     if (g_bw_on.load()) return bw_peek_toggle();   // BT1: the bridge window is the picture on top
     if (g_dcomp_target == nullptr || g_dcomp_visual == nullptr || g_dcomp_device == nullptr)
         return true;   // not composing: nothing is covering the overlay anyway
@@ -3750,7 +3841,7 @@ bool present_frame(float r, float g, float b)
                                 std::llabs((long long)nw * bh - (long long)nh * bw) * 100ll <= (long long)nh * bw;
             mgpu::framewarp::set_depth(kshape ? kd : nullptr, kw, kh);
             const unsigned long long fw_content = (t_fg_src != nullptr) ? t_fg_content
-                                                                         : g_lat_cap_qpc.load(std::memory_order_relaxed);
+                                                                         : g_bm_cap_qpc.load(std::memory_order_relaxed);   // LR252 (FW6)
             const float fw_fov = g_fw_fov.load(std::memory_order_relaxed);
             if (mgpu::framewarp::hud_still())
             {
@@ -3892,7 +3983,7 @@ bool present_frame(float r, float g, float b)
             // KG1: set_depth was called above, before the HUD-still / NVIDIA step.
             (void)mgpu::framewarp::apply(dev, cl, backbuffer[index], bw, bh, bbfmt,
                                          (t_fg_src != nullptr) ? t_fg_content
-                                                               : g_lat_cap_qpc.load(std::memory_order_relaxed),
+                                                               : g_bm_cap_qpc.load(std::memory_order_relaxed),   // LR252 (FW6)
                                          g_fw_fov.load(std::memory_order_relaxed));
         }
 
@@ -3910,7 +4001,7 @@ bool present_frame(float r, float g, float b)
         mgpu::capture::on_present_copy(dev, cl, backbuffer[index], bw, bh, bbfmt, t_fg_is_gen,
                                        t_fg_is_gen ? 0ull
                                                    : ((t_fg_src != nullptr) ? t_fg_cap
-                                                                            : g_lat_cap_qpc.load(std::memory_order_relaxed)));
+                                                                            : g_bm_cap_qpc.load(std::memory_order_relaxed)));   // LR251 (BM7)
 
         // Return to RENDER_TARGET so the seam (when split) and the FPS HUD are
         // painted into the SAME backbuffer that DirectComposition presents.
@@ -10997,6 +11088,7 @@ namespace
         // PRESENTER - see the note in stream_poll.
         // (LR156-psc5-ring7, a test-only tag, had 7 here: RoboCop's 6-frame stumble - ring or timing?)
         static const unsigned RING = 6; // logical depth: never expanded by ARSM
+        static_assert(RING == mgpu::flight::PLACES, "LR250: the flight recorder names the logical place from the frame number");
         static const unsigned PHYSICAL_MAX = mgpu::adaptive_ring::capacity;
         unsigned physical_slots = RING;
         unsigned long long res_key = 0; unsigned res_slots = 0;   // RV1: the slot count decided for this ring size
@@ -11810,7 +11902,7 @@ namespace
         // BM1: the seal's hand-over time (qpc_submit) of the frame being consumed.
         unsigned long long cur_cap_qpc = 0;
         unsigned long long cur_seen_qpc = 0;   // LR156-psc2 (PS2): seen_fence_at for that frame
-        int cur_slot = -1;                     // LR156-psc3 (PS2): its ring slot, (frame_index - 1) % RING as written
+        int cur_slot = -1;                     // LR156-psc3 (PS2): its ring slot - LR250: the PHYSICAL one it was read from
         int ts_slot_was = -1;                  // LR156-psc6 (PS3): the slot of the list whose timestamps are read next
         unsigned long long cur_fi = 0;         // the last validated seal frame
         unsigned long long ps_ne_f = 0;        // LR164: actual frame for the recorded-job diagnostics
@@ -11964,8 +12056,15 @@ namespace
         UINT width = 0, height = 0;
         DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 
-        unsigned signal_at = 0;            // ini SignalAt: 0 effects, 1 present
+        unsigned signal_at = 0;            // ini SignalAt: 0 effects, 1 present; 2 = SendSooner (LR247, SA2)
         unsigned sa_errors = 0;            // SA1: seal faults seen while SignalAt=1
+        int sa_ui = 0;                     // LR258: SendSooner as last seen by the game's thread
+        unsigned sa_rec_mode = 0;          // LR250 (SA4): signal_at when the newest frame was recorded
+        mgpu::send_sooner::way_log sa_way; // LR250 (SA4): how each frame was really announced
+        mgpu::seal_check::run sc_run;      // LR250 (SK1): shown frames refused in a row
+        mgpu::seal_check::tally sc_tally;  // LR253: every refusal, by reason
+        mgpu::scene_time::stamp_log cap_log;   // LR253 (FT1): each frame's hand-over time, from the game's side
+        unsigned long long fg_rec_f = 0;   // LR253 (FT1): the frame frame generation is being recorded for
         unsigned present_vsync = 1;        // ini PresentVsync: 1 = Present(1,0)
         unsigned sr_snippet = 1;           // ini SRSnippet: 1 driver, 0 game's
 
@@ -11982,6 +12081,9 @@ namespace
         // untouched. A change that moves R - SRScale, SRMvLowRes - is a bigger
         // teardown and stays in the ini for now (roadmap D1).
         unsigned sr_rebuild_req = 0;
+        mgpu::gpusafe::hold_watch so_watch;    // LR255 (SE1): how long the last neural list has been unfinished
+        mgpu::gpusafe::rebuild_gate sr_gate;   // LR254 (RB1): a rebuild waits for the queues to go idle
+        bool sr_kept = false;                  // LR254 (RB2): its first list may still run - everything of it is kept until the teardown
         int      sr_req_quality = -1;      // -1 = leave as is
         int      sr_req_preset  = -1;
         int      sr_req_scale   = -1;      // V28: R as a % of display, -1 = leave
@@ -12027,7 +12129,7 @@ namespace
         // spend more time rebuilding than rendering.
         static const unsigned AUTO_LADDER[5];
         static const unsigned AUTO_RUNGS = 5;
-        int      sr_rebuild_last_ok = -1;  // -1 none yet, 0 failed, 1 ok
+        int      sr_rebuild_last_ok = -1;  // -1 none yet, 0 failed, 1 ok, 2 not applied (LR254: the old one runs on), 3 the card is gone (LR255)
         // Which snippet ACTUALLY answered, as opposed to which one was asked
         // for. sr_snippet is the request; this is the outcome, and the panel
         // must show the outcome - a user whose driver copy was not found needs
@@ -12505,7 +12607,8 @@ namespace
         // These are the only things stream_mvec_copy shared with the consumer.
         // Made atomic, they need no lock at all, and the small mutex below is
         // left with exactly one job.
-        std::atomic<unsigned char> mvec_slot_valid[PHYSICAL_MAX] = {};
+        // LR264 (LM1): the frame number, not a yes - see lane_mark.hpp.
+        mgpu::lane_mark::lane<PHYSICAL_MAX> mvec_mark;
         // FIX5. The frame whose vectors each slot holds, decided when the seal
         // is written (0 = none). mvec_slot_valid is ARMED AT ZERO for the next
         // frame one frame before the slot is rewritten, so a consumer that is
@@ -12517,7 +12620,7 @@ namespace
         // vectors are in this slot".
         std::atomic<unsigned long long> mvec_slot_frame[PHYSICAL_MAX] = {};
         // HL1: the same pair for the HUD-less region.
-        std::atomic<unsigned char> hud_slot_valid[PHYSICAL_MAX] = {};
+        mgpu::lane_mark::lane<PHYSICAL_MAX> hud_mark;   // LR264 (LM1)
         std::atomic<unsigned long long> hud_slot_frame[PHYSICAL_MAX] = {};
         // HLD2: which game texture each slot's HUD-less copy came from, carried
         // to the menu check so a mismatch names its source.
@@ -12661,7 +12764,10 @@ namespace
         //
         // LOCK ORDER, and it is never violated: cs first, then mvec_cs. Only
         // stream_release takes both.
-        std::mutex mvec_cs;
+        // LR262 (CG1): shared by the two copies (vectors, HUD-less scene), taken alone by whoever frees or remaps what they
+        // write (copy_gate.hpp). mvec_one: one VECTOR copy at a time - it keeps books of its own.
+        mgpu::copy_gate::gate mvec_cs;
+        std::mutex mvec_one;
         std::atomic<bool> mvec_live{false};
         std::atomic<unsigned long long> produced_a{0};
 
@@ -12984,6 +13090,21 @@ namespace
         s.mvec_live.store(false,std::memory_order_release);
         s.hud_live.store(false,std::memory_order_release);
         mgpu::gamepresent::stop_session(why);
+    }
+    // LR255 (SE1): the neural queue's Signal after a list was sent. The number goes up either way - it is what says
+    // "not finished" to every guard on the allocator, and the teardown's own trailing Signal goes past it. If the
+    // Signal failed it can never be reached, so the stream stops here instead of waiting for it for good.
+    static HRESULT nq_signal(stream_state &s,const char *what)
+    {
+        ++s.nf_value;
+        const HRESULT h=s.nq->Signal(s.nf,s.nf_value);
+        if(FAILED(h)){
+            char l[300];snprintf(l,sizeof l,"[MGPU][SE1] the neural queue's Signal after %s FAILED (0x%08X, device removed reason 0x%08X): its end cannot be seen.",
+                what,(unsigned)h,(unsigned)(s.ndev_b?s.ndev_b->GetDeviceRemovedReason():S_OK));
+            mgpu::diag::error(l);
+            halt_ring_stream(s,"the neural card could not confirm its work");
+        }
+        return h;
     }
     static void note_g0_record(stream_state &s,unsigned long long f)
     {
@@ -14080,6 +14201,17 @@ namespace
     // to mgpu.ini - the line there stays the user's - so the log says to change it.
     void signal_at_guard(stream_state &s)
     {
+        if (s.signal_at == mgpu::send_sooner::AT_SUBMITTED)   // LR247 (SA2)
+        {
+            if (++s.sa_errors < 3u) return;
+            s.signal_at = 0u;
+            g_sa2_mode.store(0, std::memory_order_relaxed); g_sa2_bad.store(true, std::memory_order_relaxed);
+            g_sa7_level.store(0, std::memory_order_relaxed); g_sa7_reset.store(true, std::memory_order_relaxed);   // LR258: and no push either
+            mgpu::diag::error("[MGPU][SA2] SendSooner SWITCHED OFF for this session: the transfer checks caught 3 frames announced before "
+                              "their copy had landed (SEAL faults). Frames are announced with the next one again, as before LR247. Please "
+                              "send this log; set SendSooner=0 so the next launch does not start with it.");
+            return;
+        }
         if (s.signal_at != 1u) return;
         if (++s.sa_errors < 3u) return;
         s.signal_at = 0u;
@@ -17645,17 +17777,20 @@ static bool fsr_record(stream_state &s, ID3D12GraphicsCommandList *cl, unsigned 
     const uint64_t next_fid = s.fsr_frame_id + 1ull;
     const bool contiguous = s.fsr_made != 0 && next_fid == s.fsr_last_fid + 1ull;
     bool dt_valid = false;
-    const float dt_ms = mgpu::fsr_chain::frame_dt_ms(contiguous ? s.fsr_prev_cap : 0ull, s.cur_cap_qpc,
+    // LR253 (FT1): this frame's own stamp, by its number. cur_cap_qpc is the last seal READ, which while a frame is
+    // recorded is an earlier frame's: AMD was given the interval before the one it fills.
+    const unsigned long long own_cap = s.cap_log.of(s.fg_rec_f);
+    const float dt_ms = mgpu::fsr_chain::frame_dt_ms(contiguous ? s.fsr_prev_cap : 0ull, own_cap,
                                                     (uint64_t)fq.QuadPart, s.fsr_dt_ms, &dt_valid);
     // AC4: every reuse of the last good value is counted, by cause (fsr_chain.hpp).
-    switch (mgpu::fsr_chain::classify_dt(contiguous, s.fsr_prev_cap, s.cur_cap_qpc, dt_valid))
+    switch (mgpu::fsr_chain::classify_dt(contiguous, s.fsr_prev_cap, own_cap, dt_valid))
     {
     case mgpu::fsr_chain::dt_reuse::sequence_break:   ++s.fsr_dt_breaks;  break;
     case mgpu::fsr_chain::dt_reuse::missing_stamp:    ++s.fsr_dt_missing; break;
     case mgpu::fsr_chain::dt_reuse::invalid_interval: ++s.fsr_dt_invalid; break;
     case mgpu::fsr_chain::dt_reuse::none:             break;
     }
-    s.fsr_prev_cap = s.cur_cap_qpc;
+    s.fsr_prev_cap = own_cap;
     s.fsr_dt_ms = dt_ms;
 
     const uint64_t fid = ++s.fsr_frame_id;
@@ -17969,7 +18104,7 @@ static bool g0_stage_release(stream_state &s, bool game_q_done)
         // up from the end), then the fence is read - and, with the drain on,
         // waited for (2 s, bounded, as before). The verdict is used at the end.
         {
-            std::lock_guard<std::mutex> mlk(s.mvec_cs);
+            std::lock_guard<mgpu::copy_gate::gate> mlk(s.mvec_cs);
             s.mvec_live.store(false, std::memory_order_release);
             s.hud_live.store(false, std::memory_order_release);   // HL1
         }
@@ -18344,7 +18479,7 @@ static bool g0_stage_release(stream_state &s, bool game_q_done)
         // Clearing the flag under mvec_cs means any copy already inside the
         // lock finishes, and none starts afterwards.
         {
-            std::lock_guard<std::mutex> mlk(s.mvec_cs);
+            std::lock_guard<mgpu::copy_gate::gate> mlk(s.mvec_cs);
             s.mvec_live.store(false, std::memory_order_release);
             s.hud_live.store(false, std::memory_order_release);   // HL1
         }
@@ -20141,6 +20276,7 @@ namespace
                           bool hud)
     {
         ID3D12Resource *cur = s.nr_final;
+        s.fg_rec_f = f;   // LR253 (FT1)
         if (cur == nullptr || cl == nullptr) { fd2_count(FD2_EARLY); return false; }
         if (!s.fg_built)
         {
@@ -20475,6 +20611,7 @@ namespace
         char line[1200];
         s.sr_ready = false;
         if (g_ngx_stuck.load(std::memory_order_acquire)) return false;   // NI2
+        if (s.sr_kept) return false;   // LR254 (RB2)
 
         if (s.mvec_w == 0u || s.mvec_h == 0u)
         {
@@ -21139,25 +21276,39 @@ namespace
                                           s.sr_params, &s.sr_handle);
 
         sh = s.nl->Close();
-        if (SUCCEEDED(sh))
+        const bool sr_sent = SUCCEEDED(sh);   // LR254 (RB2): from here the GPU may use the feature
+        bool sr_signalled = false, sr_done = false;
+        if (sr_sent)
         {
             ID3D12CommandList *const sls[1] = { s.nl };
             s.nq->ExecuteCommandLists(1, sls);
-            ++s.nf_value;
-            sh = s.nq->Signal(s.nf, s.nf_value);
-            if (SUCCEEDED(sh))
-            {
-                s.nf->SetEventOnCompletion(s.nf_value, s.nev);
-                if (WaitForSingleObject(s.nev, 20000) != WAIT_OBJECT_0) sh = E_FAIL;
-            }
+            sh = nq_signal(s, "Super Resolution's first list");   // LR255 (SE1): a failure stops the stream
+            sr_signalled = SUCCEEDED(sh);
+            if (sr_signalled) sr_done = fence_wait_ev(s.nf, s.nf_value, s.nev, 20000) == WAIT_OBJECT_0;   // LR253 (FW7)
         }
-        if (FAILED(sh))
+        const mgpu::gpusafe::first_list sr_end = mgpu::gpusafe::first_list_end(sr_sent, sr_signalled, sr_done);
+        if (sr_end != mgpu::gpusafe::first_list::finished)
         {
-            mgpu::diag::error("[MGPU][C2-SR] the CreateFeature list did not execute. The "
-                              "feature handle is not safe to use, so SRUpscale is off for "
-                              "this run rather than left armed on unexecuted init work.");
-            if (s.sr_handle != nullptr && s.sr_release != nullptr)
-            { (void)s.sr_release(s.sr_handle); s.sr_handle = nullptr; }
+            if (mgpu::gpusafe::may_release_now(sr_end))
+            {
+                mgpu::diag::error("[MGPU][C2-SR] the CreateFeature list could not be closed and was never sent. The "
+                                  "feature handle is not safe to use, so SRUpscale is off for "
+                                  "this run rather than left armed on unexecuted init work.");
+                if (s.sr_handle != nullptr && s.sr_release != nullptr)
+                { (void)s.sr_release(s.sr_handle); s.sr_handle = nullptr; }
+            }
+            else
+            {
+                // Not released: stream_release drains the queue with a trailing signal and then frees or keeps it
+                // with the rest. No list is recorded before the fence passes (REV6).
+                s.sr_kept = true;
+                snprintf(line, sizeof line,
+                         "[MGPU][C2-SR] the CreateFeature list was sent, but %s (device removed reason 0x%08X). It may still be "
+                         "running, so the feature and its textures are KEPT until the stream ends. SRUpscale is off for this run.",
+                         sr_signalled ? "it was not seen to finish within 20 s" : "its Signal failed",
+                         (unsigned)(s.ndev_b != nullptr ? s.ndev_b->GetDeviceRemovedReason() : S_OK));
+                mgpu::diag::error(line);
+            }
             return false;
         }
         snprintf(line, sizeof line,
@@ -22003,12 +22154,10 @@ namespace
                              "its fence");
             ID3D12CommandList *const ls[1] = { s.nl };
             s.nq->ExecuteCommandLists(1, ls);
-            ++s.nf_value;
-            ch = s.nq->Signal(s.nf, s.nf_value);
+            ch = nq_signal(s, "neural rendering's first list");   // LR255 (SE1)
             if (SUCCEEDED(ch))
             {
-                s.nf->SetEventOnCompletion(s.nf_value, s.nev);
-                if (WaitForSingleObject(s.nev, 20000) != WAIT_OBJECT_0) ch = E_FAIL;
+                if (fence_wait_ev(s.nf, s.nf_value, s.nev, 20000) != WAIT_OBJECT_0) ch = E_FAIL;   // LR253 (FW7)
             }
         }
         bool all = (SUCCEEDED(ch) && r == NVSDK_NGX_Result_Success);
@@ -22758,7 +22907,7 @@ bool stream_present_gate(unsigned long timeout_ms)
     LONGLONG t1 = t0, t2 = t0, t3 = t0;
     DWORD wr = 0;
     bool took_wait = false;
-    bool ret = false;
+    bool ret = false, halted = false;
 
     {
         std::lock_guard<std::mutex> lk(s.cs);
@@ -22788,12 +22937,15 @@ bool stream_present_gate(unsigned long timeout_ms)
             ++s.gate_presents;
             ret = true;
         }
+        else if (s.hc_halt)
+            halted = true;   // LR255 (SE1): nothing is consumed any more; that fence has long passed and would not wait
         else
         {
             f = s.nfence; want = (UINT64)(s.consumed + 1); ev = s.gate_ev;
             ++s.gate_idle;
         }
     }
+    if (halted) { Sleep(10); return false; }
 
     // R167. EVERYTHING BELOW RUNS WITH s.cs RELEASED, including every diag
     // call. The two early returns above now fall through to here rather than
@@ -24556,6 +24708,12 @@ static void nvml_thread(void *)
         if (!hc && !hp && !hu) return;
         std::lock_guard<std::mutex> lk(g_nvx_mx);
         if (hu && i == 1) g_nvx_util_in.store((int)u.gpu, std::memory_order_relaxed);
+        if (hu && i == 0 && g_sa7_on.load(std::memory_order_relaxed))   // LR258 (SA7): the render card's load; busy at half the clock is half the work
+        {
+            const double w = hc && hm && cm > 0 ? (double)u.gpu * (double)c / (double)cm : (double)u.gpu;
+            g_sa7_load_x10.fetch_add((unsigned long long)(w * 10.0 + 0.5), std::memory_order_relaxed);
+            g_sa7_load_n.fetch_add(1, std::memory_order_relaxed);
+        }
         nvx_acc *const tg[2] = { &g_nvx[i], i == 1 ? &g_nvx_bs : nullptr };   // BM3: the sweep's copy
         for (nvx_acc *ap : tg)
         {
@@ -24962,6 +25120,16 @@ void rc2_source(bool differs, const char *why)
 // dcomp_set_visible already runs on). The picture-on-top window steps aside by
 // itself (bw: aside); the DirectComposition overlay and the scaler cover are
 // unrooted / hidden here, and put back when the size matches again.
+// LR255 (SE1): once the stream has stopped, so_sync takes the picture away for good (bridge thread).
+bool ui_stream_stopped() { return g_so_stopped.load(std::memory_order_relaxed); }
+void picture_stop(const char *why)
+{
+    if (g_so_stopped.exchange(true)) return;
+    char l[420];
+    snprintf(l, sizeof l, "[MGPU][SE1] the second card's picture has STOPPED for this session: %s. It is taken off the screen and the "
+             "game shows its own frames. Restart the game to start it again.", why != nullptr ? why : "");
+    mgpu::diag::error(l);
+}
 void rc2_poll()
 {
     static bool was = false;
@@ -26114,7 +26282,8 @@ static void fg_wait_until(const LARGE_INTEGER &t0, double ms)
     Sleep((DWORD)wait_ms);
 }
 
-static unsigned long long s_fw_prev_cap = 0;   // FW1: the previous real frame's hand-over time (present thread)
+static unsigned long long s_fw_prev_cap = 0;   // FW1: the previous real frame's hand-over time (present thread) - the even clock's, one frame old
+static unsigned long long s_fw_prev_own = 0;   // LR252 (FW6): the previous real frame's OWN hand-over time, from its seal
 
 // LR125 (FP1): present thread only. See fg_first.hpp.
 static mgpu::fg_first::est s_fp1;
@@ -27867,7 +28036,7 @@ static void ps2_note(unsigned long long cap, unsigned long long seen, long long 
              "%u, the transfer %u, the neural stage %u, mixed %u | REPEATS: hand-off gaps most alike every %u groups "
              "(r %.2f; 1 = exactly); at that spacing the game gaps r %.2f, transfer r %.2f, neural stage r %.2f | CAP "
              "(game thread): %llu frame(s), waited %.2f ms on average (longest %.2f), under 1 ms to spare or behind %llu, "
-             "a whole step late (re-anchored) %llu, the game's own longest frame %.1f ms. | BY RING SLOT (psc3; one slot "
+             "a whole step late (re-anchored) %llu, the game's own longest frame %.1f ms. | BY PHYSICAL RING SLOT (psc3; one slot "
              "always late = that slot is slower, lateness spread over them = load or timing; times in ms; psc4 splits the "
              "neural stage: wait = the bridge busy before starting the frame, record = building its neural job, GPU + "
              "frame gen = from then to the hand-off): %s.",
@@ -27879,7 +28048,7 @@ static void ps2_note(unsigned long long cap, unsigned long long seen, long long 
     {   // LR156-psc6 (PS3): the neural card's steps per slot
         char p3[1600];
         int w3 = snprintf(p3, sizeof p3,
-                          "[MGPU][PS3] the neural card's own time per job, by ring slot, last 30 s (GPU timestamps, ms; "
+                          "[MGPU][PS3] the neural card's own time per job, by physical ring slot, last 30 s (GPU timestamps, ms; "
                           "unpack = reading the frame out of its slot of the hand-over memory, so a slot whose memory is "
                           "slower shows there; after NR includes frame generation):");
         for (int k = 0; k < PS3_SLOTS && w3 > 0 && (size_t)w3 < sizeof p3; ++k)
@@ -28436,9 +28605,11 @@ static void cu1_hold(fg_job &job, unsigned ng)
     if (on != 1 && on != 2) return;
     LARGE_INTEGER fq{};
     QueryPerformanceFrequency(&fq);
-    if (fq.QuadPart <= 0 || job.cap_qpc == 0ull || job.t0.QuadPart <= 0) { s_cu_have = false; return; }
+    if (fq.QuadPart <= 0 || job.ps_cap == 0ull || job.t0.QuadPart <= 0) { s_cu_have = false; return; }
     const double qms = (double)fq.QuadPart / 1000.0;
-    const unsigned long long cap = job.cap_qpc;
+    // LR252 (CU3): this group's own release. It was the frame before's, so the hand-off delay it follows
+    // held one of the game's gaps, and an uneven gap put the slot up to that much too early or late.
+    const unsigned long long cap = job.ps_cap;
     const double d = (double)job.t0.QuadPart - (double)cap;   // this group's hand-off delay
     ++s_cu_groups;
     if (!s_cu_have || ng != s_cu_ng || cap <= s_cu_prev_cap || cap - s_cu_prev_cap > (unsigned long long)fq.QuadPart / 5ull ||
@@ -28562,6 +28733,7 @@ struct fd_stats
     unsigned severe = 0;              // LR241: stalls of 200 ms or more - they were in no count before
     double severe_max = 0.0;
     unsigned long long fl_frame = 0;  // LR241 (FL1): the frame number of the pair being shown
+    int fl_slot = -1;                 // LR250: ... and the physical slot it came through
 };
 static fd_stats g_fd;
 // DR5: running totals the resolution controller reads from its own thread -
@@ -28582,7 +28754,7 @@ static void fd_pair(double wait_ms, const fg_job &job)
     const long long now = fd_qpc();
     g_fd.first = true;
     g_fd.wait_ms = wait_ms;
-    g_fd.fl_frame = job.fl_frame;
+    g_fd.fl_frame = job.fl_frame; g_fd.fl_slot = job.ps_slot;
     if (mgpu::flight::on())   // LR241 (FL1)
         mgpu::flight::note1(mgpu::flight::P_PICK, job.fl_frame, job.ps_slot, 0.0, wait_ms,
                             job.fl_hand != 0 ? fd_ms(now, job.fl_hand) : 0.0, (double)fl_job_gen(job));
@@ -28640,7 +28812,7 @@ static void fd_shown(long long t0)
     }
     if (mgpu::flight::on())   // LR241 (FL1): this shown frame, part by part
     {
-        mgpu::flight::event ev = mgpu::flight::make(mgpu::flight::P_SHOW, g_fd.fl_frame);
+        mgpu::flight::event ev = mgpu::flight::make(mgpu::flight::P_SHOW, g_fd.fl_frame, g_fd.fl_slot);
         ev.qpc = now;
         const double whole = fd_ms(now, t0);
         const double rec = whole - t_pf_lock_ms - t_pf_lat_ms - t_pf_slot_ms - t_pf_sub_ms - t_pf_call_ms;
@@ -28731,7 +28903,7 @@ static void fd_report()
     const fd_stats cur = g_fd;
     g_fd = fd_stats{};
     g_fd.last_present = lp; g_fd.last_arrive = la;
-    g_fd.fl_frame = cur.fl_frame;   // LR241
+    g_fd.fl_frame = cur.fl_frame; g_fd.fl_slot = cur.fl_slot;   // LR241
     // LR242: the report runs between taking a pair and showing it, so what fd_pair noted about that pair has to
     // outlive the reset. Without step_ms its first frame was judged against the FGDynTarget gap: with frame
     // generation off, one false hitch every 10 s.
@@ -28761,7 +28933,7 @@ struct fl_wait
         if (t0 == 0) return;
         const long long now = mgpu::flight::qpc();
         const double ask = mgpu::flight::to_ms(target - t0);
-        mgpu::flight::note1(mgpu::flight::P_WAKE, g_fd.fl_frame, -1, 0.0, ask > 0.0 ? ask : 0.0,
+        mgpu::flight::note1(mgpu::flight::P_WAKE, g_fd.fl_frame, g_fd.fl_slot, 0.0, ask > 0.0 ? ask : 0.0,
                             mgpu::flight::to_ms(now - target), ask < 0.0 ? -ask : 0.0);
         mgpu::flight::show_state(mgpu::flight::PS_PRESENT);
     }
@@ -29038,6 +29210,7 @@ static void fg_present_thread_main()
         {
             LARGE_INTEGER fq{}; QueryPerformanceFrequency(&fq);
             const unsigned long long span = job.cap_qpc - s_fw_prev_cap;
+            const unsigned long long fw_way = mgpu::scene_time::span(job.ps_cap, s_fw_prev_own, (unsigned long long)fq.QuadPart / 5ull);   // LR252 (FW6)
             const int target = dyn_target_now();
             if (fq.QuadPart > 0 && span < (unsigned long long)fq.QuadPart / 5ull && target > 0)
             {
@@ -29063,8 +29236,9 @@ static void fg_present_thread_main()
                         t_fg_src = fr[j];
                         t_fg_rest = real ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                         t_fg_is_gen = !real;
-                        t_fg_cap = real ? job.cap_qpc : 0ull;
-                        t_fg_content = real ? job.cap_qpc : (unsigned long long)c[j];   // FW1: the scene time of this frame
+                        t_fg_cap = real ? job.ps_cap : 0ull;   // LR251 (BM7): this frame's own, from its seal (0 = not known, not counted)
+                        // FW1: the scene time of this frame. LR252 (FW6): its own; c[] stays the clock's.
+                        t_fg_content = mgpu::scene_time::at(job.ps_cap, fw_way, real ? 1.0 : 1.0 - ((double)job.cap_qpc - c[j]) / (double)span);
                         const long long fd_t0 = fd_qpc();   // FD1
                         const bool pok = present_frame(job.r, job.g, job.b);
                         cad_due_clear();   // LR153 (CAD1)
@@ -29083,6 +29257,7 @@ static void fg_present_thread_main()
                         return pok;
                     });
                 s_fw_prev_cap = job.cap_qpc;   // FW1
+                if (job.ps_cap != 0ull) s_fw_prev_own = job.ps_cap;   // LR252 (FW6)
                 clock_done = true;
             }
         }
@@ -29125,12 +29300,12 @@ static void fg_present_thread_main()
             }
             // FW1: in-between frame i shows the scene at prev + (i+1)/(ng+1) of
             // the way from the previous real frame to this one.
-            const unsigned long long cap = job.cap_qpc;
+            // LR252 (FW6): both real frames by their own hand-over times.
+            const unsigned long long cap = job.ps_cap;
             unsigned long long span = 0;
-            if (cap != 0ull && s_fw_prev_cap != 0ull && cap > s_fw_prev_cap)
             {
                 LARGE_INTEGER fq{}; QueryPerformanceFrequency(&fq);
-                if (cap - s_fw_prev_cap < (unsigned long long)fq.QuadPart / 5ull) span = cap - s_fw_prev_cap;   // under 200 ms
+                span = mgpu::scene_time::span(cap, s_fw_prev_own, (unsigned long long)fq.QuadPart / 5ull);   // under 200 ms
             }
             if (ng != s_fp2_ng) { fp2_reset(); s_fp2_ng = ng; }   // LR126 (FP2): sums per multiplier
             // LR128 (FP5): measured (1) or measured and trimmed (2); a change, or another
@@ -29164,9 +29339,8 @@ static void fg_present_thread_main()
                 const long long fp2_a = fp2_qpc();   // LR126 (FP2)
                 t_fg_src = seq[i]; t_fg_rest = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                 t_fg_is_gen = true;
-                t_fg_content = (span == 0ull) ? cap
-                             : (job.frac[i] > 0.0f) ? cap - span + (unsigned long long)((double)span * (double)job.frac[i])   // DMF5
-                             : cap - span + span * (unsigned long long)(i + 1u) / (unsigned long long)(ng + 1u);
+                t_fg_content = mgpu::scene_time::at(cap, span, job.frac[i] > 0.0f ? (double)job.frac[i]                 // DMF5
+                                                                                  : (double)(i + 1u) / (double)(ng + 1u));
                 const long long fd_t0 = fd_qpc();   // FD1
                 t_pd_slot = i + 1u;                 // LR131 (PD1): in-between frame i+1
                 t_pd_t0 = job.t0.QuadPart; t_pd_plan = fp5_plan;   // LR137 (FP6): the plan, without the padding
@@ -29202,8 +29376,8 @@ static void fg_present_thread_main()
         if (!clock_done && ok && job.real != nullptr)
         {
             t_fg_src = job.real; t_fg_rest = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
-            t_fg_cap = job.cap_qpc;
-            t_fg_content = job.cap_qpc;   // FW1
+            t_fg_cap = job.ps_cap;   // LR251 (BM7)
+            t_fg_content = job.ps_cap;   // FW1; LR252 (FW6)
             const long long fd_t0 = fd_qpc();   // FD1
             const long long fp2_a = fp2_qpc();   // LR126 (FP2)
             t_pd_slot = (fp2_real_due >= 0.0) ? 0u : mgpu::pace_probe::NO_SLOT;   // LR131 (PD1): a group's real frame
@@ -29235,6 +29409,7 @@ static void fg_present_thread_main()
             t_fg_content = 0;
             t_fg_cap = 0;
             if (job.cap_qpc != 0ull) s_fw_prev_cap = job.cap_qpc;   // FW1
+            if (job.ps_cap != 0ull) s_fw_prev_own = job.ps_cap;     // LR252 (FW6)
             t_fg_src = nullptr;
             if (t_present_fv > fv) fv = t_present_fv;
         }
@@ -30268,6 +30443,14 @@ void stream_request()
             }
             s.signal_at    = (unsigned)ini_read_signal_at();
             s.sa_errors    = 0;   // SA1
+            s.sa_way.clear(); s.sa_rec_mode = 0; s.sc_run = {}; s.sc_tally = {}; s.cap_log.clear();   // LR250, LR253
+            s.sr_gate = {}; s.sr_kept = false; s.so_watch = {};   // LR254, LR255
+            g_sa7_reset.store(true, std::memory_order_relaxed); g_sa7_level.store(0, std::memory_order_relaxed);   // LR258 (SA7)
+            if (ui_send_sooner()) s.signal_at = sa_level() != 0 ? mgpu::send_sooner::AT_SUBMITTED : 0u;   // LR247 (SA2): over SignalAt
+            if (ui_send_sooner())
+                mgpu::diag::info("[MGPU][SA2] SendSooner=1 (experiment): each frame is announced to the neural card as soon as it is submitted, "
+                                 "instead of with the next frame. DirectX 12 games: at the game's own Present, needs GamePresentSkip. DirectX 11 "
+                                 "games: after 20 s of steady play, as SendSoonerDX11 says ([MGPU][SA7]).");
             s.present_vsync = (unsigned)ini_read_sr_int("PresentVsync", 1, 0, 1);
             s.sr_snippet    = (unsigned)ini_read_sr_int("SRSnippet", 1, 0, 1);
             s.rw_on         = (unsigned)ini_read_sr_int("RingWindow", 0, 0, 1);
@@ -30850,6 +31033,280 @@ static ID3D12Resource *g0_dst(stream_state &s)
     return (s.stage_on != 0u && s.gstage != nullptr) ? s.gstage : s.gxfer;
 }
 
+// ---- SA2 (LR247): SendSooner - see send_sooner.hpp ----
+int ui_send_sooner()
+{
+    int v = g_sa2_mode.load(std::memory_order_relaxed);
+    if (v < 0) { v = ui_ini_read("SendSooner", 0) == 1 ? 1 : 0; g_sa2_mode.store(v, std::memory_order_relaxed); }
+    return v;
+}
+void ui_set_send_sooner(int v)
+{
+    v = v == 1 ? 1 : 0;
+    if (g_sa2_mode.exchange(v) == v) return;
+    g_sa7_level.store(0, std::memory_order_relaxed); g_sa7_reset.store(true, std::memory_order_relaxed);   // LR258: a D3D11 game is measured again
+    if (v == 1) g_sa2_bad.store(false, std::memory_order_relaxed);   // LR249: the panel kept saying "Switched off" while it was on
+    (void)ui_ini_write("SendSooner", v);
+    mgpu::diag::info(v ? "[MGPU][SA2] SendSooner=1 from the panel: each frame is announced as soon as it is submitted."
+                       : "[MGPU][SA2] SendSooner=0 from the panel: each frame is announced with the next one, as before.");
+}
+const char *ui_send_sooner_state()
+{
+    if (g_sa2_bad.load(std::memory_order_relaxed)) return "Switched off: frames arrived damaged (see ReShade.log).";
+    if (ui_send_sooner() == 0) return "";
+    if (!g_game_d3d12.load(std::memory_order_acquire))   // LR258 (SA7)
+    {
+        static const char *const n[] = { "Waiting for 20 seconds of steady play (panel closed).", "Measuring. Keep playing with the panel closed.",
+            "Chosen: off - nothing was gained here (see ReShade.log).", "Chosen: sooner.", "Chosen: sooner + push.",
+            "On: sooner.", "On: sooner + push.", "Off: play was never steady enough to measure.",
+            "Checking again: comparing with off for about a minute." };
+        const int i = g_sa7_state.load(std::memory_order_relaxed);
+        return i >= 0 && i < 9 ? n[i] : "";
+    }
+    return g_sa2_nohook.load(std::memory_order_relaxed) ? "Not working here: the game's Present is not reached (GamePresentSkip)." : "";
+}
+// Both under the stream lock. LR250 (SA5): a real early announcement clears "Not working here" at once;
+// until now only the next missed one did, so the panel could show it for good while the option worked.
+static mgpu::send_sooner::hook_watch g_sa2_watch;
+static void sa2_succeeded()
+{
+    if (g_sa2_watch.missed == 0u && !g_sa2_watch.dead) return;
+    g_sa2_watch.success();
+    g_sa2_nohook.store(false, std::memory_order_relaxed);
+}
+static void sa2_missed()
+{
+    if (!g_sa2_watch.miss()) return;
+    g_sa2_nohook.store(true, std::memory_order_relaxed);
+    mgpu::diag::warn("[MGPU][SA2] SendSooner=1 does nothing here: 300 frames in a row were not announced at the game's own Present. It needs "
+                     "a DirectX 12 game and GamePresentSkip=2. Frames are announced with the next one, as without it.");
+}
+// Bridge thread, once per valid frame that arrived: hand-over to arrival, averaged for each way it was REALLY announced (LR250).
+static void sa2_arrived(double ms, mgpu::send_sooner::way how, long long now, long long freq)
+{
+    using mgpu::send_sooner::way;
+    static constexpr int W = (int)way::count;
+    static double sum[W] = {}, mx[W] = {}; static unsigned n[W] = {}; static long long t0 = 0; static bool used = false;
+    if (ms < 0.0 || ms > 500.0 || how >= way::count) return;
+    const int k = (int)how;
+    used = used || how == way::early || how == way::fallback;
+    sum[k] += ms; ++n[k]; if (ms > mx[k]) mx[k] = ms;
+    if (t0 == 0) { t0 = now; return; }
+    if (now - t0 < freq * 10) return;
+    t0 = now;
+    if (used || mgpu::flight::on())   // quiet unless the option was used
+        for (int i = 0; i < W; ++i)
+            if (n[i] >= 20u || (n[i] != 0u && i == (int)way::fallback))   // a few missed ones are worth seeing
+            {
+                char l[260];
+                snprintf(l, sizeof l, "[MGPU][SA2] last 10 s, %s: a frame reaches the neural card %.1f ms after the game hands it "
+                         "over (longest %.1f, %u frames).", mgpu::send_sooner::way_name((way)i), sum[i] / n[i], mx[i], n[i]);
+                mgpu::diag::info(l);
+            }
+    for (int i = 0; i < W; ++i) { sum[i] = mx[i] = 0.0; n[i] = 0; }
+}
+
+// ---- SA7 (LR258): SendSooner in D3D11 games - see sooner_governor.hpp ----
+bool ui_game_d3d11() { return !g_game_d3d12.load(std::memory_order_acquire) && mgpu::dx11producer::on(); }
+int ui_sooner_d3d11()
+{
+    int v = g_sa7_mode.load(std::memory_order_relaxed);
+    if (v < 0) { v = ui_ini_read("SendSoonerDX11", 0); if (v < 0 || v > 2) v = 0; g_sa7_mode.store(v, std::memory_order_relaxed); }
+    return v;
+}
+void ui_set_sooner_d3d11(int v)
+{
+    if (v < 0 || v > 2 || g_sa7_mode.exchange(v) == v) return;
+    g_sa7_level.store(0, std::memory_order_relaxed); g_sa7_reset.store(true, std::memory_order_relaxed);
+    (void)ui_ini_write("SendSoonerDX11", v);
+    mgpu::diag::info(v == 0 ? "[MGPU][SA7] SendSoonerDX11=0 from the panel: automatic." : v == 1 ? "[MGPU][SA7] SendSoonerDX11=1 from the panel: sooner, no push."
+                            : "[MGPU][SA7] SendSoonerDX11=2 from the panel: sooner, with the push.");
+}
+// What SendSooner means for the next frame: D3D12 as before; D3D11 what the governor says (0 until it has measured).
+static int sa_level()
+{
+    if (ui_send_sooner() == 0) return 0;
+    return g_game_d3d12.load(std::memory_order_acquire) ? 1 : g_sa7_level.load(std::memory_order_relaxed);
+}
+bool stream_push_d3d11() { return g_sa7_level.load(std::memory_order_relaxed) == mgpu::sooner_governor::PUSH; }
+void stream_push_note_d3d11(double ms)
+{
+    g_sa7_push_us.fetch_add((unsigned long long)(ms * 1000.0 + 0.5), std::memory_order_relaxed);
+    g_sa7_push_n.fetch_add(1, std::memory_order_relaxed);
+}
+// Present thread: the gap since the last shown frame.
+static void sa7_shown()
+{
+    static long long last = 0;
+    const long long q = mgpu::flight::qpc();
+    const double ms = last != 0 ? mgpu::flight::to_ms(q - last) : 0.0;
+    last = q;
+    if (!(ms > 0.0 && ms < 250.0)) return;
+    const unsigned long long us = (unsigned long long)(ms * 1000.0 + 0.5);
+    g_sa7_gap_us.fetch_add(us, std::memory_order_relaxed); g_sa7_gap_us2.fetch_add(us * us, std::memory_order_relaxed);
+    g_sa7_gap_n.fetch_add(1, std::memory_order_relaxed);
+    static mgpu::calm_meter calm;   // LR264 (CM1): the same without the game's hitches
+    if (!calm.take(ms)) return;
+    g_sa7_calm_us.fetch_add(us, std::memory_order_relaxed); g_sa7_calm_us2.fetch_add(us * us, std::memory_order_relaxed);
+    g_sa7_calm_n.fetch_add(1, std::memory_order_relaxed);
+}
+static mgpu::sooner_governor::outside sa7_take()
+{
+    mgpu::sooner_governor::outside o;
+    const unsigned long long n = g_sa7_gap_n.exchange(0), u = g_sa7_gap_us.exchange(0), u2 = g_sa7_gap_us2.exchange(0);
+    const unsigned long long pn = g_sa7_push_n.exchange(0), pu = g_sa7_push_us.exchange(0), ln = g_sa7_load_n.exchange(0), lx = g_sa7_load_x10.exchange(0);
+    if (n != 0ull)
+    {
+        const double m = (double)u / (double)n, var = (double)u2 / (double)n - m * m;
+        o.shown_n = (unsigned)n; o.shown_mean = m / 1000.0; o.shown_sd = var > 0.0 ? sqrt(var) / 1000.0 : 0.0;
+    }
+    const unsigned long long cn = g_sa7_calm_n.exchange(0), cu = g_sa7_calm_us.exchange(0), cu2 = g_sa7_calm_us2.exchange(0);   // LR264 (CM1)
+    if (cn != 0ull)
+    {
+        const double m = (double)cu / (double)cn, var = (double)cu2 / (double)cn - m * m;
+        o.calm_n = (unsigned)cn; o.calm_mean = m / 1000.0; o.calm_sd = var > 0.0 ? sqrt(var) / 1000.0 : 0.0;
+    }
+    if (pn != 0ull) o.push_ms = (double)pu / (double)pn / 1000.0;
+    if (ln != 0ull) o.load = (double)lx / (double)ln / 10.0;
+    return o;
+}
+// Bridge thread, under the stream lock, once per valid frame of a D3D11 game that arrived. Arithmetic; it logs a few lines per session.
+static void sa7_frame(double arrive_ms, bool early, bool vectors, long long submit_qpc, unsigned long long f, long long now, long long freq)
+{
+    namespace sg7 = mgpu::sooner_governor;
+    static sg7::governor g;
+    static long long last_submit = 0; static unsigned long long last_f = 0;
+    if (ui_send_sooner() == 0 || freq <= 0)
+    {
+        if (g_sa7_on.exchange(false, std::memory_order_relaxed)) g_sa7_level.store(0, std::memory_order_relaxed);
+        return;
+    }
+    if (g_sa7_reset.exchange(false, std::memory_order_relaxed)) { g.reset(ui_sooner_d3d11()); g_sa7_level.store(0, std::memory_order_relaxed); last_f = 0; g_sa7_state.store(0, std::memory_order_relaxed); }
+    g_sa7_on.store(true, std::memory_order_relaxed);
+    {
+        static ULONGLONG asked = 0; const ULONGLONG t = GetTickCount64();
+        if (t - asked >= 1000ull) { asked = t; nvml_start(); }   // the card readings; they idle 5 s after the last ask
+    }
+    sg7::frame fr;
+    fr.now_s = (double)now / (double)freq; fr.arrive_ms = arrive_ms; fr.early = early; fr.vectors = vectors;
+    if (last_f != 0ull && f > last_f && f - last_f <= 4ull)   // a neural card that skips a frame now and then is not a stall
+        fr.interval_ms = (double)(submit_qpc - last_submit) * 1000.0 / (double)freq / (double)(f - last_f);
+    static bool front = true;   // LR259: another program in front - many games slow themselves down then
+    {
+        static ULONGLONG looked = 0; const ULONGLONG t = GetTickCount64();
+        if (t - looked >= 250ull) { looked = t; DWORD pid = 0; const HWND w = GetForegroundWindow(); if (w != nullptr) GetWindowThreadProcessId(w, &pid); front = pid == GetCurrentProcessId(); }
+    }
+    fr.blocked = !front || g_bw_panel.load(std::memory_order_relaxed) || sa7_tuning();
+    last_submit = submit_qpc; last_f = f;
+    const sg7::event e = g.add(fr);
+    if (e == sg7::event::none) return;
+    const sg7::outside o = sa7_take();
+    if (e != sg7::event::window) return;
+    const sg7::phase was = g.ph; const int was_level = g.lvl, was_round = g.round;
+    const sg7::said s = g.close(fr.now_s, o);
+    if (!g_sa7_reset.load(std::memory_order_relaxed)) g_sa7_level.store(g.level(), std::memory_order_relaxed);
+    char l[700];
+    static const char *const nm[] = { "off", "sooner", "sooner + push" };
+    if (was == sg7::phase::compare && s != sg7::said::none) for (int k = 0; k < sg7::ROUNDS && s == sg7::said::chosen; ++k)
+    {
+        const sg7::result *r = g.r[k];
+        snprintf(l, sizeof l, "[MGPU][SA7] round %d (off / sooner / sooner + push): arrival %.1f / %.1f / %.1f ms | game frame %.2f / %.2f / %.2f ms | shown-frame "
+                 "evenness %.2f / %.2f / %.2f ms | render card load %.0f / %.0f / %.0f%% | push %.3f ms", k + 1, r[0].arrive, r[1].arrive, r[2].arrive,
+                 r[0].interval, r[1].interval, r[2].interval, r[0].shown_sd, r[1].shown_sd, r[2].shown_sd, r[0].load, r[1].load, r[2].load, r[2].push_ms);
+        mgpu::diag::info(l);
+    }
+    switch (s)
+    {
+    case sg7::said::started:
+        mgpu::diag::info("[MGPU][SA7] D3D11 game, 20 s of steady play: comparing off / sooner / sooner + push for about a minute (4 rounds of 5 s each; "
+                         "small bumps are possible while it switches).");
+        break;
+    case sg7::said::chosen:
+        snprintf(l, sizeof l, "[MGPU][SA7] CHOSEN: %s. A frame reached the neural card %.1f ms after the hand-over without it. Sooner: %.1f ms less, %s "
+                 "(evenness %+.2f ms, load %+.1f points). Sooner + push: %.1f ms less, %s (evenness %+.2f ms, load %+.1f points, push %.3f ms).",
+                 nm[g.lvl], g.base.arrive, g.v[1].gain, g.v[1].why, g.v[1].uneven, g.v[1].load, g.v[2].gain, g.v[2].why, g.v[2].uneven, g.v[2].load, g.v[2].push_ms);
+        mgpu::diag::info(l);
+        break;
+    case sg7::said::stepped_back:
+        snprintf(l, sizeof l, "[MGPU][SA7] back from '%s' to '%s': %s%s", nm[was_level], nm[g.lvl], sg7::why_name(g.why),
+                 g.why == sg7::W_PUSH ? " (over 1 ms for 30 s)." : " - gone while it was off, back when it was on again.");
+        mgpu::diag::warn(l);
+        break;
+    case sg7::said::trial_started:   // LR259
+        snprintf(l, sizeof l, "[MGPU][SA7] looks worse than when it was chosen (%s; last 30 s: %d hitch(es) of the game, %.0f ms in all; game frame %.2f ms, "
+                 "was %.2f). Comparing '%s' with off for about a minute to see whether that is its doing.",
+                 sg7::why_name(g.why), g.on1.hitches, g.on1.hitch_ms, g.on1.i(), g.base.interval, nm[g.trial_lvl]);
+        mgpu::diag::info(l);
+        break;
+    case sg7::said::trial_cleared:
+        snprintf(l, sizeof l, "[MGPU][SA7] '%s' stays: it was not its doing, or could not be told apart (without it: %d hitch(es), game frame %.2f ms). "
+                 "Next check in %.0f minutes at the earliest.", nm[g.lvl], g.off1.hitches, g.base.interval, (g.quiet_until - fr.now_s) / 60.0);
+        mgpu::diag::info(l);
+        break;
+    case sg7::said::gave_up:
+        mgpu::diag::info("[MGPU][SA7] play was not steady enough to compare (3 attempts): it stays off. SendSoonerDX11=1 or 2 sets it by hand.");
+        break;
+    case sg7::said::fixed_on:
+        snprintf(l, sizeof l, "[MGPU][SA7] 20 s of steady play: '%s' is on (SendSoonerDX11=%d).", nm[g.lvl], g.fixed);
+        mgpu::diag::info(l);
+        break;
+    default: break;
+    }
+    if (was == sg7::phase::compare && g.ph == sg7::phase::settle && was_round >= 0)
+        mgpu::diag::info("[MGPU][SA7] play changed too often to compare: waiting for 20 s of steady play again.");
+    g_sa7_state.store(g.ph == sg7::phase::settle ? 0 : g.ph == sg7::phase::compare ? 1 : g.ph == sg7::phase::trial ? 8 : g.tries >= sg7::MAX_TRIES ? 7
+                      : g.fixed != 0 ? 4 + g.fixed : 2 + g.lvl, std::memory_order_relaxed);
+}
+
+// ---- HG1 (LR260): HistoryGate - see history_gate.hpp ----
+int ui_history_gate()
+{
+    int v = g_hg_mode.load(std::memory_order_relaxed);
+    if (v < 0) { v = ui_ini_read("HistoryGate", 0); if (v < 0 || v > 2) v = 0; g_hg_mode.store(v, std::memory_order_relaxed); }
+    return v;
+}
+void ui_set_history_gate(int v)
+{
+    if (v < 0 || v > 2 || g_hg_mode.exchange(v) == v) return;
+    (void)ui_ini_write("HistoryGate", v);
+    mgpu::diag::info(v == 0 ? "[MGPU][HG1] HistoryGate=0 from the panel: DLSS 5 keeps its history across loading, menus and cuts, as before."
+                   : v == 1 ? "[MGPU][HG1] HistoryGate=1 from the panel: DLSS 5 starts afresh at loading, menus and cuts, and keeps no history during them."
+                            : "[MGPU][HG1] HistoryGate=2 from the panel: DLSS 5 starts afresh at loading, menus and cuts.");
+}
+// The game's thread, every game frame - also one that is not sent.
+static void hg_game_frame()
+{
+    static mgpu::history_gate::gate g;
+    mgpu::calibrator::table t;
+    const bool have = mgpu::calibrator::read(t) && t.have != 0u;
+    g_hg_now.store(g.frame(have, have ? t.evals : 0ull, have && (t.have & mgpu::calibrator::KEY_RESET) != 0u && t.reset != 0u).v, std::memory_order_relaxed);
+}
+static mgpu::history_gate::cost g_hg_cost;   // bridge thread (LR261)
+// Bridge thread, once per frame neural rendering is about to use: keep, or forget the previous picture (and whether that is a new scene).
+static mgpu::history_gate::follower::act hg_afresh(unsigned long long f)
+{
+    static mgpu::history_gate::follower fo;
+    static unsigned said = 0;
+    const unsigned long long r = g_hg_ring[f % 64ull].load(std::memory_order_relaxed);
+    if ((r >> 32) != (f & 0xFFFFFFFFull)) return mgpu::history_gate::follower::keep;   // not known: the next frame that is brings the new number
+    mgpu::history_gate::stamp s; s.v = (unsigned)r;
+    const auto a = fo.next(ui_history_gate(), s);
+    if (a == mgpu::history_gate::follower::afresh_new && said < 40u)
+    {
+        char l[200];
+        snprintf(l, sizeof l, "[MGPU][HG1] DLSS 5 starts afresh at frame %llu: %s%s.", f, mgpu::history_gate::why_name(s.reason()), ++said == 40u ? " (not logged any more this session)" : "");
+        mgpu::diag::info(l);
+        if (g_hg_cost.stopped != 0u && !s.stopped())   // LR261
+        {
+            snprintf(l, sizeof l, "[MGPU][HG1] %u frame(s) without the game's DLSS; %u of them got neural rendering only because of HistoryGate=1 (NrInterval=%d).",
+                     g_hg_cost.stopped, g_hg_cost.extra, mgpu::nrreuse::interval());
+            mgpu::diag::info(l);
+        }
+    }
+    if (!s.stopped() || ui_history_gate() != 1) g_hg_cost.clear();
+    return a;
+}
+
 // ---- SD1 (LR239): SmallDepth / DepthEdges ----
 static std::atomic<int> g_sd_mode{ -1 }, g_sd_edges{ -1 }, g_sd_state{ 0 };
 static std::atomic<unsigned> g_sd_region{ 0 };
@@ -31368,6 +31825,32 @@ void stream_on_present(void *cmd_queue_v)
     if (gq == nullptr) return;
 
     g0_signal(s, gq, s.produced);   // OPT5: routed; identical when StageCopy=0 (R275: records gsignaled)
+    if (s.gsignaled == s.produced) s.sa_way.note(s.produced, mgpu::send_sooner::way::present_event);   // LR250 (SA4)
+}
+
+// LR247 (SA2): the game's own Present (gamepresent.cpp's hook), before it is skipped or passed on.
+// ReShade has submitted this frame's list by now, so the frame is announced here, not a frame later.
+static void sa_announce();
+void stream_on_submitted() { if (!t_sa2_d3d11) sa_announce(); }          // D3D11: the producer's own call, below - only when its list went out
+void stream_on_submitted_d3d11() { if (t_sa2_d3d11) sa_announce(); }     // LR258 (SA7)
+static void sa_announce()
+{
+    const unsigned long long f = t_sa2_frame;
+    void *const q = t_sa2_queue;
+    if (f == 0ull) return;   // the option is off, or no new frame: one thread-local read
+    t_sa2_frame = 0ull; t_sa2_queue = nullptr;
+    if (q == nullptr || q != g_tf_game_queue.load(std::memory_order_relaxed)) return;   // XT3: its owner released it
+    mgpu::flight::game_work fl_gp;
+    stream_state &s = str();
+    std::unique_lock<std::mutex> lk(s.cs, std::defer_lock);
+    if (!sn_game_lock(lk, g_sn_skip_pr)) return;
+    if (!s.armed || s.finished || s.hc_halt || s.gfence == nullptr) return;
+    if (!mgpu::send_sooner::due_at_submitted(s.signal_at, f, s.produced, s.gsignaled)) return;
+    g0_signal(s, reinterpret_cast<ID3D12CommandQueue *>(q), f);
+    if (s.gsignaled != f) return;   // LR250: refused - the stream has stopped, nothing was announced
+    s.sa_way.note(f, mgpu::send_sooner::way::early);   // SA4
+    sa2_succeeded();                                    // SA5
+    g_sa2_n.fetch_add(1, std::memory_order_relaxed);
 }
 
 // GP2: the brake for a skipped game Present. A real Present stops the game
@@ -31390,7 +31873,7 @@ int gp_brake(unsigned latency, unsigned timeout_ms, unsigned long long *overruns
         if (!s.armed || s.finished || s.gfence == nullptr || s.produced == 0) return 3;
         f = s.gfence;
         f->AddRef();
-        target = (s.gsignaled > (unsigned long long)latency) ? s.gsignaled - latency : 0ull;
+        target = mgpu::send_sooner::brake_target(s.signal_at, s.produced, s.gsignaled, latency);   // LR247: the same frame either way
     }
     int r = 0;
     UINT64 v = f->GetCompletedValue();
@@ -31399,11 +31882,8 @@ int gp_brake(unsigned latency, unsigned timeout_ms, unsigned long long *overruns
     {
         static thread_local HANDLE ev = nullptr;
         if (ev == nullptr) ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        if (ev != nullptr && SUCCEEDED(f->SetEventOnCompletion((UINT64)target, ev)))
-        {
-            if (WaitForSingleObject(ev, timeout_ms) != WAIT_OBJECT_0) r = 1;
-        }
-        else r = 1;
+        // LR253 (FW7): a brake that timed out left the event set for the next one, which then did not hold the game.
+        if (fence_wait_ev(f, (UINT64)target, ev, timeout_ms) != WAIT_OBJECT_0) r = 1;
         if (f->GetCompletedValue() == UINT64_MAX) r = 2;
     }
     f->Release();
@@ -32031,7 +32511,7 @@ bool stream_producing() { return str().produced_a.load(std::memory_order_acquire
 static std::atomic<int>   g_tf_on{0}, g_tf_target{240}, g_tf_cap_on{0}, g_tf_cap{40};
 static std::atomic<int>   g_tf_pick{0};          // multiplier TF1 last applied, 0 = none yet
 static std::atomic<int>   g_tf_real_x10{0};      // measured game fps x10
-static std::atomic<void*> g_tf_game_queue{nullptr};
+// g_tf_game_queue (TF1): declared with the SA2 state near the top (LR247)
 static std::atomic<bool>  g_tf_loaded{false};
 // TF4: the overload brake. The frames actually shown are compared with what
 // the multiplier should give (game fps x multiplier). Short by more than 8%
@@ -33018,6 +33498,7 @@ static void at_step(LONGLONG now, LONGLONG freq, double fps)
     phase = 0; phase_t = now;
 }
 
+static bool sa7_tuning() { return at_active() || g_bs_cap.load(std::memory_order_relaxed) > 0; }   // LR258
 // Once per game frame, on the game's render thread, before any lock.
 static void tf_game_frame()
 {
@@ -33342,6 +33823,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
     // R246: counted before anything else, armed or not - the deferred startup
     // probe waits on this.
     g_game_effects_frames.fetch_add(1, std::memory_order_relaxed);
+    if (cp_game_q && ui_history_gate() != 0) hg_game_frame();   // LR260 (HG1): off = one load
     // SR1 (LR212): the game's render thread is the one that ends frames on its queue.
     if (cp_game_q && mgpu::stall::g_on.load(std::memory_order_relaxed) != 0 && !mgpu::stall::bound())
         mgpu::stall::bind(mgpu::stall::GAME);
@@ -34695,9 +35177,9 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         // storage being zero is the kind of assumption this file pays for.
         for (unsigned q = 0; q < s.physical_slots; ++q)
         {
-            s.mvec_slot_valid[q].store(0u, std::memory_order_relaxed);
+            s.mvec_mark.wipe(q);
             s.mvec_slot_frame[q].store(0ull, std::memory_order_relaxed);   // FIX5
-            s.hud_slot_valid[q].store(0u, std::memory_order_relaxed);      // HL1
+            s.hud_mark.wipe(q);                                            // HL1
             s.hud_slot_frame[q].store(0ull, std::memory_order_relaxed);
         }
         s.hud_copies.store(0); s.hud_rejects.store(0); s.hud_lock_skips.store(0);
@@ -34869,8 +35351,22 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         // L3: at SignalAt=1 the signal is issued from the PRESENT event
         // instead, one event earlier, which is a whole frame earlier. See
         // stream_on_present.
-        if (s.signal_at == 0u)
+        // LR247 (SA2): SendSooner is followed here, between two frames; what its own moment missed goes out now.
+        if (s.signal_at != 1u)
+        {
+            const unsigned want = sa_level() != 0 ? mgpu::send_sooner::AT_SUBMITTED : 0u;   // LR258 (SA7): D3D11 is measured first
+            const int ui = ui_send_sooner();
+            if (ui != 0 && s.sa_ui == 0) s.sa_errors = 0;   // LR249: turned on again by hand - three new faults, not one
+            s.sa_ui = ui;                                   // LR258: by hand only, not at every step of the comparison
+            s.signal_at = want;
+        }
+        if (mgpu::send_sooner::due_at_effects(s.signal_at, s.produced, s.gsignaled))
+        {
+            const mgpu::send_sooner::way how = mgpu::send_sooner::way_at_effects(s.sa_rec_mode);   // SA4: as it was recorded
             g0_signal(s, gq, s.produced);   // OPT5: routed; identical when StageCopy=0 (R275: records gsignaled)
+            if (s.gsignaled == s.produced) s.sa_way.note(s.produced, how);
+            if (how == mgpu::send_sooner::way::fallback) sa2_missed();
+        }
         if(s.hc_halt)return;
     }
 
@@ -35113,7 +35609,9 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
     seal.magic = SEAL_MAGIC;
     seal.seal_version = SEAL_VERSION;
     seal.frame_index = fi;
+    g_hg_ring[fi % 64ull].store(((fi & 0xFFFFFFFFull) << 32) | g_hg_now.load(std::memory_order_relaxed), std::memory_order_relaxed);   // LR260 (HG1)
     seal.qpc_submit = (unsigned long long)now.QuadPart;
+    s.cap_log.note(fi, seal.qpc_submit);   // LR253 (FT1)
     seal.payload_bytes = s.payload_bytes;
     seal.width = s.width;
     seal.height = s.height;
@@ -35150,13 +35648,13 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
     seal.mvec_valid  = 0u;
     if (s.mvec_mode == 3)
     {
-        if (s.mvec_bytes2 != 0 && s.mvec_slot_valid[slot].load(std::memory_order_acquire) != 0u) seal.mvec_valid = 1u;
+        if (s.mvec_bytes2 != 0 && s.mvec_mark.holds(slot, fi)) seal.mvec_valid = 1u;
         else ++s.mvec_missing;
     }
     s.mvec_slot_frame[slot].store(seal.mvec_valid ? fi : 0ull, std::memory_order_release);   // FIX5
     if (s.hud_off != 0)   // HL1: same tagging rule as FIX5
     {
-        const bool hv = s.hud_slot_valid[slot].load(std::memory_order_acquire) != 0u;
+        const bool hv = s.hud_mark.holds(slot, fi);
         s.hud_slot_frame[slot].store(hv ? fi : 0ull, std::memory_order_release);
         if (hv) s.hud_sealed.fetch_add(1, std::memory_order_relaxed);
         else    s.hud_missing.fetch_add(1, std::memory_order_relaxed);
@@ -35286,7 +35784,9 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
     g0_ts_resolve(s, gl, slot, 0u);
 
     s.produced = fi;
-    if(s.physical_slots==stream_state::RING)s.produced_a.store(fi,std::memory_order_release);
+    s.sa_rec_mode = s.signal_at;   // LR250 (SA4)
+    if (s.signal_at == mgpu::send_sooner::AT_SUBMITTED)   // LR247 (SA2); LR258 (SA7): D3D11 too
+    { t_sa2_queue = cmd_queue_v; t_sa2_frame = fi; t_sa2_d3d11 = !g_game_d3d12.load(std::memory_order_acquire); }
     {   // BW1: bytes this frame sends to system memory for the neural card
         unsigned long long b = s.payload_bytes;
         if (depth_ok) b += s.depth_bytes;
@@ -35310,16 +35810,15 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
     // Clear the next assignment before its early lane hooks may write it.
     if(s.physical_slots==stream_state::RING){
         const unsigned next=unsigned(fi%stream_state::RING);
-        s.mvec_slot_valid[next].store(0u,std::memory_order_release);
-        s.hud_slot_valid[next].store(0u,std::memory_order_release);
+        // LR264 (LM1): the new number only now, after the wipe. A copy running at this moment either still sees the old
+        // number (and marks the frame just sealed, which nobody asks again) or finds the slot ready.
+        mgpu::lane_mark::hand_over(s.produced_a,fi,next,s.mvec_mark,s.hud_mark);
     }else{
         // ARSM: serialize the next frame's binding with the early lane hooks.
-        std::lock_guard<std::mutex> ml(s.mvec_cs);
+        std::lock_guard<mgpu::copy_gate::gate> ml(s.mvec_cs);
         const unsigned next=arsm_prepare(s,fi+1ull);
         if(next>=s.physical_slots){arsm_missing(s,fi+1ull);return;}
-        s.mvec_slot_valid[next].store(0u,std::memory_order_release);
-        s.hud_slot_valid[next].store(0u,std::memory_order_release);
-        s.produced_a.store(fi,std::memory_order_release);
+        mgpu::lane_mark::hand_over(s.produced_a,fi,next,s.mvec_mark,s.hud_mark);
     }
 }
 
@@ -35335,7 +35834,7 @@ void stream_hud_copy(void *cmd_list_v, unsigned long long handle)
 {
     stream_state &s = str();
     if (!s.hud_live.load(std::memory_order_acquire)) return;
-    std::unique_lock<std::mutex> lk(s.mvec_cs, std::try_to_lock);
+    const std::shared_lock<mgpu::copy_gate::gate> lk = mgpu::copy_gate::enter(s.mvec_cs);   // LR262 (CG1)
     if (!lk.owns_lock()) { s.hud_lock_skips.fetch_add(1, std::memory_order_relaxed); return; }
     if (!s.hud_live.load(std::memory_order_relaxed)) return;
     if (s.gxfer == nullptr || s.hud_off == 0) return;
@@ -35362,9 +35861,8 @@ void stream_hud_copy(void *cmd_list_v, unsigned long long handle)
     cd.PlacedFootprint.Offset = (UINT64)slot * s.slot_bytes + s.hud_off;
     gl->CopyTextureRegion(&cd, 0, 0, 0, &cs, nullptr);
     s.hud_slot_src[slot].store(handle, std::memory_order_relaxed);   // HLD2
-    if (s.hud_slot_valid[slot].load(std::memory_order_relaxed) == 0u)
+    if (s.hud_mark.mark(slot, target_f))   // LR262: two such copies may run at once; LR264: once per frame
         s.hud_copies.fetch_add(1, std::memory_order_relaxed);
-    s.hud_slot_valid[slot].store(1u, std::memory_order_release);
 }
 
 // ---- R78: THE MID-FRAME MOTION VECTOR COPY ----
@@ -35418,8 +35916,10 @@ void stream_mvec_copy(void *cmd_list_v, unsigned long long mvec_handle)
     // not work and I would rather the log say so than assume it.
     if (!s.mvec_live.load(std::memory_order_acquire)) return;
 
-    std::unique_lock<std::mutex> lk(s.mvec_cs, std::try_to_lock);
-    if (!lk.owns_lock())
+    // LR262 (CG1): the HUD-less copy no longer keeps this one out, nor this one it.
+    const std::shared_lock<mgpu::copy_gate::gate> lk = mgpu::copy_gate::enter(s.mvec_cs);
+    std::unique_lock<std::mutex> one(s.mvec_one, std::defer_lock);
+    if (!lk.owns_lock() || !one.try_lock())
     {
         s.mvec_lock_skips.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -35481,13 +35981,12 @@ void stream_mvec_copy(void *cmd_list_v, unsigned long long mvec_handle)
     // Counted ONCE per frame even if the engine binds the target twice, so
     // that copies + missing equals the number of frames sealed and a
     // disagreement between those two numbers is a real finding.
-    if (s.mvec_slot_valid[slot].load(std::memory_order_relaxed) == 0u)
+    if (s.mvec_mark.mark(slot, target_f))
     {
         ++s.mvec_copies;
         if (t_tap_copy_scope) ++s.mvec_copies_tap;   // R280o: same point, same condition, so tap <= copies
         else ++s.mvec_copies_own;                     // R289: counted directly - no subtraction, no fake delivery
     }
-    s.mvec_slot_valid[slot].store(1u, std::memory_order_release);
 }
 
 // ---- R26: the cross-adapter unpack, on GPU 1's dedicated COPY queue ----
@@ -35537,6 +36036,9 @@ static bool stream_cq_submit(stream_state &s, unsigned long long f, unsigned ii)
     if (s.hc_halt || ii>=2 || s.cq == nullptr || s.cqf == nullptr || s.cqa[ii] == nullptr ||
         s.cql[ii] == nullptr || s.tex_in[ii] == nullptr || s.nxfer == nullptr)
         return false;
+    // LR248 (SA2): not before the game has recorded f - its vectors and HUD-less copy would be left out. Refused, the
+    // frame is copied when it has arrived. Cannot happen with SendSooner=0 (send_sooner.hpp). s.cs is held here.
+    if (!mgpu::send_sooner::may_prepare_copy(f, s.produced)) return false;
 
     // Is this allocator's last submission finished? Non-blocking; see
     // cqa_value in stream_state for why the answer is a fallback and not a
@@ -35958,9 +36460,10 @@ static void costcurve_solve(stream_state &s)
 // inside are gated on them, and on the bulk path they are false, so those
 // blocks cost nothing and are never fed stale marks.
 //
-// CALLER CONTRACT: the caller advances s.consumed past f whether this returns
-// early or not. That is why the Map-failure path is a bare return.
-static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
+// CALLER CONTRACT: the caller advances s.consumed past f whatever this returns.
+// LR250 (SK1): the verdict is explicit. Only `valid` may be shown; for anything else the
+// caller takes the frame's publication back (seal_refused). Nothing here waits.
+static mgpu::seal_check::verdict seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                          bool run_nr, bool use_cq, unsigned ii)
 {
     char line[1400];
@@ -35974,7 +36477,30 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
             D3D12_RANGE none{0, 0};
             s.nseal->Unmap(0, &none);
         }
-        else return;   // D1: the caller advances s.consumed either way
+        else
+        {
+            // LR250 (SK1): it was a bare return, and the frame was shown unchecked.
+            s.last_seen = f;
+            s.sc_tally.note(mgpu::seal_check::verdict::unreadable);   // LR253: it was missing from the summary
+            static std::atomic<bool> said{false};
+            if (!said.exchange(true, std::memory_order_relaxed))
+                mgpu::diag::error("[MGPU][SEAL] a frame's seal could not be read back - that frame is not shown. Said once.");
+            return mgpu::seal_check::verdict::unreadable;
+        }
+
+        // LR250 (SK1): decided before anything below counts this frame. The slot is
+        // checked against the ring's own record for the SEAL's frame (the frame ledger
+        // when ARSM is on), so no order of slots is assumed. Stream mutex held.
+        mgpu::seal_check::seen sc;
+        sc.readable = true;
+        sc.magic    = got.magic == SEAL_MAGIC && got.seal_version == SEAL_VERSION;
+        sc.frame    = got.frame_index;
+        sc.slot     = got.slot_index;
+        sc.contract = got.width == s.width && got.height == s.height && got.dxgi_format == (unsigned)s.format &&
+                      got.row_pitch == s.fp.Footprint.RowPitch && got.payload_bytes == s.payload_bytes;
+        const mgpu::seal_check::verdict sv = mgpu::seal_check::check(f, slot, sc, ring_slot(s, got.frame_index), s.produced);
+        const bool sv_ok = mgpu::seal_check::ok(sv);
+        s.sc_tally.note(sv);
 
         // R28. THE FIRST FRAME THROUGH THE NEURAL STAGE, DRAINED ONCE.
         // A wrong resource state is reported by the debug layer at submission,
@@ -36293,12 +36819,12 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
             if (SUCCEEDED(s.fwc_read->Map(0, &fr, (void **)&mv)) && mv != nullptr)
             {
                 const float to_uv = (s.mvec_w != 0u) ? s.mvec_scale_x / (float)s.mvec_w : 0.0f;
-                mgpu::framewarp::calib_frame(mv, to_uv, s.fwc_mv_el, got.qpc_submit, s.fwc_prev_cap);
+                if (sv_ok) mgpu::framewarp::calib_frame(mv, to_uv, s.fwc_mv_el, got.qpc_submit, s.fwc_prev_cap);   // LR250
                 D3D12_RANGE none{0, 0};
                 s.fwc_read->Unmap(0, &none);
             }
         }
-        s.fwc_prev_cap = got.qpc_submit;
+        s.fwc_prev_cap = sv_ok ? got.qpc_submit : 0ull;   // LR250: no pair across a refused frame
 
         // R26: the same frame's unpack, measured on the COPY queue's own
         // clock. Divided by cq_ts_freq and never by ts_freq - the two are
@@ -36435,6 +36961,63 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
             ++s.resync;
             s.skip_next_gap = true;
         }
+        // LR250 (SK1): a frame that is not f never reaches the counters of the frames that
+        // are. Taken as the newest seen (until LR248 for any higher number), one of them made
+        // each of the next frames "REORDERED".
+        else if (!sv_ok && sv != mgpu::seal_check::verdict::wrong_slot && sv != mgpu::seal_check::verdict::contract)
+        {
+            if (mgpu::seal_check::suspects_announcement(sv)) signal_at_guard(s);   // SA1
+            if (sv == mgpu::seal_check::verdict::overwritten)
+            {
+                ++s.overrun;
+                if (!s.said_overrun)
+                {
+                    s.said_overrun = true;
+                    snprintf(line, sizeof line,
+                             "[MGPU][SEAL] CONSUMER OVERRUN at f=%llu: its slot %u already holds frame %llu, so it was rewritten before "
+                             "it was read. This is OUR slowness (normal while the neural card starts), not damage: the frame is "
+                             "skipped. Said once; the summary carries the total.",
+                             f, slot, (unsigned long long)got.frame_index);
+                    mgpu::diag::warn(line);
+                }
+            }
+            else if (sv == mgpu::seal_check::verdict::unexpected)
+            {
+                if (s.sc_tally.of(sv) <= 3ull)
+                {
+                    snprintf(line, sizeof line,
+                             "[MGPU][SEAL] UNEXPECTED FRAME f=%llu slot=%u: the seal says frame %llu in slot %u, which that slot was "
+                             "never given (newest recorded %llu). Not counted as an arrival. Said three times.",
+                             f, slot, (unsigned long long)got.frame_index, got.slot_index, s.produced);
+                    mgpu::diag::error(line);
+                }
+            }
+            else if (got.frame_index == s.last_seen && s.last_seen != 0)
+            {
+                ++s.dropped;
+                if (fault_log(s, s.logged_stale))
+                {
+                    snprintf(line, sizeof line,
+                             "[MGPU][SEAL] STALE f=%llu: the slot still holds seal %llu. The fence "
+                             "said frame %llu had landed and it had not.",
+                             f, (unsigned long long)got.frame_index, f);
+                    mgpu::diag::error(line);
+                }
+            }
+            else
+            {
+                ++s.reordered;
+                if (fault_log(s, s.logged_reord))
+                {
+                    snprintf(line, sizeof line,
+                             "[MGPU][SEAL] REORDERED f=%llu: seal says %llu, last seen %llu",
+                             f, (unsigned long long)got.frame_index, s.last_seen);
+                    mgpu::diag::error(line);
+                }
+            }
+            s.skip_next_gap = false;
+            s.last_seen = f;   // f was checked; the next frame is compared with f
+        }
         else
         {
             if (got.slot_index != slot)
@@ -36460,6 +37043,13 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                          (unsigned)s.fp.Footprint.RowPitch,
                          (unsigned long long)s.payload_bytes);
                 mgpu::diag::error(line);
+            }
+            if (!sv_ok)   // LR250 (SK1): wrong slot, or the picture is not of the size it is read as
+            {
+                if (mgpu::seal_check::suspects_announcement(sv)) signal_at_guard(s);
+                s.skip_next_gap = false;
+                s.last_seen = f;
+                return sv;
             }
 
             // ---- R63: the depth half of the contract ----
@@ -37032,36 +37622,8 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                 }
             }
 
-            // Equal is NOT reuse here - this consumer never re-reads a frame,
-            // so an equal index means the slot held the previous frame's seal
-            // when it should have held this one. That is a genuine stale read,
-            // and calling it "reuse" (as the first build's counter did) would
-            // have filed a real fault under an expected-behaviour label.
-            if (got.frame_index == s.last_seen && s.last_seen != 0)
-            {
-                ++s.dropped;
-                if (fault_log(s, s.logged_stale))
-                {
-                    snprintf(line, sizeof line,
-                             "[MGPU][SEAL] STALE f=%llu: the slot still holds seal %llu. The fence "
-                             "said frame %llu had landed and it had not.",
-                             f, (unsigned long long)got.frame_index, f);
-                    mgpu::diag::error(line);
-                }
-            }
-            else if (got.frame_index < s.last_seen)
-            {
-                ++s.reordered;
-                signal_at_guard(s);   // SA1
-                if (fault_log(s, s.logged_reord))
-                {
-                    snprintf(line, sizeof line,
-                             "[MGPU][SEAL] REORDERED f=%llu: seal says %llu, last seen %llu",
-                             f, (unsigned long long)got.frame_index, s.last_seen);
-                    mgpu::diag::error(line);
-                }
-            }
-            else
+            // LR250 (SK1): the seal is f's own (checked at the top), so a gap here is frames that
+            // were never read: overrun, lost, or skipped by the window.
             {
                 const unsigned long long gap = got.frame_index - s.last_seen;
                 if (s.skip_next_gap)
@@ -37089,7 +37651,15 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                 s.lat_sum += lat; ++s.lat_n;
                 s.cur_cap_qpc = got.qpc_submit;   // BM1
                 s.cur_seen_qpc = s.seen_fence_at;   // LR156-psc2 (PS2)
-                s.cur_slot = (got.frame_index > 0ull) ? (int)((got.frame_index - 1ull) % stream_state::RING) : -1;   // psc3
+                if (s.seen_fence_at >= got.qpc_submit && s.freq.QuadPart > 0)   // LR247 (SA2)
+                {
+                    const double am = (double)(s.seen_fence_at - got.qpc_submit) * 1000.0 / (double)s.freq.QuadPart;
+                    const mgpu::send_sooner::way how = s.sa_way.of(f);
+                    sa2_arrived(am, how, now.QuadPart, s.freq.QuadPart);   // LR250 (SA4): as announced, not as set
+                    if (!g_game_d3d12.load(std::memory_order_acquire))     // LR258 (SA7)
+                        sa7_frame(am, how == mgpu::send_sooner::way::early, got.mvec_valid != 0u, (long long)got.qpc_submit, f, now.QuadPart, s.freq.QuadPart);
+                }
+                s.cur_slot = (int)slot;   // psc3; LR250: physical, checked above (the logical place is (f - 1) % RING)
                 s.cur_fi = got.frame_index;   // LR156-psc7 (PS4)
                 if (mgpu::flight::on())   // LR241 (FL1)
                 {
@@ -37130,6 +37700,7 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                 }
             }
         }
+        return sv;
 }
 
 // ---- OPT2: LATE-LATCH PREFETCH ----
@@ -37181,6 +37752,41 @@ static bool fence_device_removed(ID3D12Fence *fence)
         mgpu::diag::error("[MGPU][SAFE1] the neural card's fence reads UINT64_MAX: the D3D12 device was REMOVED "
                           "(driver reset / TDR). Frames from here on are counted lost, not completed.");
     return true;
+}
+
+static mgpu::gpusafe::wake wake_of(DWORD r)
+{
+    return r == WAIT_OBJECT_0 ? mgpu::gpusafe::wake::signalled : r == WAIT_TIMEOUT ? mgpu::gpusafe::wake::timed_out : mgpu::gpusafe::wake::failed;
+}
+static DWORD waited_dword(mgpu::gpusafe::waited w)
+{
+    return w == mgpu::gpusafe::waited::done ? WAIT_OBJECT_0 : w == mgpu::gpusafe::waited::timed_out ? WAIT_TIMEOUT : WAIT_FAILED;
+}
+// LR253 (FW7): registers and waits; WAIT_OBJECT_0 only when the fence really reached `value`. The caller keeps
+// the fence and the event alive (no lock is touched).
+static DWORD fence_wait_ev(ID3D12Fence *fence, UINT64 value, HANDLE ev, DWORD timeout_ms)
+{
+    if (fence == nullptr || ev == nullptr) return WAIT_FAILED;
+    if (FAILED(fence->SetEventOnCompletion(value, ev))) return fence_poll_wait(fence, value, timeout_ms);
+    return waited_dword(mgpu::gpusafe::verified_wait(value, timeout_ms, [] { return (unsigned long long)GetTickCount64(); },
+        [&](unsigned left) { return wake_of(WaitForSingleObject(ev, left)); },
+        [&] { return (unsigned long long)fence->GetCompletedValue(); }));
+}
+// The same on the neural queue's fence and s.nev, already registered for `value`. Called with the stream lock held;
+// it is released for the wait only, and the fence is read under it, after `armed` was checked (REV1).
+static DWORD nev_wait(stream_state &s, std::unique_lock<std::mutex> &lk, UINT64 value, DWORD timeout_ms)
+{
+    const HANDLE ev = s.nev;
+    const DWORD r = waited_dword(mgpu::gpusafe::verified_wait(value, timeout_ms, [] { return (unsigned long long)GetTickCount64(); },
+        [&](unsigned left) {
+            lk.unlock();
+            const DWORD w = WaitForSingleObject(ev, left);
+            lk.lock();
+            return s.armed ? wake_of(w) : mgpu::gpusafe::wake::stopped;
+        },
+        [&] { return (unsigned long long)s.nf->GetCompletedValue(); }));
+    if (r != WAIT_OBJECT_0 && s.armed) (void)fence_device_removed(s.nf);   // says so, once
+    return r;
 }
 
 static void fence_event_failed_once(HRESULT hr)
@@ -37235,7 +37841,7 @@ static void ll_timer_close()
 static void ll_latch(stream_state &s, unsigned long long f)
 {
     if (s.hc_halt || s.nfence == nullptr || s.cq == nullptr) return;
-    if (s.rs_hold) return;   // LR1 (LR97): nothing ahead while a change waits for GPU 1 to be idle
+    if (s.rs_hold || s.sr_gate.holding) return;   // LR1 (LR97): nothing ahead while a change waits for GPU 1 to be idle; LR254 (RB1)
     // LR153 (CAD1): every copy starts from stream_poll, after the hold there.
     if (g_cad_on.load(std::memory_order_relaxed) != 0) return;
     const unsigned long long arrived = (unsigned long long)s.nfence->GetCompletedValue();
@@ -37275,10 +37881,7 @@ static DWORD ll_wait_and_latch(stream_state &s, std::unique_lock<std::mutex> &lk
     // job needs it. latched-after-NR in the [OPT] line counts these.
     if (cj_on())
     {
-        const HANDLE cev = s.nev;
-        lk.unlock();
-        const DWORD cwr = WaitForSingleObject(cev, 5000);
-        lk.lock();
+        const DWORD cwr = nev_wait(s, lk, s.nf_value, 5000);   // LR253 (FW7)
         // REV1: the stream may have been released while we waited unlocked.
         if (!s.armed) return WAIT_FAILED;
         if (cwr == WAIT_OBJECT_0)
@@ -37296,8 +37899,10 @@ static DWORD ll_wait_and_latch(stream_state &s, std::unique_lock<std::mutex> &lk
     double lead = s.ll_list_ms - s.ll_copy_ms - margin_ms;
     if (lead < 0.0) lead = 0.0;
     const HANDLE ev = s.nev;
-
-    lk.unlock();
+    const UINT64 value = s.nf_value;   // LR253 (FW7): what this frame's job signals
+    const auto tick = [] { return (unsigned long long)GetTickCount64(); };
+    const unsigned long long t0 = tick();   // LR254: 5 s for the whole job, the timer's part included
+    const auto reached = [&] { return (unsigned long long)s.nf->GetCompletedValue(); };   // under the lock, armed checked
 
     bool nr_done = false;   // the evaluate finished before we latched
     bool failed  = false;   // the wait itself failed or hit 5 s
@@ -37311,14 +37916,21 @@ static DWORD ll_wait_and_latch(stream_state &s, std::unique_lock<std::mutex> &lk
         if (tm != nullptr && SetWaitableTimer(tm, &due, 0, nullptr, nullptr, FALSE))
         {
             const HANDLE hs[2] = { ev, tm };
-            const DWORD r = WaitForMultipleObjects(2, hs, FALSE, 5000);
-            if (r == WAIT_OBJECT_0)          { nr_done = true; wr = r; CancelWaitableTimer(tm); }
-            else if (r != WAIT_OBJECT_0 + 1) { failed = true;  wr = r; CancelWaitableTimer(tm); }
+            const mgpu::gpusafe::waited r = mgpu::gpusafe::verified_wait(value, 5000, tick,
+                [&](unsigned left) {
+                    lk.unlock();
+                    const DWORD w = WaitForMultipleObjects(2, hs, FALSE, left);
+                    lk.lock();
+                    if (!s.armed) return mgpu::gpusafe::wake::stopped;
+                    return w == WAIT_OBJECT_0 + 1 ? mgpu::gpusafe::wake::other : wake_of(w);
+                }, reached);
+            if (r == mgpu::gpusafe::waited::done)       { nr_done = true; wr = WAIT_OBJECT_0; CancelWaitableTimer(tm); }
+            else if (r != mgpu::gpusafe::waited::other) { failed = true;  wr = waited_dword(r); CancelWaitableTimer(tm); }
         }
         else
         {
             // No timer: a coarse wait that still returns the moment NR ends.
-            const DWORD r = WaitForSingleObject(ev, (DWORD)(lead + 0.5));
+            const DWORD r = nev_wait(s, lk, value, mgpu::gpusafe::capped_ms(lead + 0.5, mgpu::gpusafe::left_ms(5000u, tick() - t0)));   // LR255: within the same 5 s
             if (r == WAIT_OBJECT_0)     { nr_done = true; wr = r; }
             else if (r != WAIT_TIMEOUT) { failed = true;  wr = r; }
         }
@@ -37329,20 +37941,17 @@ static DWORD ll_wait_and_latch(stream_state &s, std::unique_lock<std::mutex> &lk
         // Latch even when NR already finished: the copy then overlaps the
         // present and the next poll's CPU work instead of sitting in front of
         // the next evaluate.
-        lk.lock();
         // REV1: the stream may have been released while we waited unlocked
         // (stream_shutdown from the game thread or DllMain). Touch nothing.
         if (!s.armed) return WAIT_FAILED;
         if (nr_done) ++s.ll_early;
         ll_latch(s, f);
-        lk.unlock();
     }
 
     if (!nr_done && !failed)
-        wr = WaitForSingleObject(ev, 5000);
+        wr = nev_wait(s, lk, value, mgpu::gpusafe::left_ms(5000u, tick() - t0));
 
-    lk.lock();
-    return wr;
+    return wr;   // the lock is held, as on every other way out
 }
 
 // ---- LR1 (LR97): FOLLOW A VECTOR / DEPTH CHANGE WHILE THE GAME RUNS ----
@@ -37484,7 +38093,7 @@ static bool rs_poll(stream_state &s, std::unique_lock<std::mutex> &lk)
     // Give up: both followers hold their shapes as failed, the requests go.
     // mk: mvec_cs, held by the caller of this lambda or not.
     auto give_up = [&](const char *why, bool mk_held) {
-        std::unique_lock<std::mutex> m(s.mvec_cs, std::defer_lock);
+        std::unique_lock<mgpu::copy_gate::gate> m(s.mvec_cs, std::defer_lock);
         if (!mk_held) m.lock();
         if (s.rs_req_mv.on) { lr::hold(s.rs_mv_fol, s.rs_req_mv.sh, lr::held_failed);
                               s.rs_mv_hw.store(s.rs_req_mv.sh.w); s.rs_mv_hh.store(s.rs_req_mv.sh.h);
@@ -37514,7 +38123,7 @@ static bool rs_poll(stream_state &s, std::unique_lock<std::mutex> &lk)
 
     // ---- 1: still asked for, and GPU 1 idle at this poll's start? ----
     {
-        std::lock_guard<std::mutex> m(s.mvec_cs);
+        std::lock_guard<mgpu::copy_gate::gate> m(s.mvec_cs);
         if (!s.rs_req_mv.on && !s.rs_req_d.on)
         {
             // Withdrawn: the game went back to the shape the lane has.
@@ -37537,7 +38146,7 @@ static bool rs_poll(stream_state &s, std::unique_lock<std::mutex> &lk)
     QueryPerformanceCounter(&t0);
 
     // ---- 2 + 3: GPU 0, with cs and mvec_cs held ----
-    std::unique_lock<std::mutex> mk(s.mvec_cs);
+    std::unique_lock<mgpu::copy_gate::gate> mk(s.mvec_cs);
     const stream_state::rs_req_t rm = s.rs_req_mv, rd = s.rs_req_d;   // final
     if (!rm.on && !rd.on)
     {
@@ -37603,7 +38212,7 @@ static bool rs_poll(stream_state &s, std::unique_lock<std::mutex> &lk)
     {
         if (rm.on)
         {
-            s.mvec_slot_valid[q].store(0u, std::memory_order_relaxed);
+            s.mvec_mark.wipe(q);
             s.mvec_slot_frame[q].store(0ull, std::memory_order_relaxed);
         }
         if (rd.on) s.depth_slot_valid[q] = 0u;
@@ -37751,10 +38360,9 @@ static bool vfg_copy_out(stream_state &s, std::unique_lock<std::mutex> &lk, ID3D
     if (FAILED(g_vfg_cl->Close()) || !rec) return true;
     ID3D12CommandList *const ls[1] = { g_vfg_cl };
     s.nq->ExecuteCommandLists(1, ls);
-    ++s.nf_value;
     // LR139 (VF3): a copy whose completion cannot be established keeps VFG's buffers
     // (abandon: out of service, never freed or reused) and never resets the allocator.
-    if (FAILED(s.nq->Signal(s.nf, s.nf_value)))
+    if (FAILED(nq_signal(s, "the copy of VFG's frames")))   // LR255 (SE1)
     {
         g_vfg_cl_stuck = true;
         mgpu::vfg::abandon("the Signal after the copy of VFG's frames failed");
@@ -37766,9 +38374,7 @@ static bool vfg_copy_out(stream_state &s, std::unique_lock<std::mutex> &lk, ID3D
         mgpu::vfg::abandon("SetEventOnCompletion after the copy of VFG's frames failed");
         return true;
     }
-    lk.unlock();
-    const DWORD wr = WaitForSingleObject(s.nev, 5000);
-    lk.lock();
+    const DWORD wr = nev_wait(s, lk, s.nf_value, 5000);   // LR253 (FW7)
     if (!s.armed) return false;
     if (wr != WAIT_OBJECT_0 || fence_device_removed(s.nf))   // LR139 (VF3): removal is not completion
     {
@@ -37844,6 +38450,55 @@ static bool vfg_finish(stream_state &s, std::unique_lock<std::mutex> &lk)
     }
     if (!ok && s.fg_ready == p.f) { s.fg_ready_gen = false; s.fg_ready_n = 0; }   // shown without in-between frames
     return true;
+}
+
+// ---- LR250 (SK1): a frame whose seal was refused, after its neural and generation work ran ----
+// Its set goes back to what it was, the gate is told there is nothing new (so nr_final, which now
+// holds it, is not shown either: the last good picture stays), and every history it went into
+// starts over with the next frame, as after a pause (NO1 / HL3). No GPU work, no wait.
+// LR253 (UP1): the same for a frame whose GPU work failed, never ran or did not finish in time. Until LR252 only the
+// generated set was taken back; the gate still opened and nr_final was drawn, which such a list may still be writing.
+// Call with s.consumed already at f.
+static void frame_withdraw(stream_state &s, unsigned long long f, const mgpu::seal_check::publication &before)
+{
+    mgpu::seal_check::publication cur;
+    cur.ready = s.fg_ready; cur.set = s.fg_ready_k; cur.gen = s.fg_ready_gen; cur.count = s.fg_ready_n; cur.show = s.fg_ready_show;
+    const mgpu::seal_check::publication p = mgpu::seal_check::settle(before, cur, f, false);
+    s.fg_ready = p.ready; s.fg_ready_k = p.set; s.fg_ready_gen = p.gen; s.fg_ready_n = p.count; s.fg_ready_show = p.show;
+    if (!mgpu::seal_check::may_present(false, s.ndev_b != nullptr && FAILED(s.ndev_b->GetDeviceRemovedReason())))
+        s.presented = s.consumed;   // nothing new: the last good picture stays
+    if (s.fg_on != 0u)
+    {
+        s.fg_prev_valid = false; s.fg_mask_valid = false;
+        if (ext_up(s)) s.fsr_frame_id += 2ull;
+        g_fd2_break = FD2_BROKEN_NOT_RUN;
+    }
+    g_vfgp.on = false; g_vfg_prev_ok = false;
+    mgpu::vfg_hud::reset_history();
+    // Also after a list that never ran: its reset, and the frame kept for reuse, were noted as it was recorded.
+    s.nr_first = true; s.fov_first = true; s.sr_first = true; s.ne.reset();
+}
+static void seal_refused(stream_state &s, unsigned long long f, mgpu::seal_check::verdict v,
+                         const mgpu::seal_check::publication &before, bool stop)
+{
+    frame_withdraw(s, f, before);
+    static unsigned said = 0;
+    if (said < 3u)
+    {
+        ++said;
+        char l[300];
+        snprintf(l, sizeof l, "[MGPU][SK1] frame %llu was refused (%s) after its neural work: it is not shown, the last good picture "
+                 "stays, and the next frame starts with fresh histories. Said three times; the summary carries the total.",
+                 f, mgpu::seal_check::name(v));
+        mgpu::diag::warn(l);
+    }
+    if (stop)
+    {
+        mgpu::diag::error("[MGPU][SK1] 120 frames in a row were refused: the hand-over between the cards does not work here. The neural "
+                          "stream stops and the game's own frames return. Please send this log.");
+        s.hc_halt = true;
+        mgpu::gamepresent::stop_session("the neural stream stopped (120 frames in a row failed their transfer check)");
+    }
 }
 
 // ---- LR153 (CAD1): HOLD A NEW FRAME'S COPY UNTIL THE DRAWING HAS FINISHED ----
@@ -38007,8 +38662,14 @@ void stream_poll()
         const ULONGLONG now = GetTickCount64();
         if (now - last_tr >= 1000) { last_tr = now; mgpu::tray::tick(); }
     }
+    if (g_so_stopped.load(std::memory_order_relaxed))   // LR256 (SE2): both modes, before anything puts it back on top
+    {
+        static ULONGLONG last_so = 0;
+        const ULONGLONG now = GetTickCount64();
+        if (now - last_so >= 100) { last_so = now; mgpu::flight::op_scope fl(mgpu::flight::OP_WINDOW); (void)so_sync(); }
+    }
     // BT1: the bridge window as the picture on top (DcompOverlay=0), ~10x a second.
-    if (g_sc_cover == nullptr && !dcomp_overlay_mode())
+    else if (g_sc_cover == nullptr && !dcomp_overlay_mode())
     {
         static ULONGLONG last_bw = 0;
         const ULONGLONG now = GetTickCount64();
@@ -38087,6 +38748,14 @@ void stream_poll()
     // question: is the bridge holding s.cs long enough to stall the GAME.
     sfdiag::hold_timer r168_poll(sfdiag::SITE_POLL);
     if (!s.armed || s.summarised || s.hc_halt) return;
+    // LR255 (SE1): normally finished long ago - every list is waited for in the poll that sent it. One read.
+    if (s.nf != nullptr &&
+        s.so_watch.look(false, mgpu::gpusafe::fence_now(s.nf->GetCompletedValue(), s.nf_value, false), GetTickCount64(), 10000ull) ==
+            mgpu::gpusafe::carry::stop)
+    {
+        halt_ring_stream(s, "the neural card did not finish its last job within 10 s more");
+        return;
+    }
     // NI2 (LR223): the early start is still running - wait for it without the lock, and let the loop go round.
     if (!s.nr_tried && ni_busy())
     {
@@ -38109,7 +38778,7 @@ void stream_poll()
                 mgpu::diag::info("[MGPU][CAD1] CopyAfterDraw=1 does nothing without the copy queue (CopyQueue=1 or 2).");
             }
         }
-        else if (s.nfence != nullptr && s.fg_on != 0u && s.fg_built && !s.rs_hold)
+        else if (s.nfence != nullptr && s.fg_on != 0u && s.fg_built && !s.rs_hold && !s.sr_gate.holding)
         {
             const unsigned long long arr = (unsigned long long)s.nfence->GetCompletedValue();
             if (arr != ~0ull && arr > s.consumed && arr > s.cq_issued && arr != s.cad_seen)
@@ -38214,9 +38883,40 @@ void stream_poll()
     // Every step announces itself first. The arm markers earned that habit and
     // this is a teardown-and-rebuild of a live NGX feature, which is the exact
     // shape of the P1.0 crash.
-    if (s.sr_rebuild_req != 0u)
+    // LR254 (RB1): "nothing outstanding" is now looked at, not assumed. A late-latched copy is usually on its way
+    // here, held on the GPU until the game's next frame; waiting for it kept the stream lock that frame needs, for
+    // up to 2 s, and then released whatever the wait had said.
+    mgpu::gpusafe::rebuild sr_go = mgpu::gpusafe::rebuild::go;
+    if (s.sr_rebuild_req != 0u && s.sr_on != 0u && s.sr_handle != nullptr)
+    {
+        const bool gone = s.ndev_b != nullptr && FAILED(s.ndev_b->GetDeviceRemovedReason());
+        const auto rd = [&](ID3D12Fence *f, unsigned long long v) {
+            return f == nullptr ? (gone ? mgpu::gpusafe::fence_read::removed : mgpu::gpusafe::fence_read::reached)
+                                : mgpu::gpusafe::fence_now(f->GetCompletedValue(), v, gone); };
+        const bool was = s.sr_gate.holding;
+        sr_go = s.sr_gate.look(rd(s.nf, s.nf_value), rd(s.cqf, s.cqf_value), rd(s.cqf_ui, s.cqf_ui_value), GetTickCount64(), 5000ull);
+        if (sr_go == mgpu::gpusafe::rebuild::later && !was)
+            mgpu::diag::info("[MGPU][C2-SR] rebuild asked for: it is made as soon as the neural card has finished what is on its way. "
+                             "The present setting runs on until then.");
+        if (sr_go == mgpu::gpusafe::rebuild::give_up || sr_go == mgpu::gpusafe::rebuild::removed)
+        {
+            // Nothing was changed yet, so there is nothing to put back but Auto's own place on its ladder.
+            s.sr_rebuild_req = 0u;
+            s.sr_req_quality = -1; s.sr_req_preset = -1; s.sr_req_scale = -1;
+            s.sr_rebuild_last_ok = sr_go == mgpu::gpusafe::rebuild::removed ? 3 : 2;   // LR255
+            if (s.auto_on != 0u)
+                for (unsigned i = 0; i < stream_state::AUTO_RUNGS; ++i)
+                    if (stream_state::AUTO_LADDER[i] == s.sr_scale_pct) s.auto_rung = i;
+            mgpu::diag::error(sr_go == mgpu::gpusafe::rebuild::removed
+                ? "[MGPU][C2-SR] rebuild NOT made: the neural card's device was removed (driver reset or crash). Trying again will not help: restart the game. Nothing is released here."
+                : "[MGPU][C2-SR] rebuild NOT made: the neural card did not finish its work within 5 s (a paused or loading game does that too). "
+                  "Nothing was released and the present setting runs on. Apply it again to try once more.");
+        }
+    }
+    if (s.sr_rebuild_req != 0u && sr_go == mgpu::gpusafe::rebuild::go)
     {
         s.sr_rebuild_req = 0u;
+        s.sr_gate = {};
         if (s.sr_on == 0u || s.sr_handle == nullptr)
         {
             mgpu::diag::warn("[MGPU][C2-SR] rebuild requested but Super Resolution is not "
@@ -38254,33 +38954,8 @@ void stream_poll()
             ID3D12Device *rdev = nullptr;
             { std::lock_guard<std::mutex> g(st().cs); rdev = st().device; }
 
-            // Defensive, and cheap: every path already waits, so this should
-            // return immediately. If it ever does not, the assumption above is
-            // wrong and this is where it will show.
-            if (s.nf != nullptr && s.nev != nullptr && s.nf->GetCompletedValue() < s.nf_value)
-            {
-                mgpu::diag::info("[MGPU][C2-SR] rebuild step 2: GPU 1 still had work "
-                                 "outstanding at poll entry - waiting on its fence. THIS IS "
-                                 "UNEXPECTED; the consumer is supposed to be fully serialised.");
-                s.nf->SetEventOnCompletion(s.nf_value, s.nev);
-                (void)WaitForSingleObject(s.nev, 20000);
-            }
-
-            // OPT2: a late-latched (or mode-2 speculative) unpack may still be
-            // running on the COPY queue, which the direct-queue wait above
-            // does not cover. Drain it before anything is released, and drop
+            // LR254 (RB1): the neural, copy and HUD copy queues were all seen idle above, in this poll. Drop
             // the latch - the frame it holds belongs to the old feature.
-            if (s.cq != nullptr && s.cqf != nullptr && s.nev != nullptr &&
-                s.cqf->GetCompletedValue() < s.cqf_value)
-            {
-                if (SUCCEEDED(s.cqf->SetEventOnCompletion(s.cqf_value, s.nev)))
-                    (void)WaitForSingleObject(s.nev, 2000);
-                else
-                    (void)fence_poll_wait(s.cqf, s.cqf_value, 2000);   // HARDEN1
-            }
-            // LR158 (HC2): the HUD frame's copy list signals its own fence, after cqf.
-            if (s.cqf_ui != nullptr && s.cqf_ui->GetCompletedValue() < s.cqf_ui_value)
-                (void)fence_poll_wait(s.cqf_ui, s.cqf_ui_value, 2000);
             s.ll_pending = 0;
 
             mgpu::diag::info("[MGPU][C2-SR] rebuild step 3: releasing - IF THIS IS THE LAST "
@@ -38659,9 +39334,8 @@ void stream_poll()
         {
             ID3D12CommandList *const bls[1] = { s.nl };
             s.nq->ExecuteCommandLists(1, bls);
-            ++s.nf_value;
-            if(s.arsm_enabled) for(unsigned q=0;q<n;++q) s.arsm_reads[bsl[q]].neural=s.nf_value;
-            bh = s.nq->Signal(s.nf, s.nf_value);
+            if(s.arsm_enabled) for(unsigned q=0;q<n;++q) s.arsm_reads[bsl[q]].neural=s.nf_value+1;   // what nq_signal signals
+            bh = nq_signal(s, "the seal check");   // LR255 (SE1)
             if (SUCCEEDED(bh))
             {
                 const HRESULT beh = s.nf->SetEventOnCompletion(s.nf_value, s.nev);
@@ -38669,10 +39343,14 @@ void stream_poll()
                 // DEFECT E's discipline, unchanged: the one blocking call runs
                 // with the mutex RELEASED, so the game's render thread is free
                 // to record and signal while we are here.
-                lk.unlock();
-                const DWORD bwr = SUCCEEDED(beh) ? WaitForSingleObject(s.nev, 5000)
-                                                 : fence_poll_wait(s.nf, s.nf_value, 5000);
-                lk.lock();
+                DWORD bwr;
+                if (SUCCEEDED(beh)) bwr = nev_wait(s, lk, s.nf_value, 5000);   // LR253 (FW7)
+                else
+                {
+                    lk.unlock();
+                    bwr = fence_poll_wait(s.nf, s.nf_value, 5000);
+                    lk.lock();
+                }
                 if (!s.armed) return;   // REV1: released while we waited unlocked
                 if (bwr != WAIT_OBJECT_0 || fence_device_removed(s.nf)) bh = E_FAIL;
             }
@@ -38763,7 +39441,7 @@ void stream_poll()
         // R257/R258: a fresh vector copy arrived for this slot (MVec=3 path).
         const bool mvec_fresh =
             (s.mvec_mode == 3 && s.mvec_bytes2 != 0 &&
-             s.mvec_slot_valid[slot].load(std::memory_order_acquire) != 0u);
+             s.mvec_mark.holds(slot, f));   // LR264: this frame's, not just any
         const bool run_nr = s.nr_ok && newest;   // NO1: also with the neural stage off (pass-through)
         if (!newest) ++s.nr_skipped;
 
@@ -38832,9 +39510,10 @@ void stream_poll()
             // LR153 (CAD1): no copy armed before its frame has arrived - the hold
             // in stream_poll decides when it starts.
             const bool cad = g_cad_on.load(std::memory_order_relaxed) != 0;
-            const bool spec_ok = s.cq_gated && s.ll_on == 0u && poll_backlog <= 1ull && !s.rs_hold && !cad;
+            const bool idle_wanted = s.rs_hold || s.sr_gate.holding;   // LR254 (RB1): also while an SR rebuild waits
+            const bool spec_ok = s.cq_gated && s.ll_on == 0u && poll_backlog <= 1ull && !idle_wanted && !cad;
             if (s.cq_gated && s.ll_on == 0u && !cad && !spec_ok && s.cq_issued < f + 1) ++s.cq_spec_suppressed;
-            const unsigned long long want = (!s.rs_hold && (spec_ok || completed > f)) ? (f + 1) : f;
+            const unsigned long long want = (!idle_wanted && (spec_ok || completed > f)) ? (f + 1) : f;
             // FIX6: copy f itself if no half holds it, then (when wanted) f+1
             // into the OTHER half. Frames between are never evaluated
             // (newest-only), so they are not copied - upstream walked every
@@ -38927,6 +39606,8 @@ void stream_poll()
         const bool pub_gen = s.fg_ready_gen;
         const unsigned pub_n = s.fg_ready_n;
         const unsigned pub_show = s.fg_ready_show;
+        mgpu::seal_check::publication pub_before;   // LR253 (UP1)
+        pub_before.ready = pub_ready; pub_before.set = pub_k; pub_before.gen = pub_gen; pub_before.count = pub_n; pub_before.show = pub_show;
         s.ns_rf_now = false;   // LR149 (NS1)
         s.hc_wait = false; s.hc_first = false;   // LR156-psc9 (HC1)
         HRESULT h = s.na->Reset();
@@ -39605,6 +40286,19 @@ void stream_poll()
                 // skips every NR/SR/rebuild pass and shows the kept neural frame
                 // warped to this frame (nrreuse.cpp). Which: nr_interval::decide.
                 // Frame generation, the HUD and the present see a normal frame.
+                // LR260 (HG1): as when neural rendering is switched on: every pass, the region pass, SR and the motion estimator
+                // forget their last frame. (nr_first also makes this frame a neural one with NrInterval above 1.)
+                const bool hg_nr_first = s.nr_first;
+                const mgpu::history_gate::follower::act hg = hg_afresh(f);
+                if (hg != mgpu::history_gate::follower::keep) { s.nr_first = true; s.fov_first = true; s.sr_first = true; }
+                // LR261 (HG2): and nothing is generated between the old scene and the new one. Only at the change itself: this
+                // frame has no pair, the next one has, so frame generation goes on in menus. The one flag covers AMD, NVIDIA,
+                // VFG and the built-in one; the jump in the frame number makes AMD's and NVIDIA's own histories start over.
+                if (hg == mgpu::history_gate::follower::afresh_new && s.fg_on != 0u)
+                {
+                    s.fg_prev_valid = false; s.fg_mask_valid = false; g_fd2_break = FD2_BROKEN_OTHER;
+                    if (ext_up(s)) s.fsr_frame_id += 2ull;
+                }
                 const int ne_n = mgpu::nrreuse::interval();
                 bool ne_reuse = false;
                 float mv_el_nr = mv_el;
@@ -39635,6 +40329,8 @@ void stream_poll()
                     ci.age = s.ne.age(gnow);
                     ci.unsettled = mgpu::nrreuse::unsettled();   // LR124 (NA1): false unless NrAdapt=1
                     const mgpu::nr_interval::why nw = mgpu::nr_interval::decide(ci);
+                    if (hg == mgpu::history_gate::follower::afresh)   // LR261: DLSS stopped, HistoryGate=1 - would it have been a reused one?
+                        g_hg_cost.frame(gnow, ci.age, [&](unsigned k, unsigned long long age) { mgpu::nr_interval::in q = ci; q.fresh = s.ne.fresh || hg_nr_first || tf; q.reused_since_nr = k; q.age = age; return mgpu::nr_interval::reuse(q); });
                     mgpu::nrreuse::adapt_step();
                     ne_reuse = nw == mgpu::nr_interval::why::reuse;
                     ne_age = ci.age != 0ull ? ci.age : 1ull;
@@ -40883,7 +41579,7 @@ void stream_poll()
                     g_hud_nr_ok_count.fetch_add(1, std::memory_order_relaxed);
                     g_lat_cap_qpc.store(s.cur_cap_qpc, std::memory_order_relaxed);   // BM1
                     g_lat_seen_qpc.store(s.cur_seen_qpc, std::memory_order_relaxed);   // LR156-psc2 (PS2)
-                    g_lat_slot.store(s.cur_slot, std::memory_order_relaxed);           // LR156-psc3 (PS2)
+                    g_lat_slot.store((int)slot, std::memory_order_relaxed);            // LR156-psc3 (PS2); LR250: this frame's, physical
                     {
                         LARGE_INTEGER rq{}; QueryPerformanceCounter(&rq);
                         g_lat_ne_rec.store((unsigned long long)rq.QuadPart, std::memory_order_relaxed);   // LR156-psc4
@@ -41256,7 +41952,7 @@ void stream_poll()
             s.gb_u_was = s.gb_u_marked;
             s.gb_x_was = (s.ts_ok && run_nr) ? s.gb_x_marked : 0u;
             s.nb_scale_was = s.nb_rec_scale;   // NB3
-            s.ts_slot_was = (s.ts_ok && run_nr) ? s.cur_slot : -1;   // LR156-psc6 (PS3)
+            s.ts_slot_was = (s.ts_ok && run_nr) ? (int)slot : -1;   // LR156-psc6 (PS3); LR250: was the frame before's
 
             mgpu::gputime::end(s.nl, gt_slot);   // GT1
             h = s.nl->Close();
@@ -41444,9 +42140,8 @@ void stream_poll()
                 mgpu::cpuprof::add(mgpu::cpuprof::NR_RECORD, mgpu::cpuprof::qpc() - cp_nr_t0);
                 mgpu::cpuprof::tick();
             }
-            ++s.nf_value;
-            if(s.arsm_enabled) s.arsm_reads[slot].neural=s.nf_value;
-            h = s.nq->Signal(s.nf, s.nf_value);   // also after a withheld package 2: package 1 must drain
+            if(s.arsm_enabled) s.arsm_reads[slot].neural=s.nf_value+1;   // what nq_signal signals
+            h = nq_signal(s, "a frame's neural job");   // also after a withheld package 2: package 1 must drain
             // LR158 (HC2): the frame's outcome is kept apart from this Signal's result.
             const ::mgpu::hcpolicy::frame_result hc_r = ::mgpu::hcpolicy::finish(hc_partial, SUCCEEDED(h), true);
             if (hc_r.timing_discard)   // its end mark and resolve were in package 2
@@ -41513,9 +42208,7 @@ void stream_poll()
                 }
                 else
                 {
-                    lk.unlock();
-                    wr = WaitForSingleObject(s.nev, 5000);
-                    lk.lock();
+                    wr = nev_wait(s, lk, s.nf_value, 5000);   // LR253 (FW7)
                 }
                 g_fp2_nr_done.store(fp2_qpc(), std::memory_order_relaxed);   // LR126 (FP2): the wait returned
                 mgpu::flight::note1(mgpu::flight::B_NRDONE, f, (int)slot, 0.0,   // LR241 (FL1)
@@ -41553,23 +42246,12 @@ void stream_poll()
             // writes VFG's input buffer may still be running - VFG's buffers are not reused.
             if (g_vfgp.on && g_vfgp.input && g_vfgp.executed)
                 mgpu::vfg::abandon("the neural list that writes VFG's input did not complete");
-            g_vfgp.on = false; g_vfg_prev_ok = false;
             // LR149: the frame was recorded but never produced - unpublish it, so the
             // present thread does not take it as ready once consumed moves to f, and
             // break the generators' history (the next frame has no valid previous).
-            if (s.fg_ready == f)
-            {
-                s.fg_ready = pub_ready; s.fg_ready_k = pub_k; s.fg_ready_gen = pub_gen;
-                s.fg_ready_n = pub_n; s.fg_ready_show = pub_show;
-            }
-            if (s.fg_on != 0u)
-            {
-                s.fg_prev_valid = false;
-                if (ext_up(s)) s.fsr_frame_id += 2ull;
-                g_fd2_break = FD2_BROKEN_NOT_RUN;
-            }
-            mgpu::vfg_hud::reset_history();
+            // LR253 (UP1): nor is nr_final drawn for it.
             ++s.nr_lost; s.consumed = f;   // OPT3: was uncounted
+            frame_withdraw(s, f, pub_before);
             // REV6: a timed-out wait leaves the list possibly still running.
             // Resetting its allocator for the next frame would be undefined
             // (and a way to remove the device), so stop this poll here; the
@@ -41579,8 +42261,22 @@ void stream_poll()
         }
 
         // D1: one checker, two callers. See seal_consume.
-        seal_consume(s, f, slot, run_nr, use_cq, ii);
+        // LR250 (SK1): the seal came back with the work just waited for, so this is the last
+        // moment before the frame is published (fg_ready == consumed; the gate's consumed !=
+        // presented) and it costs no wait.
+        const mgpu::seal_check::verdict sv = seal_consume(s, f, slot, run_nr, use_cq, ii);
         s.consumed = f;
+        if (run_nr)
+        {
+            const bool sv_ok = mgpu::seal_check::ok(sv);
+            const bool stop = s.sc_run.note(sv_ok);
+            if (sv_ok && s.ps_ne_f == f) g_bm_cap_qpc.store(s.cur_cap_qpc, std::memory_order_relaxed);   // LR251 (BM7): a frame the final pass wrote
+            if (!sv_ok)
+            {
+                seal_refused(s, f, sv, pub_before, stop);
+                if (stop) return;
+            }
+        }
     }
 
     // OPT5 timing: one sample per newly consumed frame (the newest only - a
@@ -41720,9 +42416,10 @@ void stream_poll()
         snprintf(line, sizeof line,
                  "[MGPU][SEAL] summary: produced=%llu consumed=%llu new=%llu dropped=%llu "
                  "reordered=%llu overrun=%llu bad_magic=%llu contract=%llu alias=%llu "
-                 "resync=%llu fault=\"%s\"%s seal_version=%u",
+                 "resync=%llu refused=%llu (unreadable=%llu unexpected=%llu) fault=\"%s\"%s seal_version=%u",
                  s.produced, s.consumed, s.lat_n, s.dropped, s.reordered,
-                 s.overrun, s.bad_magic, s.contract, s.alias, s.resync, s.fault,
+                 s.overrun, s.bad_magic, s.contract, s.alias, s.resync, s.sc_tally.refused, s.sc_tally.of(mgpu::seal_check::verdict::unreadable),
+                 s.sc_tally.of(mgpu::seal_check::verdict::unexpected), s.fault,
                  s.fault_unimpl ? " (an UNIMPLEMENTED fault was requested - see the error above; "
                                   "this ran clean and proves nothing about the checker)" : "",
                  SEAL_VERSION);

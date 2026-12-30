@@ -45,6 +45,8 @@ own risk.
 **Performance and smoothness**
 - Late-latch, background staging copies and a dedicated copy queue, so frames reach the
   second card without holding up the game.
+- Less delay in DirectX 12 games (`SendSooner=1`, off by default): the second card hears of each
+  frame at once instead of one game frame later.
 - Neural rendering at a reduced resolution with detail rebuild, and a dynamic resolution
   that drops when frame pairs start arriving late and climbs back when they don't.
 - Even frame cadence when the second card cannot show every game frame.
@@ -103,7 +105,9 @@ your `nvngx_dlssnr.dll` - is available to Patreon supporters.
    Local Policies > User Rights Assignment > Lock pages in memory, add your user, then
    restart Windows. The bridge can then use large memory blocks for the copies between the
    cards, which keeps their speed even. Without it the bridge still works, with ordinary memory.
-7. Set the game's resolution before the bridge starts; restart the game after changing it.
+7. In a DirectX 12 game, try `SendSooner=1` (panel: Latency And Display > Copy, Queue And
+   Late-Latch). See "Less delay" below.
+8. Set the game's resolution before the bridge starts; restart the game after changing it.
    Changing DLSS quality or the DLSS model while playing is fine - the bridge follows it.
 
 ## Measured
@@ -121,6 +125,17 @@ dynamic neural resolution settling at 66-67%. Your numbers will differ.
 
 PresentMon, picture window on top: 99.9% of frames on independent flip, 1.9 ms from
 Present to screen, G-SYNC active.
+
+**Less delay (`SendSooner=1`),** the same two cards, LR264, 4x frame generation:
+
+| Game | Measured | Off | On |
+|---|---|---|---|
+| RoboCop: Rogue City - Unfinished Business, capped at 45 | until a frame reaches the second card | 27 ms | 5.5 ms |
+| Black Myth: Wukong Benchmark Tool, capped at 40 | until the second card starts on a frame | 50 ms | 26 ms |
+
+The shown frames were as even as before in both. In some games they were less even, so it is off by
+default. It does nothing in Cyberpunk 2077, whose way of showing frames does not allow it. In
+DirectX 11 games it measures first and switches itself on only when it helps.
 
 ## Hotkeys
 
@@ -144,6 +159,14 @@ All of them can be changed in the panel's hotkey section: Ctrl and/or Alt with A
 | CTRL+ALT+C / S | clock / stopwatch |
 
 ## If a game misbehaves
+
+**A trace of the old scene after loading or a cut.** Set `HistoryGate=1`: neural rendering then forgets
+the old picture there. Experimental, off by default.
+
+**CTRL+ALT is used by the game itself.** In games that read the keyboard directly, the bridge holds the
+game's keyboard and mouse back for up to 0.7 seconds when CTRL and ALT go down together, so that a hotkey
+like CTRL+ALT+H does not also press H. Add `HotkeyHoldMs=0` to `mgpu.ini` to hold back only from the
+hotkey itself, or `HotkeyHold=0` to switch this off.
 
 **Rougher than usual in one session.** Frames are copied between the cards through system
 memory, and some launches get slower memory than others. Restart Windows and try again; large
@@ -182,7 +205,8 @@ The ReShade and NGX headers are fetched at the commits pinned in `VENDOR_LOCK.md
 
 ## License and credit
 
-MIT, as upstream. The add-on, its design and its 0.2.5 code are Marcelo Guibout's
+MIT, as upstream. The idea of letting the game's own DLSS say when to start afresh (`HistoryGate`) is
+upstream 0.4.0's; the code is new. The add-on, its design and its 0.2.5 code are Marcelo Guibout's
 ([maohgad-web](https://github.com/maohgad-web)). The panel over the picture
 (`src/live_panel.cpp`) comes from upstream 0.4.0, where it was contributed by
 [NO1950](https://github.com/NO1950). This fork's changes are by davidm71.

@@ -27,7 +27,7 @@ namespace mgpu { namespace pace_source {
 // recording its neural job - splitting the neural stage into wait / record / GPU + frame gen.
 struct sample { double cap_ms, seen_ms, t0_ms; int slot = -1; double start_ms = 0.0, rec_ms = 0.0; };
 
-static const int MAX_SLOTS = 8;
+static const int MAX_SLOTS = 12;   // LR250: physical slots, spare ones too
 struct slot_stats
 {
     unsigned n = 0, late = 0; double transfer = 0.0, neural = 0.0;   // sums until report

@@ -300,6 +300,45 @@ if(MGPU_BUILD_TESTS)
     add_executable(mgpu_exit_detect_test tests/exit_detect_test.cpp)
     target_include_directories(mgpu_exit_detect_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     add_test(NAME mgpu_exit_detect_test COMMAND mgpu_exit_detect_test)
+    # LR247 (SA2): when a finished frame is announced to the second card.
+    add_executable(mgpu_send_sooner_test tests/send_sooner_test.cpp)
+    target_include_directories(mgpu_send_sooner_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_send_sooner_test COMMAND mgpu_send_sooner_test)
+    find_package(Threads REQUIRED)
+    # LR264 (LM1): a mid-frame copy at the moment the next ring slot is handed over.
+    add_executable(mgpu_lane_mark_test tests/lane_mark_test.cpp)
+    target_include_directories(mgpu_lane_mark_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(mgpu_lane_mark_test PRIVATE Threads::Threads)
+    add_test(NAME mgpu_lane_mark_test COMMAND mgpu_lane_mark_test)
+    # LR263 (HK17): hotkeys kept from a game that reads raw input.
+    add_executable(mgpu_hotkey_hold_test tests/hotkey_hold_test.cpp)
+    target_include_directories(mgpu_hotkey_hold_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_hotkey_hold_test COMMAND mgpu_hotkey_hold_test)
+    # LR262 (CG1): the vector copy and the HUD-less copy do not keep each other out.
+    add_executable(mgpu_copy_gate_test tests/copy_gate_test.cpp)
+    target_include_directories(mgpu_copy_gate_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    target_link_libraries(mgpu_copy_gate_test PRIVATE Threads::Threads)
+    add_test(NAME mgpu_copy_gate_test COMMAND mgpu_copy_gate_test)
+    # LR260 (HG1): when DLSS 5 starts afresh.
+    add_executable(mgpu_history_gate_test tests/history_gate_test.cpp)
+    target_include_directories(mgpu_history_gate_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_history_gate_test COMMAND mgpu_history_gate_test)
+    # LR258 (SA7): SendSooner in D3D11 games, measured and chosen.
+    add_executable(mgpu_sooner_governor_test tests/sooner_governor_test.cpp)
+    target_include_directories(mgpu_sooner_governor_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_sooner_governor_test COMMAND mgpu_sooner_governor_test)
+    # LR256 (SE2): taking the picture away after a stop.
+    add_executable(mgpu_stop_policy_test tests/stop_policy_test.cpp)
+    target_include_directories(mgpu_stop_policy_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_stop_policy_test COMMAND mgpu_stop_policy_test)
+    # LR252 (FW6): the scene time of a shown frame.
+    add_executable(mgpu_scene_time_test tests/scene_time_test.cpp)
+    target_include_directories(mgpu_scene_time_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_scene_time_test COMMAND mgpu_scene_time_test)
+    # LR250 (SK1): what the seal in a frame's slot says, and what may be shown.
+    add_executable(mgpu_seal_check_test tests/seal_check_test.cpp)
+    target_include_directories(mgpu_seal_check_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_seal_check_test COMMAND mgpu_seal_check_test)
     # LR1 (LR97): following a vector / depth size or format change in play.
     add_executable(mgpu_live_resize_test tests/live_resize_test.cpp)
     target_include_directories(mgpu_live_resize_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
