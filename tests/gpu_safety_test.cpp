@@ -4,6 +4,7 @@
 #include "gpu_safety.hpp"
 #include <cstdio>
 #include <initializer_list>
+#include <limits>
 
 using namespace mgpu::gpusafe;
 
@@ -319,7 +320,7 @@ int main()
     // LR255: the coarse late-latch wait ends with the shared 5 s too
     CHECK(capped_ms(3.5, 5000) == 3); CHECK(capped_ms(7200.5, 5000) == 5000); CHECK(capped_ms(7200.5, 40) == 40);
     CHECK(capped_ms(0.0, 5000) == 0); CHECK(capped_ms(-4.0, 5000) == 0); CHECK(capped_ms(12.0, 0) == 0); CHECK(capped_ms(1e18, 5000) == 5000);
-    { const double zero = 0.0; CHECK(capped_ms(zero / zero, 5000) == 0); }
+    CHECK(capped_ms(std::numeric_limits<double>::quiet_NaN(), 5000) == 0);   // not 0.0 / 0.0: MSVC refuses it (C2124)
     for (double lead : { 0.4, 8.0, 4999.0, 5200.0, 90000.0 })
     {   // both parts together, a job that never ends
         unsigned long long now = 0; auto clk = [&] { return now; }; auto rd = [&] { return 6ull; };
