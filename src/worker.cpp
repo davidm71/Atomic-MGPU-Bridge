@@ -2168,7 +2168,7 @@ namespace
         // blocks and the driver snippet DLL - and then the line below released
         // the device underneath them. That is the second-launch crash.
         mgpu::gpu1::fg_present_stop();       // FG2: before anything it presents with goes
-        mgpu::gpu1::stream_shutdown();
+        mgpu::gpu1::stream_shutdown("the bridge thread");
         mgpu::gpu1::late_latch_shutdown();   // HARDEN2: bridge thread, loop has exited
         mgpu::gpu1::release_game_device_refs();   // EX1 (IN89): after the stream let go of GPU 0, no lock held
 

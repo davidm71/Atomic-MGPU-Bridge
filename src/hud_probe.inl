@@ -1315,8 +1315,16 @@ void note_frame(void *effect_runtime_ptr, void *command_list_ptr)
         {
             g_hl_lock.store(0); g_hl_vote.store(0); g_hl_streak.store(0);
             g_hl_unlocks.fetch_add(1);
-            mgpu::diag::info("[MGPU][HL1] scene texture not seen for 300 frames - unlocked, "
-                             "looking again (frames run with the HUD in the meantime).");
+            // LR267: once per absence. The follow rule takes the old texture up again on the next frame, so this ran on
+            // every frame of a loading screen: 2,954 of the 4,971 lines of a Cyberpunk 2077 log.
+            static unsigned long long said_for = ~0ull;   // the last copy it was said about; the game's presents come one at a time
+            const unsigned long long last_copy = g_hl_fire_frame.load(std::memory_order_relaxed);
+            if (last_copy != said_for)
+            {
+                said_for = last_copy;
+                mgpu::diag::info("[MGPU][HL1] scene texture not seen for 300 frames - unlocked, "
+                                 "looking again (frames run with the HUD in the meantime).");
+            }
         }
         if ((g_frame % 3600ull) == 1800ull)
         {

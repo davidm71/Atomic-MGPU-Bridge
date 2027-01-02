@@ -36,6 +36,10 @@ namespace gamepresent
 
 void attach(IUnknown *game_swapchain);   // the game's native D3D12 swap chain, at init (and after a resize)
 void detach(IUnknown *game_swapchain);   // the same chain, at destroy (and before a resize)
+// PG5 (LR272): a D3D11 game's swap chain, with the same private table but only for the guard: every Present goes to Windows,
+// none is ever skipped. Needs PresentGuard and PresentGuardGame; PresentGuardDX11=0 turns it off alone.
+void attach_guard(IUnknown *game_swapchain);
+void detach_guard(IUnknown *game_swapchain);
 void bridge_presented();                 // the bridge thread, after each S_OK Present
 bool on();                               // GamePresentSkip=1 (read once)
 void stop_session(const char *why);      // LR158: skipping off for the rest of the session (the stream stopped)

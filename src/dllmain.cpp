@@ -125,6 +125,7 @@ const char *about_build()   { return MGPU_SOURCE_TAG ", built " __DATE__; }
 #include "adapter.hpp"
 #include "diag.hpp"
 #include "gpu1_context.hpp"
+#include "nr_blend.hpp"   // BL1 (LR273)
 #include "calibrator.hpp"
 #include "probe.hpp"
 #include "hud_probe.hpp"   // HUD1
@@ -150,6 +151,7 @@ const char *about_build()   { return MGPU_SOURCE_TAG ", built " __DATE__; }
 #include "mgpu_runtime_flags.hpp"   // RF1
 #include "live_runtimes.hpp"   // LV1 / BR2 (LR224)
 #include "depth_small.hpp"     // SD1 (LR239)
+#include "depth_grab.hpp"      // GD1 (LR277)
 #include "live_panel.hpp" // PP1: PanelOverPicture (upstream 0.4.0, NO1950)
 #include "gamepresent.hpp" // GP1 (experiment)
 #include <shellapi.h>     // SS1: open the captures folder
@@ -623,6 +625,8 @@ static void on_init_swapchain(reshade::api::swapchain *swapchain, bool resize)
                 // mode - the gate now reads which card the window's display is on.
                 if (mgpu::dx11producer::on()) { if (void *ghwnd0 = (void *)swapchain->get_hwnd()) mgpu::gpu1::set_game_hwnd(ghwnd0); }
                 if (mgpu::dx11producer::on()) note_game_fullscreen(swapchain, "D3D11 game chain at init");   // R241d
+                if (mgpu::dx11producer::on())   // PG5 (LR272)
+                    mgpu::gamepresent::attach_guard(reinterpret_cast<IUnknown *>(static_cast<uintptr_t>(swapchain->get_native())));
                 if (mgpu::dx11producer::on())
                     { rv_w = bd0.texture.width; rv_h = bd0.texture.height; rv_px = bd0.texture.format == reshade::api::format::r16g16b16a16_float ? 8u : 4u; }
                 mgpu::mvec_census::init(bd0.texture.width, bd0.texture.height);   // R253: off unless MVecCensus=1
@@ -1804,6 +1808,10 @@ static void draw_mgpu_overlay_body(reshade::api::effect_runtime *)
             ImGui::SameLine();
             if (ui_tip(ImGui::RadioButton("At the change only##hg", &hg, 2), "The same, but loading screens and menus themselves are blended as before.\nTry it if they shimmer with 'Start afresh'. Live."))
                 mgpu::gpu1::ui_set_history_gate(2);
+            bool mr = mgpu::gpu1::ui_menu_rest() != 0;   // MR1 (LR265)
+            if (ui_tip(ImGui::Checkbox("Rest in game menus and loading screens (experiment)##mr", &mr), "Neural rendering pauses while the game's own DLSS is stopped: menus,\nloading screens, films. Cooler and quieter, and no traces of the scene\nbefore. The picture's look changes there. Menus with the 3D scene still\nrunning behind them keep it. Needs DLSS on in the game. Live. [MGPU][MR1]"))
+                mgpu::gpu1::ui_set_menu_rest(mr ? 1 : 0);
+            if (mr && mgpu::gpu1::ui_menu_resting()) { ImGui::SameLine(); ImGui::TextDisabled("Resting now."); }
         }
 
         // ---- Passes ----
@@ -1967,6 +1975,37 @@ static void draw_mgpu_overlay_body(reshade::api::effect_runtime *)
                 mgpu::gpu1::ui_set_color_strength(cs);
             ImGui::TextDisabled("1.00 = the neural colours. Lower keeps its lighting but restores");
             ImGui::TextDisabled("the game's own hue and saturation (skin, cloth, foliage).");
+        }
+
+        // BL1 (LR273): blending. Live; written to mgpu.ini.
+        {
+            mgpu::nrblend::settings b = mgpu::nrblend::get();
+            const mgpu::nrblend::settings was = b;
+            auto save = [&]
+            {
+                mgpu::nrblend::set(b);
+                if (b.on != was.on) (void)mgpu::gpu1::ui_ini_write("NrBlend", b.on ? 1 : 0);
+                if (b.amount != was.amount) (void)mgpu::gpu1::ui_ini_write("NrBlendAmount", b.amount);
+                if (b.detail != was.detail) (void)mgpu::gpu1::ui_ini_write("NrBlendDetail", b.detail);
+                if (b.brighten != was.brighten) (void)mgpu::gpu1::ui_ini_write("NrBlendBrighten", b.brighten);
+                if (b.darken != was.darken) (void)mgpu::gpu1::ui_ini_write("NrBlendDarken", b.darken);
+            };
+            bool ch = ui_tip(ImGui::Checkbox("Blend with the game's picture (experimental)", &b.on),
+                             "Chooses which part of DLSS 5's change you see, on top of the game's own picture.\n"
+                             "Off = DLSS 5's picture as it is. Costs a little time on the second GPU, none when off.");
+            if (b.on)
+            {
+                ch |= ui_tip(ui_slider_int("Amount##bl", &b.amount, 0, 100, "%d%%"), "How much of the whole change. 0 = the game's own picture.");
+                ch |= ui_tip(ui_slider_int("Fine detail##bl", &b.detail, 0, 150, "%d%%"), "The small-scale part: texture and sharpening. Lower it when the picture\nlooks oversharpened; the new lighting stays.");
+                ch |= ui_tip(ui_slider_int("Brighter parts##bl", &b.brighten, 0, 100, "%d%%"), "How much of what DLSS 5 makes brighter.");
+                ch |= ui_tip(ui_slider_int("Darker parts##bl", &b.darken, 0, 100, "%d%%"), "How much of what DLSS 5 makes darker. Lower it for dark rims and lost shadows.");
+                if (ui_tip(ImGui::SmallButton("Reset##bl"), "Fine detail 60%, everything else 100%."))
+                { b = mgpu::nrblend::DEFAULTS; b.on = true; ch = true; }
+                if (!mgpu::nrblend::runs(b)) ImGui::TextDisabled("All at 100%: this is DLSS 5's own picture.");
+                else if (const float bc = mgpu::nrblend::cost_ms(mgpu::nrblend::needs_broad(b)); bc > 0.0f)   // LR278
+                    ImGui::TextDisabled("Takes %.2f ms on the second GPU.", bc);
+            }
+            if (ch) save();
         }
 
         // NE1: neural rendering on 1 of every N frames. Live; written to mgpu.ini.
@@ -2764,9 +2803,52 @@ static void draw_mgpu_overlay_body(reshade::api::effect_runtime *)
                 if (st2[0] != 0) ImGui::TextDisabled("%s", st2);
             }
 
+            // QT1 (LR265): a shorter queue on the game's card, live.
+            {
+                int qt = mgpu::gpu1::ui_queue_trim();
+                ImGui::TextUnformatted("Game's queue");
+                ImGui::SameLine();
+                if (ui_tip(ImGui::RadioButton("As before##qt", &qt, 0), "The game may prepare a few frames ahead of its card."))
+                    mgpu::gpu1::ui_set_queue_trim(0);
+                ImGui::SameLine();
+                if (ui_tip(ImGui::RadioButton("Short, automatic##qt", &qt, 1),
+                           "Experiment. For games that run without a frame cap: the game waits for its\n"
+                           "previous frame, so fewer frames queue up and the picture follows the mouse\n"
+                           "sooner. Compared with and without it for about 30 seconds of play first, and\n"
+                           "used only if the game does not get slower. With the Limiter holding the game\n"
+                           "there is no queue and nothing happens. Live. Logged as [MGPU][QT1]."))
+                    mgpu::gpu1::ui_set_queue_trim(1);
+                ImGui::SameLine();
+                if (ui_tip(ImGui::RadioButton("Short, always##qt", &qt, 2), "The same without measuring. For benchmarking."))
+                    mgpu::gpu1::ui_set_queue_trim(2);
+                const char *st3 = mgpu::gpu1::ui_queue_trim_state();
+                if (st3[0] != 0) ImGui::TextDisabled("%s", st3);
+            }
+
             // SD1 / SD2 (LR239): the depth map's edges and size, live.
             {
             ImGui::SeparatorText("Depth Map");
+                {   // GD1 (LR277)
+                    int g = mgpu::depth_grab::mode();
+                    ImGui::TextUnformatted("Taken from");
+                    ImGui::SameLine();
+                    if (ui_tip(ImGui::RadioButton("Automatic##dsrc", &g, 2),   // LR281
+                               "The mod looks at both maps while you play and decides: the game's own while it\n"
+                               "is good, ReShade's otherwise. Recommended. Live. Logged as [MGPU][GD1]."))
+                        mgpu::depth_grab::set_mode(2);
+                    ImGui::SameLine();
+                    if (ui_tip(ImGui::RadioButton("Game's DLSS##dsrc", &g, 1),
+                               "Always, in DirectX 12 games with DLSS on. The depth map is taken at the\n"
+                               "moment the game hands it to its own DLSS. For games where ReShade's map is\n"
+                               "wrong by the end of the frame (007 First Light): Temporal Stabilization then\n"
+                               "starts over all the time and edges suffer. Live. Logged as [MGPU][GD1]."))
+                        mgpu::depth_grab::set_mode(1);
+                    ImGui::SameLine();
+                    if (ui_tip(ImGui::RadioButton("ReShade##dsrc", &g, 0), "Always ReShade's depth map, at the end of the frame, as before LR277. Live."))
+                        mgpu::depth_grab::set_mode(0);
+                    const char *gs = mgpu::depth_grab::state();
+                    if (gs[0] != 0) ImGui::TextDisabled("%s", gs);
+                }
                 int e = mgpu::gpu1::ui_depth_edges();
                 ImGui::TextUnformatted("Edges");
                 ImGui::SameLine();
@@ -5500,6 +5582,7 @@ static void on_present(reshade::api::command_queue *queue,
     if (swapchain != nullptr && hp_is_game_chain(swapchain) && mgpu::hotkeys::hold_game_input())
         if (auto *grt = (reshade::api::effect_runtime *)g_live_rts.callable(swapchain->get_native(), g_rt_game))   // LV1
             grt->block_input_next_frame();
+        else mgpu::hotkeys::hold_not_possible();   // LR270 (HK18)
 
     if (swapchain != nullptr && (mgpu::gpu1::dcomp_explicit_off_single_display() ||
                                  (mgpu::live_panel::on() && mgpu::gpu1::dcomp_overlay_mode()) ||   // PP1
@@ -5599,6 +5682,7 @@ static void on_present(reshade::api::command_queue *queue,
                 mgpu::hotkeys::hold_game_input())
                 if (auto *grt = (reshade::api::effect_runtime *)g_live_rts.callable(swapchain->get_native(), g_rt_game))   // LV1
                     grt->block_input_next_frame();
+                else mgpu::hotkeys::hold_not_possible();   // LR270 (HK18)
 
     // R138. Log-only. Nothing below changes what the bridge does.
     if (swapchain == nullptr || g_r138_said.load(std::memory_order_relaxed)) return;
@@ -6283,6 +6367,8 @@ static void on_destroy_swapchain(reshade::api::swapchain *swapchain, bool resize
     if (swapchain != nullptr && !resize) g_own_chain.gone(swapchain->get_native());   // BR1
     if (swapchain != nullptr && mgpu::gamepresent::on())   // GP1: only acts on the chain it attached to
         mgpu::gamepresent::detach(reinterpret_cast<IUnknown *>(static_cast<uintptr_t>(swapchain->get_native())));
+    if (swapchain != nullptr)   // PG5 (LR272): the same, for a D3D11 game's chain
+        mgpu::gamepresent::detach_guard(reinterpret_cast<IUnknown *>(static_cast<uintptr_t>(swapchain->get_native())));
     if (mgpu::dx11probe::on() && swapchain != nullptr &&
         mgpu::dx11probe::is_chain(reinterpret_cast<void *>(static_cast<uintptr_t>(swapchain->get_native()))))
         mgpu::dx11probe::shutdown();
@@ -6311,13 +6397,23 @@ static void on_destroy_device(reshade::api::device *device)
     {
         mgpu::diag::info("[MGPU][T3] D3D11 game device released - signaling bridge thread "
                          "teardown (final log lines are best effort)");
-        mgpu::gpu1::stream_shutdown();
+        // NX2 (LR274): the game made its own DLSS on this device. Its last release, inside Windows' d3d11.dll, then faults (LR272
+        // and LR273, AtomicPatternLab, 2 of 2, 10 ms after the stream's release; never in a D3D11 game without DLSS). One
+        // reference is kept: ReShade's own last Release, right after this event, then ends nothing. Windows takes the device
+        // back with the process. A game that only changes devices keeps one empty device; the stream does not come back in either case.
+        const bool keep11 = mgpu::calibrator::game_dlss_d3d11();
+        if (keep11)
+            reinterpret_cast<IUnknown *>(static_cast<uintptr_t>(device->get_native()))->AddRef();
+        mgpu::gpu1::stream_shutdown("the game's DirectX 11 device");
         mgpu::worker::stop();
-        mgpu::dx11producer::shutdown();
+        mgpu::dx11producer::shutdown(keep11);
         mgpu::dx11producer::allow_again();   // DXR1 (LR229)
         mgpu::mvec_census::shutdown();   // R253: unregisters its events; nothing of its own on the device
         mgpu::tex_census::shutdown();    // R279: the instrument's events, if on
         mgpu::mvec_extract::shutdown();  // R280: releases its objects, writes MVecExtract if decided
+        if (keep11)
+            mgpu::diag::info("[MGPU][NX2] the game's DirectX 11 device is kept alive for Windows to end, because the game used its own DLSS "
+                             "on it. ReShade's line 'Reference count ... is inconsistent' after this is expected.");
         return;
     }
 
@@ -6356,7 +6452,7 @@ static void on_destroy_device(reshade::api::device *device)
                 // uses and returns early when there is nothing left, so the
                 // ordered teardown finding it already done is the normal case
                 // rather than an error.
-                mgpu::gpu1::stream_shutdown();
+                mgpu::gpu1::stream_shutdown("the game's DirectX 12 device");
 
                 mgpu::worker::stop();
                 mgpu::tex_census::shutdown();    // R279: the instrument's events, if on (D3D12 game device)
@@ -6626,7 +6722,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
             mgpu::diag::info("[MGPU][T3] FreeLibrary unload - closing the NGX session from "
                              "DllMain, because ReShade does not always raise destroy_device "
                              "and an unclosed session poisons the next launch.");
-            mgpu::gpu1::stream_shutdown(1000);   // REV: bounded under the loader lock
+            mgpu::gpu1::stream_shutdown("ReShade unloading the add-on", 1000);   // REV: bounded under the loader lock
             // REV: threads cannot be joined here; at least make sure Windows
             // stops calling our low-level hook callbacks once this image is gone.
             mgpu::framewarp::emergency_unhook();

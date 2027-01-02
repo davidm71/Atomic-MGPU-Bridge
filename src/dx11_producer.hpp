@@ -64,7 +64,8 @@ namespace mgpu::dx11producer
 
     // destroy_device of the D3D11 game device: the stream has been shut down
     // first (dllmain mirrors the D3D12 teardown), then this.
-    void shutdown();
+    // keep (NX2, LR274): nothing made on the game's device is released - it is closing with its own DLSS.
+    void shutdown(bool keep = false);
 
     // init_swapchain again on a D3D11 chain after init: a resize. The armed
     // stream was sized from the first chain; this build stops the producer

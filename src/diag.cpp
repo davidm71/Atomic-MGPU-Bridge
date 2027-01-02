@@ -37,6 +37,11 @@ const char *const kRelease[] = {
     "[MGPU][RC1]",                         // RC1: resolution changed after the stream started - restart
     "[MGPU][PG1]",                         // PG1 (LR99): the bridge's own Present guard - on, off, or a step-over
     "[MGPU][PG2]",                         // PG2 (LR103): the game's Present guard - a step-over or why not
+    "[MGPU][VH1]",                         // VH1 (LR275): started on rotating vector textures
+    "[MGPU][NX2]", "[MGPU][BL1]",                         // BL1 (LR273): blending
+    "[MGPU][PG4]", "[MGPU][PG5]",          // PG5 (LR272): the guard on a D3D11 game's own Present
+    "[MGPU][DD1]",                         // DD1 (LR268): the depth direction the game announced (once per arm)
+    "[MGPU][GD1]",                         // GD1 (LR277): the depth map from the game's DLSS call - not with DepthGrabFromDLSS=0
     "[MGPU][SD1]", "[MGPU][SD2]",          // SD1 / SD2 (LR239): SmallDepth, DepthEdges - only when used
     "[MGPU][MV1]",                         // MV1 (LR242): the arm refused a texture that cannot be motion vectors - only when it happens
     "[MGPU][HG1]",                         // HG1 (LR260): DLSS 5 starts afresh after loading, menus, cuts (first 40 a session)

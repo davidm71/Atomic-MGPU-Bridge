@@ -66,6 +66,7 @@ void ring_reserve_start(unsigned w, unsigned h, unsigned pixel_bytes, bool d3d11
 // 2 NR gets the small one. DepthEdges: 0 blended, 1 nearest. The region: what the depth tap drew this frame, w<<16|h, 0 = all.
 int  ui_send_sooner(); void ui_set_send_sooner(int v);   // LR247 (SA2)
 const char *ui_send_sooner_state();
+int  ui_queue_trim(); void ui_set_queue_trim(int v); const char *ui_queue_trim_state();   // LR265 (QT1): QueueTrim, live
 void stream_on_submitted();   // the game's own Present, on its thread
 // SA7 (LR258): D3D11 games. The producer submits the copy itself, so it announces the frame itself, right after that.
 void stream_on_submitted_d3d11();
@@ -141,7 +142,8 @@ bool picture_hidden_for_resize();
     // REV: lock_timeout_ms > 0 (DllMain): give up instead of blocking when the
     // bridge thread holds the stream lock - it may be inside an NGX call that
     // needs the loader lock this caller holds.
-    void stream_shutdown(unsigned lock_timeout_ms = 0);
+    // who: for the log. NX1 (LR274): what becomes of DLSS 5's objects is decided in here, the same for every caller.
+    void stream_shutdown(const char *who, unsigned lock_timeout_ms = 0);
 
     void shutdown(bool release_dev = true);
     // XD1 (LR216-rs691): the GPU 1 device's last reference, released only after
@@ -863,6 +865,7 @@ void ui_set_mvec_mode(int mode);
 //     artifact largely goes at 2, it IS the model's own misaligned history.
 void ui_set_pass_reset(int mode);
 int  ui_history_gate(); void ui_set_history_gate(int v);   // HG1 (LR260): HistoryGate 0 / 1 / 2, live
+int  ui_menu_rest(); void ui_set_menu_rest(int v); bool ui_menu_resting();   // MR1 (LR265): NrMenuRest, live
 
 // which: 0 dx, 1 dy, 2 scaleX, 3 scaleY. Sign and units are NVIDIA's
 // convention, cannot be read back, and are live for exactly that reason.

@@ -297,6 +297,10 @@ unsigned long long eval_copies();
 // scene has started evaluating. own_reflex's Streamline wait reads it once
 // per present while it waits. Lock-free: one load.
 unsigned long long scene_captures();
+// VH1 (LR275): while the arm waits for the game's vectors, each evaluate of the scene's DLSS notes its vector texture's size and
+// format (vector_hold.hpp, pack) and its handle. Off: one load per evaluate. Lock-free.
+void vector_watch(bool on);
+unsigned long long vector_note(unsigned long long &handle);
 // R281. The calibrator's hooks are in (install ran, uninstall has not), so
 // scene_captures() can move. Lock-free: one load.
 bool installed();
@@ -305,6 +309,10 @@ bool installed();
 // gpu1_context waits (bounded) before its own Init while one is in flight.
 bool game_ngx_init_in_flight();
 bool game_ngx_init_seen();
+// LR267 (DD1): the create flags the game gave its own DLSS (or Ray Reconstruction). False: none from the
+// feature that is alive now (LR268). Lock-free.
+bool game_create_flags(unsigned int &flags);
+bool game_dlss_d3d11();   // NX1 (LR272): the game itself created its scene's DLSS on D3D11 this session
 
 void set_jitter_mode(int mode);
 

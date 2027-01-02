@@ -1937,6 +1937,11 @@ __declspec(noinline) long guarded_game_present(void *fn, IDXGISwapChain *sc, uns
     return (long)hr;
 }
 
+bool game_present_guard_on()
+{
+    return g_pg_mode.load(std::memory_order_relaxed) != 0 && g_pg2_mode.load(std::memory_order_relaxed) != 0;
+}
+
 void set_present_slots(uintptr_t present_slot, uintptr_t present1_slot)
 {
     g_pg_slot[0].store(present_slot, std::memory_order_release);

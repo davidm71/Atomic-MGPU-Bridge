@@ -180,6 +180,7 @@ enum state
 // somebody made, so it gets the neutral field: stated plainly, not scolded.
 #define MGPU_E205_L1 "ERROR 205"
 #define MGPU_E205_L2 "NO MGPU.INI BESIDE THE ADD-ON - COPY IT FROM THE ZIP"
+#define MGPU_E205B_L2 "MGPU.INI IS TOO BIG AND IS IGNORED - USE THE ONE FROM THE ZIP"   // LR269
 
 // R189-B. The neural stage and the game ended up on the SAME adapter. The
 // add-on refuses to arm rather than running both loads on one card, because

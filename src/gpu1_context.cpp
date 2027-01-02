@@ -58,7 +58,9 @@
 #include "d3dc.hpp"   // FD1
 #pragma comment(lib, "version.lib")
 #include "calibrator.hpp"   // R104: jitter compensation
+#include "close11.hpp"      // NX1 (LR274): what is kept when a D3D11 game with its own DLSS closes
 #include "mgpu_ini_parser.hpp"
+#include "ini_edit.hpp"          // LR271
 #include "lp_policy.hpp"   // LR168: RingLargePages decisions
 #include "tray.hpp"     // TR1
 #include "screen.hpp"   // R108: the idle screen. Compiled since R108, called since V26.
@@ -72,6 +74,7 @@
 #include "gamepresent.hpp" // GP1
 #include "cursormap.hpp"  // MC1: the pointer on the enlarged picture
 #include "dx11_producer.hpp"   // 0.3.1 backport: HudLess is D3D12-only
+#include "nr_blend.hpp"   // LR273 BL1: which part of DLSS 5's change is shown (NrBlend=1)
 #include "nr16.hpp"   // 0.3.1 R208: optional FP16 input to DLSS-NR (NRInput16=4)
 #include "tstab.hpp"  // TC1: temporal stabilisation of the NR output (TemporalStab, off by default)
 #include "fov_region.hpp"   // LR112: where the foveated rectangle goes (all modes), tested
@@ -82,6 +85,7 @@
 #include "vfg_hud.hpp"       // LR144 (VF6): the HUD-keep mask for VFG's frames
 #include "vfg.hpp"           // LR138 (VF1): NVIDIA Video Frame Generation (Maxine VFX SDK), FrameGen=5 / VFGFallback=1
 #include "vfg_fallback.hpp"  // LR138 (VF2): when VFG stands in for the chosen generator, tested
+#include "depth_grab.hpp"    // GD1 (LR277): the depth map from the game's own DLSS call (DepthGrabFromDLSS)
 #include "dr9.hpp"           // LR137 (DR9): NR resolution steered by how evenly frames become ready, tested
 #include "gen_last_adv.hpp"  // LR136 (GL1): the last in-between frame sent early when the neural job would land on it, tested
 #include "pace_source.hpp"       // LR156-psc2 (PS2): where the hand-off timing comes from, tested
@@ -94,6 +98,9 @@
 #include "lane_mark.hpp"      // LR264 (LM1)
 #include "calm_meter.hpp"     // LR264 (CM1)
 #include "history_gate.hpp"       // LR260 (HG1): when DLSS 5 must not build on its previous picture, tested
+#include "menu_rest.hpp"          // LR265 (MR1): DLSS 5 rests in menus, tested
+#include "depth_dir.hpp"   // LR267 (DD1)
+#include "queue_trim.hpp"         // LR265 (QT1): a shorter queue on the game's card, tested
 #include "stop_policy.hpp"        // LR256 (SE2): taking the picture away after a stop, tested
 #include "seal_check.hpp"         // LR250 (SK1): what a frame's seal says, tested
 #include "sooner_governor.hpp"    // LR258 (SA7): SendSooner in D3D11 games, tested
@@ -107,6 +114,7 @@
 #include "gpu_safety.hpp" // SF1: GPU error-path rules
 #include "gpu_safety_d3d12.hpp"   // SF2: the bounded fence drain
 #include "exit_detect.hpp"      // EX1 (IN90): game-closing rule, device-reference ledger
+#include "vector_hold.hpp"      // VH1 (LR275): vectors in another texture every frame
 #include "live_resize.hpp"      // LR1 (LR97): following a vector / depth size or format change in play
 #include "thread_life.hpp"      // LR100: FG present-thread and replay hook-thread life rules
 #include "capture.hpp"   // SS1 / VR1 / BM1
@@ -748,6 +756,10 @@ static void sa7_shown();
 static std::atomic<int> g_hg_mode{ -1 };
 static std::atomic<unsigned long long> g_hg_ring[64];
 static std::atomic<unsigned> g_hg_now{ 0 };
+static std::atomic<int> g_mr_mode{ -1 };              // LR265 (MR1): NrMenuRest
+static std::atomic<bool> g_mr_resting{ false };       // written by the bridge thread
+static std::atomic<unsigned> g_qt_change{ 0 };         // LR266: counts the changes of QueueTrim
+static std::atomic<int> g_qt_mode{ -1 }, g_qt_state{ 0 };   // LR265 (QT1): QueueTrim; 0 looking, 1 comparing, 2 shorter, 3 costs too much, 4 ended
 static bool sa7_tuning();   // auto-tune or a benchmark sweep changes settings right now
 static std::atomic<void*> g_tf_game_queue{nullptr};   // TF1: the game's own queue, for the frame cap
 static void sa2_missed();
@@ -12712,6 +12724,7 @@ namespace
         // never showed this. Nothing required the answer to be STABLE.
         unsigned long long mvec_seen_handle = 0;
         unsigned long long mvec_stable = 0;
+        mgpu::vector_hold::counter mvec_rot;   // VH1 (LR275): the same shape in changing textures
         bool mv_check = false;   // MC1 (LR243): MVecCheck=1 - the vector checks run even where only the log reads them
         unsigned long long mvec_bad_handle = 0, mvec_bad_t0 = 0;   // MV1 (LR242): the texture the arm refused, and since when
         unsigned long long mvec_unpacks = 0;
@@ -12878,6 +12891,8 @@ namespace
         // is not something this project has read, and it is one ini key to make
         // it testable instead of arguable.
         int depth_inverted = 1;
+        bool depth_from_game = false;           // LR267 (DD1): the game announced it
+        bool depth_ask_game = true;             // DepthFromGame, read at the request
         float mvec_dx = 0.0f, mvec_dy = 0.0f;
         float mvec_scale_x = 1.0f, mvec_scale_y = 1.0f;
         bool  mvec_dirty = true;
@@ -13490,7 +13505,14 @@ namespace
             if (f != nullptr)
             {
                 len = fread(buf, 1, CAP - 1, f);
+                const bool more = fgetc(f) != EOF;   // LR269: it used to be written back cut off here
                 fclose(f);
+                if (more)
+                {
+                    static bool said = false;
+                    if (!said) { said = true; mgpu::diag::error("[MGPU][P7.2] mgpu.ini is over the 65535-byte limit: the setting was not saved, the file is left as it is."); }
+                    free(buf); free(out); return false;
+                }
             }
         }
         buf[len] = '\0';
@@ -13498,60 +13520,21 @@ namespace
         char line_new[160];
         snprintf(line_new, sizeof line_new, "%s=%s", key, value);
 
-        const size_t klen = strlen(key);
-        size_t oi = 0;
         bool replaced = false;
-
-        size_t i = 0;
-        while (i <= len)
-        {
-            size_t e = i;
-            while (e < len && buf[e] != '\n') ++e;
-            // [i, e) is the line without its newline; e is '\n' or end.
-            size_t p = i;
-            while (p < e && (buf[p] == ' ' || buf[p] == '\t')) ++p;
-
-            bool is_key = false;
-            // Rule 1: a comment is never a key, whatever it contains.
-            if (p < e && buf[p] != ';' && buf[p] != '#')
+        const size_t oi = mgpu::config::set_key(buf, len, out, CAP + 256, key, line_new, replaced);   // LR271: ini_edit.hpp
+        if (oi == 0 || !mgpu::config::fits(oi))
+        {   // LR271: the result is measured before anything is written - over the limit the whole file would be ignored
+            static bool said = false;
+            if (!said)
             {
-                if ((size_t)(e - p) > klen && _strnicmp(buf + p, key, klen) == 0)
-                {
-                    size_t q = p + klen;
-                    while (q < e && (buf[q] == ' ' || buf[q] == '\t')) ++q;
-                    is_key = (q < e && buf[q] == '=');
-                }
+                said = true;
+                char l[420];
+                snprintf(l, sizeof l, "[MGPU][P7.2] %s was NOT saved: mgpu.ini would grow to over 65535 bytes, and the add-on ignores such a file "
+                         "whole. The file is left as it is; the setting holds for this session. Remove some comment lines from it (said once).", line_new);
+                mgpu::diag::error(l);
             }
-
-            if (is_key && !replaced)
-            {
-                const size_t nl = strlen(line_new);
-                if (oi + nl + 2 >= CAP + 256) { free(buf); free(out); return false; }
-                memcpy(out + oi, line_new, nl); oi += nl;
-                replaced = true;
-            }
-            else if (!is_key)
-            {
-                const size_t ll = e - i;
-                if (oi + ll + 2 >= CAP + 256) { free(buf); free(out); return false; }
-                memcpy(out + oi, buf + i, ll); oi += ll;
-            }
-            // is_key && replaced -> a duplicate of the key later in the file.
-            // Dropped on purpose: two lines for one key is exactly the trap
-            // where the file says one thing and the run does another.
-
-            if (e < len) { out[oi++] = '\n'; i = e + 1; }
-            else break;
+            free(buf); free(out); return false;
         }
-
-        if (!replaced)
-        {
-            if (oi > 0 && out[oi - 1] != '\n') out[oi++] = '\n';
-            const size_t nl = strlen(line_new);
-            memcpy(out + oi, line_new, nl); oi += nl;
-            out[oi++] = '\n';
-        }
-        out[oi] = '\0';
 
         wchar_t tmp[MAX_PATH * 2];
         _snwprintf_s(tmp, MAX_PATH * 2, _TRUNCATE, L"%s.tmp", wp);
@@ -13647,6 +13630,7 @@ namespace
         ini_mirror_full(key);   // AU4
     }
 
+    std::atomic<bool> g_ini_too_big{false};   // LR269: the file is there, but over the limit and ignored
     bool ini_slurp(char *buf, size_t n)
     {
         if (buf == nullptr || n < 2)
@@ -13732,6 +13716,7 @@ namespace
         const bool read_error = ferror(f) != 0;
         fclose(f);
         buf[got] = '\0';
+        g_ini_too_big.store(truncated, std::memory_order_relaxed);
         if (truncated)
         {
             static bool said = false;
@@ -14373,8 +14358,8 @@ namespace
         return atoi(k);
     }
 
-    // P7.10: AutoArm= 0 | 1 | <frames>. 0 or absent = off, which is what every
-    // published measurement ran under and stays the default for measuring.
+    // P7.10: AutoArm= 0 | 1 | <frames>. 0 = off. LR277: a file without the line
+    // counts as 1 (until then it counted as 0 and nothing started).
     //
     // 1 means "on, at the built-in delay". A number above 1 is that delay in
     // presented bridge frames. There IS a delay rather than arming at frame one,
@@ -14387,9 +14372,9 @@ namespace
     unsigned ini_read_autoarm_frames()
     {
         char buf[INI_BYTES];
-        if (!ini_slurp(buf, sizeof buf)) return 0;
+        if (!ini_slurp(buf, sizeof buf)) return 0;   // no mgpu.ini: an unfinished install, said on the screen
         const char *k = ini_find(buf, "AutoArm");
-        if (k == nullptr) return 0;
+        if (k == nullptr) return 600;                // LR277: an older file without the line starts by itself, as the shipped one
         if (k[0] < '0' || k[0] > '9') return 0;
         const int v = atoi(k);
         if (v <= 0) return 0;
@@ -18056,6 +18041,11 @@ static bool g0_stage_release(stream_state &s, bool game_q_done)
         return mgpu::gpusafe::drain_fence(f, v, first_ms, ext_ms, dev);
     }
 
+    // NX1 (LR272): a D3D11 program that had made its own DLSS feature is closing. DLSS 5's ReleaseFeature then faults (null + 0x68 in
+    // nvngx_dlssnr.dll; AtomicPatternLab, LR268 and LR271, 2 of 2; never without such a feature, 36 logs). As at Shutdown1 (V48): left
+    // to Windows, which takes the memory of both cards back with the process.
+    std::atomic<bool> g_keep_ngx{false};   // LR274: set by stream_shutdown alone
+    std::atomic<bool> g_sf_proven{true};   // the last stream_release saw GPU 1 finish (or the device gone)
     // LR140: loader_lock = called from stream_shutdown on the DllMain path (passed down
     // explicitly - it was a shared flag in LR139, which concurrent callers could disturb).
     void stream_release(bool loader_lock = false)
@@ -18211,9 +18201,11 @@ static bool g0_stage_release(stream_state &s, bool game_q_done)
         // finish, or the device is gone. Otherwise every one of them is KEPT
         // (leaked) - the stream ends either way and never re-arms in this
         // launch (s.tried), so nothing reuses them.
-        const bool sf_keep = mgpu::gpusafe::verdict(sf_cq_ok && sf_nq_ok, sf_removed) == mgpu::gpusafe::teardown::keep_all;
+        const bool sf_unproven = mgpu::gpusafe::verdict(sf_cq_ok && sf_nq_ok, sf_removed) == mgpu::gpusafe::teardown::keep_all;
+        const bool sf_keep = sf_unproven || g_keep_ngx.load(std::memory_order_relaxed);   // NX1 (LR272)
         s.sf_kept = s.sf_kept || sf_keep;
-        if (sf_keep)
+        g_sf_proven.store(!sf_unproven, std::memory_order_relaxed);
+        if (sf_unproven)
             mgpu::diag::error("[MGPU][GS1] teardown: completion of the neural card's queues could not be established and the device "
                               "is not removed - its NGX features, buffers and queues are KEPT (not freed) so nothing the "
                               "GPU may still use is destroyed. Restart the game before arming again.");
@@ -18343,6 +18335,7 @@ static bool g0_stage_release(stream_state &s, bool game_q_done)
         if (s.cs_rs   != nullptr) { if (!sf_keep) s.cs_rs->Release();   s.cs_rs   = nullptr; }
         if (s.cs_heap != nullptr) { if (!sf_keep) s.cs_heap->Release(); s.cs_heap = nullptr; }
         s.cs_built = false; s.cs_failed = false;
+        mgpu::nrblend::release(sf_keep);   // BL1 (LR273)
         if (s.fwc_pso  != nullptr) { if (!sf_keep) s.fwc_pso->Release();  s.fwc_pso  = nullptr; }   // FW2
         if (s.fwc_rs   != nullptr) { if (!sf_keep) s.fwc_rs->Release();   s.fwc_rs   = nullptr; }
         if (s.fwc_heap != nullptr) { if (!sf_keep) s.fwc_heap->Release(); s.fwc_heap = nullptr; }
@@ -18468,8 +18461,9 @@ static bool g0_stage_release(stream_state &s, bool game_q_done)
         }
 
         if (s.gfence_share != nullptr) { CloseHandle(s.gfence_share); s.gfence_share = nullptr; }
-        if (s.nxfer != nullptr) { if (!sf_keep) s.nxfer->Release(); s.nxfer = nullptr; }       // SF1: GPU 1 reads it
-        if (s.nheap != nullptr) { if (!sf_keep) s.nheap->Release(); s.nheap = nullptr; }
+        // SF1: GPU 1 reads it. LR274: NVIDIA never saw the ring - kept only while GPU 1 may still read it, not for NX1.
+        if (s.nxfer != nullptr) { if (!sf_unproven) s.nxfer->Release(); s.nxfer = nullptr; }
+        if (s.nheap != nullptr) { if (!sf_unproven) s.nheap->Release(); s.nheap = nullptr; }
         // The seal upload is read by the GAME queue, not GPU1.
         if (s.gup   != nullptr) { if (!sf_keep0) s.gup->Release();   s.gup = nullptr; }
         // ---- R88: STOP THE GAME THREAD FIRST, THEN FREE ----
@@ -18485,6 +18479,7 @@ static bool g0_stage_release(stream_state &s, bool game_q_done)
         }
         const bool sf_g0stage_ok = g0_stage_release(s, mgpu::gpusafe::proven(sf_g0q));   // OPT5 (+SF2: the game's queue too)
         if (!sf_g0stage_ok) sf_keep0 = true;              // SF1: or keeps it
+        mgpu::depth_grab::release(!sf_keep0);             // GD1 (LR277)
         // SF2: the shared fence is freed only HERE, after the staging verdict -
         // with StageCopy on it is the staging queue that signals gfence, and the
         // game's queue Waits on it, so it lives as long as either may use it.
@@ -18498,7 +18493,7 @@ static bool g0_stage_release(stream_state &s, bool game_q_done)
                      "GPU 1 copy + NR queues: %s | kept: %s%s",
                      mgpu::gpusafe::proven(sf_g0q) ? (sf_g0q.removed ? "device removed" : "finished") : "NOT finished",
                      sf_g0stage_ok ? "freed (or not used)" : "KEPT",
-                     !sf_keep ? (sf_removed ? "device removed" : "finished") : "NOT finished",
+                     !sf_unproven ? (sf_removed ? "device removed" : "finished") : "NOT finished",
                      sf_keep0 ? (sf_g0stage_ok ? "GPU 0 transfer buffer, heap, shared fence, seal upload"
                                                : "GPU 0 transfer buffer, heap, shared fence, seal upload, staging/timing objects") : "",
                      sf_keep ? (sf_keep0 ? "; GPU 1 queues, buffers, NGX features" : "GPU 1 queues, buffers, NGX features")
@@ -23868,7 +23863,7 @@ namespace reflex { void status(int &was_out, int &now_out, bool &applied_out); v
 // features go before the device they were created against.
 static void nr_early_stop();   // NI1, below
 static void ring_reserve_close();   // RV1, below
-void stream_shutdown(unsigned lock_timeout_ms)
+void stream_shutdown(const char *who, unsigned lock_timeout_ms)
 {
     // Undo the driver mode we set on GPU 0, before anything else and outside
     // the lock. Runs even when the stream was never armed, and is itself
@@ -23931,9 +23926,19 @@ void stream_shutdown(unsigned lock_timeout_ms)
     // teardown - if the process dies here, this line names the reason.
     mgpu::diag::info("[MGPU][T5] entering the ordered release - IF THIS IS THE LAST LINE, "
                      "IT DIED IN NGX ReleaseFeature OR IN A RESOURCE RELEASE UNDER IT");
+    // NX1 (LR272; LR274: decided here, so the device event, the bridge thread and FreeLibrary cannot differ).
+    const bool nx1 = mgpu::calibrator::game_dlss_d3d11();
+    g_keep_ngx.store(nx1, std::memory_order_relaxed);
     stream_release(loader_lock);
-    if(s.sf_kept) mgpu::diag::warn("[MGPU][T5] NGX features retained (queue completion unproven).");
-    else mgpu::diag::info("[MGPU][T5] NGX feature release attempted.");
+    if (nx1 || s.sf_kept)
+    {
+        char kl[420];
+        snprintf(kl, sizeof kl, "[MGPU][NX1] stream closed by %s | DLSS 5's objects are left to Windows: %s | GPU 1's work: %s.",
+                 who != nullptr ? who : "?", mgpu::close11::why(nx1, !g_sf_proven.load(std::memory_order_relaxed)),
+                 g_sf_proven.load(std::memory_order_relaxed) ? "seen to finish" : "NOT seen to finish");
+        mgpu::diag::warn(kl);
+    }
+    if (!s.sf_kept) mgpu::diag::info("[MGPU][T5] NGX feature release attempted.");
 
     // ---- V40: DESTROY THE PARAMETER BLOCKS. NEVER DONE BEFORE. ----
     //
@@ -25369,11 +25374,11 @@ void present_screen_state(int &st_out, const char *&l1, const char *&l2)
     // path - and [P7.2] in the log now says so in the same words. AutoArm=0
     // with a file present is a decision, usually a measurement one, so it gets
     // the neutral field and a flat statement instead of a red screen.
-    else if (!s.requested && !ini_found)
+    else if (!s.requested && (!ini_found || g_ini_too_big.load(std::memory_order_relaxed)))
     {
         st_out = mgpu::screen::st_error;
         l1 = MGPU_E205_L1;
-        l2 = MGPU_E205_L2;
+        l2 = g_ini_too_big.load(std::memory_order_relaxed) ? MGPU_E205B_L2 : MGPU_E205_L2;
     }
     else if (!s.requested && autoarm_at == 0)
     {
@@ -27292,7 +27297,7 @@ static void ring_reserve_close() { lp::g_res.close(&lp::res_free); }
 void ring_reserve_start(unsigned w, unsigned h, unsigned pixel_bytes, bool d3d11)
 {
     if (w < 640u || h < 360u || ui_ini_read("RingReserve", 1) != 1 || ui_ini_read("RingLargePages", 1) != 1) return;
-    if (ui_ini_read("AutoArm", 0) <= 0 || ui_ini_read("ArmCrashed", 0) != 0) return;   // armed by hand or not at all: no memory on suspicion
+    if (ini_read_autoarm_frames() == 0u || ui_ini_read("ArmCrashed", 0) != 0) return;   // armed by hand or not at all: no memory on suspicion
     if (ui_ini_read("RingLargePagesFault", 0) != 0 || ui_ini_read("RingLargePagesSelfTest", 0) == 1) return;
     const int sl = ui_ini_read("RingSlots", 10), ad = ui_ini_read("RingAdaptive", 0);
     const unsigned cfg = (ad == 1 || ad == 2) && (sl == 8 || sl == 10 || sl == 12) ? (unsigned)sl : 6u;
@@ -28862,15 +28867,18 @@ static void fd_report()
         if (!mgpu::framewarp::enabled()) snprintf(fw, sizeof fw, "Frame Warp off");
         else snprintf(fw, sizeof fw, "Frame Warp running for %.0f%% of shown frames",
                       g_fd.shown ? 100.0 * g_fd.fw_on / g_fd.shown : 0.0);
-        char l[640];
+        static unsigned ds_was = 0;   // LR282: beside the hitches, to see whether they come together
+        const unsigned ds_now = mgpu::depth_grab::changes(), ds_n = ds_now - ds_was;
+        ds_was = ds_now;
+        char l[700];
         snprintf(l, sizeof l,
                  "[MGPU][FD1] last 10 s: %u hitch(es), longest %.1f ms - waited for the next pair %u, pair came without "
                  "in-between frames %u, slow Present %u (longest call %.1f ms), inside a pair %u | pairs %u: without "
                  "in-between frames %u, not on the even clock %u, arrived over 1.5x the real-frame time %u (longest "
-                 "%.1f ms), dropped at hand-off %llu | stalls of 200 ms or more %u (longest %.0f ms) | %s.",
+                 "%.1f ms), dropped at hand-off %llu | stalls of 200 ms or more %u (longest %.0f ms) | depth source changes %u | %s.",
                  g_fd.hits, g_fd.h_max, g_fd.h_wait, g_fd.h_nogen, g_fd.h_slow, g_fd.slow_max, g_fd.h_inside,
                  g_fd.pairs, g_fd.p_nogen, g_fd.p_fallback, g_fd.p_late, g_fd.arrive_max,
-                 dj - g_fd.jobs_dropped0, g_fd.severe, g_fd.severe_max, fw);
+                 dj - g_fd.jobs_dropped0, g_fd.severe, g_fd.severe_max, ds_n, fw);
         mgpu::diag::info(l);
     }
     // FD2: why real frames got no in-between frames, over the same 10 s.
@@ -30336,6 +30344,7 @@ void stream_request()
     // paying for.
     s.depth_mode = ini_read_depth_mode();
     s.depth_inverted = ini_read_depth_inverted();
+    s.depth_from_game = false; s.depth_ask_game = ui_ini_read("DepthFromGame", 1) != 0;   // LR267 (DD1): asked at the arm
     s.depth_hold_max_ms = ini_read_depth_hold_max_ms();   // R290
     s.depth_hold_first = 0; s.depth_hold_t0 = 0; s.depth_fb_t0 = 0;
     s.depth_hold_saw_depth = false; s.depth_hold_wait_said = false; s.depth_fell_back = false;
@@ -30508,6 +30517,15 @@ void stream_request()
                              "brightness, %.0f%% of the input's hue and saturation is restored.", k, (1.0f - k) * 100.0f);
                     mgpu::diag::info(csl);
                 }
+            }
+            {   // BL1 (LR273)
+                mgpu::nrblend::settings b = mgpu::nrblend::DEFAULTS;
+                b.on       = ini_read_sr_int("NrBlend", 0, 0, 1) != 0;
+                b.amount   = ini_read_sr_int("NrBlendAmount", b.amount, 0, 100);
+                b.detail   = ini_read_sr_int("NrBlendDetail", b.detail, 0, 150);
+                b.brighten = ini_read_sr_int("NrBlendBrighten", b.brighten, 0, 100);
+                b.darken   = ini_read_sr_int("NrBlendDarken", b.darken, 0, 100);
+                mgpu::nrblend::set(b);
             }
             s.hud_mode      = (unsigned)ini_read_sr_int("HudLess", 1, 0, 1);     // HL1; LR171: on by default
             g_ht_on.store(ini_read_sr_int("HudTileSkip", 1, 0, 1), std::memory_order_relaxed);   // LR124 (HT1)
@@ -31306,6 +31324,163 @@ static mgpu::history_gate::follower::act hg_afresh(unsigned long long f)
     if (!s.stopped() || ui_history_gate() != 1) g_hg_cost.clear();
     return a;
 }
+
+// ---- MR1 (LR265): NrMenuRest - see menu_rest.hpp ----
+int ui_menu_rest()
+{
+    int v = g_mr_mode.load(std::memory_order_relaxed);
+    if (v < 0) { v = ui_ini_read("NrMenuRest", 0) == 1 ? 1 : 0; g_mr_mode.store(v, std::memory_order_relaxed); }
+    return v;
+}
+void ui_set_menu_rest(int v)
+{
+    v = v == 1 ? 1 : 0;
+    if (g_mr_mode.exchange(v) == v) return;
+    (void)ui_ini_write("NrMenuRest", v);
+    mgpu::diag::info(v ? "[MGPU][MR1] NrMenuRest=1 from the panel: DLSS 5 rests while the game's own DLSS is stopped (menus, loading, films)."
+                       : "[MGPU][MR1] NrMenuRest=0 from the panel: DLSS 5 runs in menus too, as before.");
+}
+bool ui_menu_resting() { return g_mr_resting.load(std::memory_order_relaxed); }
+// Bridge thread, once per frame: does neural rendering rest on this one? change: the frame it begins or ends with.
+static bool mr_frame(unsigned long long f, bool &change)
+{
+    static mgpu::menu_rest::rest r;
+    static unsigned said = 0;
+    const int on = ui_menu_rest();
+    if (on == 0 && r.idle()) return false;
+    const unsigned long long v = g_hg_ring[f % 64ull].load(std::memory_order_relaxed);
+    mgpu::history_gate::stamp st; st.v = (unsigned)v;
+    const auto c = r.next(on != 0, (v >> 32) == (f & 0xFFFFFFFFull), st, f);
+    if (c == mgpu::menu_rest::rest::none) return r.resting;
+    change = true;
+    g_mr_resting.store(r.resting, std::memory_order_relaxed);
+    if (said < 40u)
+    {
+        ++said;
+        char l[220];
+        if (r.resting) snprintf(l, sizeof l, "[MGPU][MR1] DLSS 5 rests from frame %llu: the game's own DLSS has stopped (loading, menu, film).%s", f, said == 40u ? " (not logged any more this session)" : "");
+        else snprintf(l, sizeof l, "[MGPU][MR1] DLSS 5 is back at frame %llu, with a fresh history, after resting for %llu frame(s).%s", f, r.rested, said == 40u ? " (not logged any more this session)" : "");
+        mgpu::diag::info(l);
+    }
+    return r.resting;
+}
+
+// ---- QT1 (LR265): QueueTrim - see queue_trim.hpp ----
+int ui_queue_trim()
+{
+    int v = g_qt_mode.load(std::memory_order_relaxed);
+    if (v < 0) { v = ui_ini_read("QueueTrim", 0); if (v < 0 || v > 2) v = 0; g_qt_mode.store(v, std::memory_order_relaxed); }
+    return v;
+}
+void ui_set_queue_trim(int v)
+{
+    if (v < 0 || v > 2 || g_qt_mode.exchange(v) == v) return;
+    g_qt_change.fetch_add(1, std::memory_order_release);   // LR266: also off and on again starts it over
+    (void)ui_ini_write("QueueTrim", v);
+    mgpu::diag::info(v == 0 ? "[MGPU][QT1] QueueTrim=0 from the panel: the game's queue is left alone."
+                   : v == 1 ? "[MGPU][QT1] QueueTrim=1 from the panel: automatic - measured first, kept only if the game does not get slower."
+                            : "[MGPU][QT1] QueueTrim=2 from the panel: the game always waits for its previous frame.");
+}
+const char *ui_queue_trim_state()
+{
+    if (ui_queue_trim() == 0) return "";
+    if (!g_game_d3d12.load(std::memory_order_acquire)) return "DirectX 12 games only.";
+    switch (g_qt_state.load(std::memory_order_relaxed))
+    {
+    case 1: return "Comparing with and without it...";
+    case 2: return "On: the game's queue is kept short.";
+    case 3: return "Off for now: it gained nothing here or slowed the game down.";
+    case 4: return "Ended for this session: the game's card was too far behind (see ReShade.log).";
+    default: return "Nothing to shorten right now (the Limiter holds the game, or there is no queue).";
+    }
+}
+// One game frame. look() copies what is needed under the stream lock; the destructor runs after the lock is released,
+// so a wait here never holds up the bridge. The game's render thread only.
+struct qt_frame
+{
+    ID3D12Fence *f = nullptr; unsigned long long target = 0; const bool on; mgpu::cpuprof::scope &cp;
+    qt_frame(bool active, mgpu::cpuprof::scope &c) : on(active), cp(c) {}
+    qt_frame(const qt_frame &) = delete; qt_frame &operator=(const qt_frame &) = delete;
+    void look(const stream_state &s)
+    {
+        if (!on || !s.armed || s.finished || s.hc_halt || s.gfence == nullptr || s.gsignaled == 0ull) return;
+        f = s.gfence; f->AddRef(); target = s.gsignaled;   // always the frame before this one: this one is announced later
+    }
+    ~qt_frame() { if (f != nullptr) { run(); f->Release(); } }
+    void run()
+    {
+        namespace qt = mgpu::queue_trim;
+        static qt::session q7; qt::governor &g = q7.g; qt::guard &gd = q7.gd;   // LR266: all of it starts over with a change of the setting
+        static LONGLONG freq = 0;
+        const unsigned change = g_qt_change.load(std::memory_order_acquire);
+        const int mode = ui_queue_trim();
+        if (freq == 0) { LARGE_INTEGER q{}; QueryPerformanceFrequency(&q); freq = q.QuadPart ? q.QuadPart : 1; }
+        LARGE_INTEGER q{}; QueryPerformanceCounter(&q);
+        const LONGLONG t0 = q.QuadPart;
+        const double now_s = (double)t0 / (double)freq;
+        if (q7.follow(change)) g_qt_state.store(q7.ended() ? 4 : 0, std::memory_order_relaxed);
+        const double iv = q7.interval(now_s);
+        const unsigned limit = q7.wl.next(iv);
+        const UINT64 done = f->GetCompletedValue();
+        const unsigned long long ahead = qt::frames_ahead(target, done);
+        static bool front = true;
+        {
+            static ULONGLONG looked = 0; const ULONGLONG t = GetTickCount64();
+            if (t - looked >= 250ull) { looked = t; DWORD pid = 0; const HWND w = GetForegroundWindow(); if (w != nullptr) GetWindowThreadProcessId(w, &pid); front = pid == GetCurrentProcessId(); }
+        }
+        // While another program is in front, the panel is open, a menu is up or a sweep changes things, nothing is compared.
+        const bool steady = front && !g_bw_panel.load(std::memory_order_relaxed) && !g_ui_menu.load(std::memory_order_relaxed) &&
+                            !g_mr_resting.load(std::memory_order_relaxed) && !sa7_tuning();
+        char l[400];
+        bool wait = mode == 2;
+        if (mode == 1 && !q7.ended())
+        {
+            const qt::said s = g.add(qt::frame{ now_s, iv, ahead, steady });
+            wait = g.trimming();
+            g_qt_state.store(g.ph == qt::phase::compare ? 1 : g.ph == qt::phase::keep ? 2 : g.ph == qt::phase::rest ? 3 : 0, std::memory_order_relaxed);
+            if (s == qt::said::started)
+                mgpu::diag::info("[MGPU][QT1] frames wait in line on the game's card: comparing with and without the shorter queue for about 30 s.");
+            else if (s == qt::said::kept || s == qt::said::refused)
+            {
+                snprintf(l, sizeof l, "[MGPU][QT1] %s. Compared in %d pairs: game frame %.2f ms without it, %.1f%% longer with it; %.2f frame(s) fewer in line "
+                         "(about %.0f ms less delay, estimated); %+d hitch(es). %s", s == qt::said::kept ? "KEPT" : "NOT USED", qt::PAIRS, g.off_ms,
+                         (g.slower - 1.0) * 100.0, g.shorter, g.shorter * g.off_ms, g.more_hitches, s == qt::said::kept ? "Compared again in 5 minutes." : "Tried again later.");
+                mgpu::diag::info(l);
+            }
+            else if (s == qt::said::gave_up) mgpu::diag::info("[MGPU][QT1] play was not steady enough to compare; tried again later.");
+        }
+        else g_qt_state.store(q7.ended() ? 4 : mode == 2 ? 2 : 0, std::memory_order_relaxed);
+        ++q7.frames;
+        if (wait && ahead != 0ull && steady && gd.may_wait())
+        {
+            static thread_local HANDLE ev = nullptr;
+            if (ev == nullptr) ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+            cp.pause();   // a wait on purpose, not the mod's work
+            const DWORD r = ev != nullptr ? fence_wait_ev(f, (UINT64)target, ev, limit) : WAIT_OBJECT_0;
+            cp.resume();
+            QueryPerformanceCounter(&q);
+            const unsigned long long us = (unsigned long long)((q.QuadPart - t0) * 1000000LL / freq);
+            ++q7.waits; q7.wait_us += us; if (us > q7.longest_us) q7.longest_us = us;
+            mgpu::flight::game_wait((double)us / 1000.0);
+            if (r != WAIT_OBJECT_0 && f->GetCompletedValue() != UINT64_MAX && gd.timed_out())
+            {
+                g_qt_state.store(4, std::memory_order_relaxed);
+                mgpu::diag::warn("[MGPU][QT1] ended for this session: ten waits ran out - the game's card was too far behind. Nothing else changes.");
+            }
+        }
+        if (q7.stat_s < 0.0) q7.stat_s = now_s;
+        else if (now_s - q7.stat_s >= 30.0)
+        {
+            if (q7.waits != 0ull)
+            {
+                snprintf(l, sizeof l, "[MGPU][QT1] last 30 s: the game waited for its previous frame on %llu of %llu frames, %.2f ms on average, %.1f ms longest; ran out %u time(s) so far.",
+                         q7.waits, q7.frames, (double)q7.wait_us / 1000.0 / (double)q7.waits, (double)q7.longest_us / 1000.0, gd.timeouts);
+                mgpu::diag::info(l);
+            }
+            q7.stat_s = now_s; q7.waits = q7.wait_us = q7.longest_us = q7.frames = 0;
+        }
+    }
+};
 
 // ---- SD1 (LR239): SmallDepth / DepthEdges ----
 static std::atomic<int> g_sd_mode{ -1 }, g_sd_edges{ -1 }, g_sd_state{ 0 };
@@ -33674,6 +33849,7 @@ static void tf_game_frame()
         const int cap_now = at_on ? g_at_cap.load() : (g_tf_cap_on.load() != 0 ? g_tf_cap.load() : 0);
         if (!valid_now) why = "not in front, panel open or frame generation not running";
         else if (g_ui_menu.load(std::memory_order_relaxed)) why = "menu";
+        else if (g_mr_resting.load(std::memory_order_relaxed)) why = "DLSS 5 rests in a menu";   // LR265 (MR1): an idle card is no reason to raise NR's resolution
         else if (g_sc_cover != nullptr && !g_sc_cover_shown.load()) why = "picture hidden";
         else if (game_ms > 100.0 && game_ms > ema_ms * 4.0) why = "game hitch (loading / shader compile)";
         else if (gap_ms > 60.0) why = "presentation stall";
@@ -33823,7 +33999,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
     // R246: counted before anything else, armed or not - the deferred startup
     // probe waits on this.
     g_game_effects_frames.fetch_add(1, std::memory_order_relaxed);
-    if (cp_game_q && ui_history_gate() != 0) hg_game_frame();   // LR260 (HG1): off = one load
+    if (cp_game_q && (ui_history_gate() != 0 || ui_menu_rest() != 0)) hg_game_frame();   // LR260 (HG1), LR265 (MR1): off = two loads
     // SR1 (LR212): the game's render thread is the one that ends frames on its queue.
     if (cp_game_q && mgpu::stall::g_on.load(std::memory_order_relaxed) != 0 && !mgpu::stall::bound())
         mgpu::stall::bind(mgpu::stall::GAME);
@@ -33941,8 +34117,10 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
     }
 
     stream_state &s = str();
+    qt_frame qt(cp_game_q && ui_queue_trim() != 0 && g_game_d3d12.load(std::memory_order_acquire), cp_gf);   // LR265 (QT1): waits, if at all, when the stream lock is free again
     std::unique_lock<std::mutex> lk(s.cs, std::defer_lock);
     if (!sn_game_lock(lk, g_sn_skip_fe)) return;   // SN1 (LR215): the bridge's one-time start-up - not waited for
+    struct qt_look { qt_frame &q; const stream_state &s; ~qt_look() { q.look(s); } } qt_l{ qt, s };   // read under the lock, on every way out
     struct fl_prod { fl_game &g; const stream_state &s; ~fl_prod() { g.produced = s.produced; } } fl_p{ fl_g, s };   // LR241 (FL1): read under the lock
     // R168. THE MEASUREMENT THAT MATTERS FOR THE GATE'S LOCK BUCKET.
     //
@@ -33988,6 +34166,15 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
             }
             return;
         }
+    }
+
+    // GD1 (LR277): DepthGrabFromDLSS - the map taken at the game's DLSS call, same size and format as the tap's; LR281: 2 (default)
+    // decides by itself. 0: one load.
+    if (s.depth_mode != 0 && g_game_d3d12.load(std::memory_order_acquire))
+    {
+        mgpu::depth_grab::progress pg;   // LR282: the arrival fence, asked and never waited for
+        if (s.gfence != nullptr) { pg.known = true; pg.handed = s.produced; pg.done = (unsigned long long)s.gfence->GetCompletedValue(); }
+        depth_handle = mgpu::depth_grab::pick(gl, src, depth_region(), ui_depth_edges() != 0, depth_handle, pg);
     }
 
     char line[900];
@@ -34107,6 +34294,15 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
                 s.mvec_stable = 0;
         }
         const unsigned long long STABLE_NEED = 240ull;   // ~4 s at 60 fps
+        // VH1 (LR275): a game may hand its DLSS another texture every frame (007 First Light in play). One size and one format
+        // for as long is enough: the copy checks both on every frame and never needed one handle. See vector_hold.hpp.
+        {
+            unsigned long long vh = 0;
+            const unsigned long long vw = mgpu::calibrator::vector_note(vh);
+            const bool refused = mvec_handle == s.mvec_bad_handle && GetTickCount64() - s.mvec_bad_t0 < mgpu::live_resize::WRONG_FORMAT_HOLD_MS;
+            s.mvec_rot.frame(vw, mvec_handle != 0 && vh == mvec_handle && !refused);
+        }
+        mgpu::calibrator::vector_watch(s.mvec_mode == 3);
         // R256: with the tap on (MVecTap=1, R254) a no-contract title CAN deliver
         // real vectors, so the arm holds for them exactly as it does on a
         // contract title, bounded by MVecHold. "Synthetic at once" is only for
@@ -34235,7 +34431,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
                          s.mvec_arm_waits, g_no_real_vectors_why, fbw);
             mgpu::diag::warn(nv);
         }
-        if (s.mvec_mode == 3 && (mvec_handle == 0 || s.mvec_stable < STABLE_NEED))
+        if (s.mvec_mode == 3 && (mvec_handle == 0 || (s.mvec_stable < STABLE_NEED && !s.mvec_rot.ready())))
         {
             // R280j: while the virtual-target module is deciding WITH EVIDENCE (a four-channel
             // candidate is being written, no source yet), the hold does not count: the decision
@@ -34261,15 +34457,15 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
                 s.mvec_hold_said = s.mvec_arm_waits;
                 char hl[300];
                 snprintf(hl, sizeof hl,
-                         "[MGPU][R236] arm still HELD for the game's vectors: %llu frame(s), handle=%s, stable=%llu/%llu. "
+                         "[MGPU][R236] arm still HELD for the game's vectors: %llu frame(s), handle=%s, stable=%llu/%llu, one shape=%u/%u. "
                          "The game is unaffected; %s",
-                         s.mvec_arm_waits, mvec_handle != 0 ? "seen" : "none yet", s.mvec_stable, STABLE_NEED,
+                         s.mvec_arm_waits, mvec_handle != 0 ? "seen" : "none yet", s.mvec_stable, STABLE_NEED, s.mvec_rot.same, mgpu::vector_hold::NEED,
                          g_no_real_vectors.load(std::memory_order_acquire)
                              ? "synthetic at MVecHold frames if none arrive." : "no bound on this path (as shipped).");
                 mgpu::diag::info(hl);
             }
             // RB1: the buffer is seen but not trusted yet. Its size is enough to make the ring meanwhile.
-            rb_early = s.rb_on == 1 && s.rb_starts == 0u && mvec_handle != 0 && s.mvec_stable >= 8ull;
+            rb_early = s.rb_on == 1 && s.rb_starts == 0u && mvec_handle != 0 && (s.mvec_stable >= 8ull || s.mvec_rot.early());
             if (!rb_early) return;
         }
 
@@ -34337,6 +34533,20 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         QueryPerformanceCounter(&rb_t0);
 
         s.tried = true;
+        if (!rb_early)   // VH1: the wait is over, one way or the other
+        {
+            mgpu::calibrator::vector_watch(false);
+            static bool vh_said = false;   // the ring may still have to be made after this: said once
+            if (!vh_said && s.mvec_mode == 3 && s.mvec_stable < STABLE_NEED && s.mvec_rot.ready())
+            {
+                vh_said = true;
+                const mgpu::live_resize::shape vs = mgpu::vector_hold::shape_of(s.mvec_rot.last);
+                char vl[300];
+                snprintf(vl, sizeof vl, "[MGPU][VH1] this game puts its motion vectors in a different texture every frame. They had one size and "
+                         "format (%ux%u, format %u) for %u frames in a row, so the picture can start now.", vs.w, vs.h, vs.fmt, s.mvec_rot.same);
+                mgpu::diag::info(vl);
+            }
+        }
 
         ID3D12Device *gdev = nullptr;
         if (FAILED(src->GetDevice(IID_PPV_ARGS(&gdev))) || gdev == nullptr) return;
@@ -34585,6 +34795,22 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         ::mgpu::ringjob::key rb_key;
         rb_key.device = gdev; rb_key.heap = heap_bytes; rb_key.slot = s.slot_bytes; rb_key.copy = copy_bytes;
         rb_key.payload = s.payload_bytes; rb_key.slots = s.physical_slots;
+        {   // LR267 (DD1): the game's own word on its depth, before anything is made with it. No disk, no wait.
+            unsigned dfl = 0u;
+            const bool dkn = mgpu::calibrator::game_create_flags(dfl);
+            const bool own = game_contract_seen() || mgpu::calibrator::scene_captures() != 0ull;
+            const mgpu::depthdir::choice dc = mgpu::depthdir::choose(s.depth_ask_game, own, dkn, dfl, s.depth_inverted);
+            if (dc.from_game && !s.depth_from_game)
+            {
+                char dl[360];
+                snprintf(dl, sizeof dl, "[MGPU][DD1] depth direction from the game's own DLSS (create flags 0x%x): %s, DepthInverted=%d%s",
+                         dfl, dc.inverted ? "reversed (far = 0)" : "standard (far = 1)", dc.inverted,
+                         dc.differs ? ". mgpu.ini says otherwise and is not used for this. DepthFromGame=0 goes by mgpu.ini."
+                                    : ", as in mgpu.ini.");
+                mgpu::diag::info(dl);
+            }
+            s.depth_inverted = dc.inverted; s.depth_from_game = dc.from_game;
+        }
         fe_start(s);   // FE1 (LR221): AMD frame generation, beside the ring check
         rb_result rb_r;
         const ::mgpu::ringjob::step rb_step = ::mgpu::ringjob::decide(s.rb_on == 1, rb != nullptr, rb != nullptr,
@@ -39597,7 +39823,9 @@ void stream_poll()
             g_bus_rx.fetch_add(b, std::memory_order_relaxed);
         }
         const bool hl3 = hl3_frame(s, fr_hud);   // HL3: game's own frame, no NR / generation
-        const bool nr_on = s.neural && !hl3 && !s.nr_deferred;   // NL1: not loaded yet = passes through
+        static bool mr_change = false;   // LR265 (MR1): kept until the frame that uses it; bridge thread
+        const bool mr_rest = mr_frame(f, mr_change);
+        const bool nr_on = s.neural && !hl3 && !s.nr_deferred && !mr_rest;   // NL1: not loaded yet = passes through
         const long long cp_nr_t0 = mgpu::cpuprof::on() ? mgpu::cpuprof::qpc() : 0;   // CP1: NR record
         // LR149: what the present thread may show, as it was before this frame was
         // recorded - put back if the frame's GPU work is never produced.
@@ -39709,7 +39937,8 @@ void stream_poll()
                             else
                             {
                                 ++s.dp_disagree; cmp = "DISAGREES";
-                                if (!s.dp_written) { wrote = ui_ini_write("DepthInverted", pr.reversed); s.dp_written = wrote; }
+                                if (mgpu::depthdir::may_rewrite(pr.reversed, s.depth_inverted, s.depth_from_game, s.dp_written))
+                                { wrote = ui_ini_write("DepthInverted", pr.reversed); s.dp_written = wrote; }
                             }
                         }
                         char dl[640];
@@ -39721,6 +39950,7 @@ void stream_poll()
                                  s.depth_inverted, cmp,
                                  wrote ? " - mgpu.ini DepthInverted REWRITTEN to match (self-heal); this session's NR keeps the "
                                          "flag it was created with, the next launch uses the corrected key."
+                                       : s.depth_from_game && cmp[0] == 'D' ? " - the game announced its direction (DD1), so that is kept and mgpu.ini is left alone"
                                        : (s.dp_written && pr.reversed >= 0 && pr.reversed != s.depth_inverted ? " (already rewritten this session)" : ""));
                         if (cmp[0] == 'D') mgpu::diag::warn(dl); else mgpu::diag::info(dl);
                     }
@@ -40290,11 +40520,12 @@ void stream_poll()
                 // forget their last frame. (nr_first also makes this frame a neural one with NrInterval above 1.)
                 const bool hg_nr_first = s.nr_first;
                 const mgpu::history_gate::follower::act hg = hg_afresh(f);
-                if (hg != mgpu::history_gate::follower::keep) { s.nr_first = true; s.fov_first = true; s.sr_first = true; }
+                const bool mr_now = mr_change; mr_change = false;   // LR265 (MR1): DLSS 5 begins or ends a rest: fresh history, and no generated frame between the two looks
+                if (hg != mgpu::history_gate::follower::keep || mr_now) { s.nr_first = true; s.fov_first = true; s.sr_first = true; }
                 // LR261 (HG2): and nothing is generated between the old scene and the new one. Only at the change itself: this
                 // frame has no pair, the next one has, so frame generation goes on in menus. The one flag covers AMD, NVIDIA,
                 // VFG and the built-in one; the jump in the frame number makes AMD's and NVIDIA's own histories start over.
-                if (hg == mgpu::history_gate::follower::afresh_new && s.fg_on != 0u)
+                if ((hg == mgpu::history_gate::follower::afresh_new || mr_now) && s.fg_on != 0u)
                 {
                     s.fg_prev_valid = false; s.fg_mask_valid = false; g_fd2_break = FD2_BROKEN_OTHER;
                     if (ext_up(s)) s.fsr_frame_id += 2ull;
@@ -41658,6 +41889,18 @@ void stream_poll()
                     else s.ne.skipped();
                 }
 
+                // BL1 (LR273): blending, NrBlend=1 only (one relaxed load otherwise).
+                // On the picture DLSS 5 made, kept and moved ones included (NE1),
+                // not where the game's own frame goes through. Before CS1, so the
+                // colour slider keeps its meaning.
+                if (final_pass_ok && !s.profile && s.nr_final != nullptr && (nr_run || ne_reuse) && s.tex_in[ii] != nullptr)
+                {
+                    const DXGI_FORMAT bf = s.nr_final->GetDesc().Format;
+                    const unsigned btf = (bf == DXGI_FORMAT_R16G16B16A16_FLOAT || bf == DXGI_FORMAT_R11G11B10_FLOAT ||
+                                          bf == DXGI_FORMAT_R32G32B32A32_FLOAT) ? 2u : s.fsr_transfer == 1u ? 1u : 0u;
+                    (void)mgpu::nrblend::apply(s.ndev_b, s.nl, s.tex_in[ii],
+                                               (int)nr_linear_format(s.tex_in[ii]->GetDesc().Format), s.nr_final, btf, ii, s.nq);
+                }
                 // CS1: Color Strength, on the final output before anything
                 // reads it (liveness sample, frame generation, HUD, present).
                 // 1.0 returns before any GPU work.
@@ -41689,11 +41932,12 @@ void stream_poll()
                     if (tc_run && mgpu::tstab::mode() != 0 && tc2_on())
                     {
                         const bool mv_ok = s.mvec_mode == 3 && s.tex_mvec_r[ii] != nullptr && s.mvec_bytes2 != 0 && fr_mvec;
-                        if (!mv_ok || !s.neural)
+                        if (!mv_ok || !s.neural || mr_rest)
                         {
                             tc_skip = true;
                             const char *why =
                                 !s.neural ? "neural rendering is off"
+                                : mr_rest ? "neural rendering rests in a menu (NrMenuRest)"
                                 : (s.mvec_mode == 3) ? "MVec=3, but this frame came without the game's motion vectors "
                                                        "(start-up, a menu or a loading screen)"
                                 : (s.mvec_mode == 2) ? "MVec=2 - estimated vectors are made for frame generation, not for this stage"

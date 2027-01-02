@@ -4,6 +4,7 @@
 
 #include "d3dc.hpp"
 #include "tstab.hpp"
+#include "depth_grab.hpp"   // LR282: depth source changes beside the resets
 
 #include <atomic>
 #include <cstdio>
@@ -495,12 +496,16 @@ void report(bool force)
     a_shimmer.store(shim); a_changed.store(chg); a_weight.store(wgt);
     a_off.store(off); a_dep.store(dep); a_col.store(col); a_gpu_ms.store(gms);
     const int m = g_mode.load(std::memory_order_relaxed);
-    char l[500];
+    static unsigned r_was = 0, d_was = 0;
+    const unsigned r_n = g_resets >= r_was ? g_resets - r_was : g_resets, d_now = mgpu::depth_grab::changes(), d_n = d_now - d_was;
+    r_was = g_resets; d_was = d_now;
+    char l[600];
     snprintf(l, sizeof l, "[MGPU][TC1] %s, strength %d%%: %llu frames, GPU %.3f ms, shimmer %.2f (x1000 of full "
              "scale, accepted pixels vs history), picture changed %.2f, history weight %.1f%%, rejected: "
-             "off-screen %.1f%% depth %.1f%% colour %.1f%%, resets %u (cuts %u).",
+             "off-screen %.1f%% depth %.1f%% colour %.1f%%, resets %u (cuts %u), now %.0f per 1,000 frames, depth source changes %u.",
              m == 2 ? "stabilising" : "observing (picture unchanged)", g_strength.load(), w_frames, (double)gms,
-             (double)shim, (double)chg, (double)wgt, (double)off, (double)dep, (double)col, g_resets, g_cuts);
+             (double)shim, (double)chg, (double)wgt, (double)off, (double)dep, (double)col, g_resets, g_cuts,
+             w_frames ? 1000.0 * r_n / (double)w_frames : 0.0, d_n);
     mgpu::diag::info(l);
     if (!g_cost_said && w_gpu_n > 30 && gms > 0.5f && (unsigned long long)g_w * g_h <= 2560ull * 1440ull)
     {

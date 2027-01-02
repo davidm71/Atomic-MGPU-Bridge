@@ -43,6 +43,7 @@
 
 #include "diag.hpp"
 #include "gpu1_context.hpp"
+#include "nr_blend.hpp"   // BL1 (LR273)
 #include "gpu_safety_d3d12.hpp"   // LR100: the bounded drain with the event-retention rule
 #include "replay_rules.hpp"   // LR106: a replay benchmark waits for the overlay to close
 #include "nrreuse.hpp"        // LR108: NrInterval in the settings line and per sweep step
@@ -1268,10 +1269,13 @@ bm_snap bm_snapshot(char *settings, unsigned n)
         if (mgpu::gpu1::ui_bs_active()) snprintf(lim, sizeof lim, "sweep");
         else if (mgpu::gpu1::ui_tf_cap_on()) snprintf(lim, sizeof lim, "Limiter %d fps", mgpu::gpu1::ui_tf_cap());
         else snprintf(lim, sizeof lim, "Limiter off%s", mgpu::gpu1::ui_tf_on() ? ", target frame rate on" : "");
+        char blend[40] = "off";   // BL1 (LR273): amount/detail/brighter/darker
+        if (const mgpu::nrblend::settings b = mgpu::nrblend::get(); b.on)
+            snprintf(blend, sizeof blend, "%d/%d/%d/%d", b.amount, b.detail, b.brighten, b.darken);
         snprintf(settings, n,
-                 "FrameGen=%d (%s)%s | %s | Neural=%s Passes=%u Intensity=%.2f ColorStrength=%.2f NrInterval=%d NrPaceHold=%d | %s%s | %s%s",
+                 "FrameGen=%d (%s)%s | %s | Neural=%s Passes=%u Intensity=%.2f ColorStrength=%.2f Blend=%s NrInterval=%d NrPaceHold=%d | %s%s | %s%s",
                  fg, fg_name(fg), mult, lim,
-                 st.neural ? "on" : "off", st.passes, st.intensity[0], mgpu::gpu1::ui_color_strength(),
+                 st.neural ? "on" : "off", st.passes, st.intensity[0], mgpu::gpu1::ui_color_strength(), blend,
                  mgpu::nrreuse::interval(), mgpu::nrreuse::hold() ? 1 : 0, res,
                  mgpu::gpu1::ui_dr_on() ? " (dynamic)" : "",
                  mgpu::gpu1::ui_present_vsync() ? "bridge vsync on" : "bridge vsync off", fw);

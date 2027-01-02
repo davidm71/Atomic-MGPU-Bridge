@@ -1,5 +1,6 @@
 // MGPU Bridge - the DX11 producer. See dx11_producer.hpp. R227.
 #include "d3dc.hpp"   // SC1
+#include <initializer_list>
 #include <windows.h>
 #include <d3d11_4.h>
 #include <d3d12.h>
@@ -875,7 +876,7 @@ void on_finish_effects(void *context, void *back_buffer, void *depth)
     }
 }
 
-void shutdown()
+void shutdown(bool keep)
 {
     g_mode.store(0, std::memory_order_release);
     g_ready = false;
@@ -900,6 +901,32 @@ void shutdown()
         g_hud12 = g_mvec12 = g_depth12 = g_color12 = nullptr; g_fence12 = nullptr; g_done = nullptr;
         g_list = nullptr; g_alloc[0] = g_alloc[1] = nullptr; g_queue = nullptr; g_dev12 = nullptr;
         g_done_ev = nullptr;   // kept: the driver may still set it
+    }
+    if (keep)   // NX2 (LR274): the textures, fences, handles and the queue stay for Windows; only forgotten here
+    {
+        // LR278: say how much. After a stream has run this happens once per launch: init() does not build again then
+        // (dx11_start.hpp, stream_over). A game that changes its device BEFORE the bridge starts adds one set each time.
+        static unsigned times = 0; static double total = 0.0;
+        double mb = 0.0;
+        if (g_dev12 != nullptr)
+            for (ID3D12Resource *r : { g_color12, g_depth12, g_mvec12, g_hud12 })
+                if (r != nullptr)
+                {
+                    const D3D12_RESOURCE_DESC d = r->GetDesc();
+                    const D3D12_RESOURCE_ALLOCATION_INFO ai = g_dev12->GetResourceAllocationInfo(0, 1, &d);
+                    if (ai.SizeInBytes != UINT64_MAX) mb += (double)ai.SizeInBytes / 1048576.0;
+                }
+        total += mb; ++times;
+        char kl[300];
+        snprintf(kl, sizeof kl, "[MGPU][NX2] left on the game's card until the game's process ends: %.0f MB of the add-on's textures "
+                 "(%u time(s) this launch, %.0f MB in all), besides what Windows keeps for the device itself.", mb, times, total);
+        mgpu::diag::info(kl);
+        g_hud12 = g_mvec12 = g_depth12 = g_color12 = nullptr; g_fence12 = nullptr; g_done = nullptr;
+        g_list = nullptr; g_alloc[0] = g_alloc[1] = nullptr; g_queue = nullptr; g_dev12 = nullptr;
+        g_done_ev = nullptr; g_fence_h = g_mvec_h = g_hud_h = g_depth_h = g_color_h = nullptr;
+        g_cv_rtv = nullptr; g_cv_srv = nullptr; g_cv_src = nullptr; g_cv_vs = nullptr; g_cv_ps = nullptr;
+        g_fence11 = nullptr; g_hud11 = g_mvec11 = g_depth11 = g_color11 = nullptr; g_dev11 = nullptr;
+        return;
     }
     rel(g_hud12); rel(g_mvec12); rel(g_depth12); rel(g_color12); rel(g_fence12); rel(g_done);
     rel(g_list); rel(g_alloc[0]); rel(g_alloc[1]); rel(g_queue); rel(g_dev12);

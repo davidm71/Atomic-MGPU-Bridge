@@ -30,6 +30,7 @@ const unsigned SLOT_PRESENT = 8, SLOT_PRESENT1 = 22;   // IDXGISwapChain1 vtable
 
 std::mutex g_mx;
 std::atomic<void *> g_game{nullptr};       // the game's native chain while attached
+void       *g_guarded = nullptr;            // PG5 (LR272): a D3D11 game's chain that wears the table for the guard alone; under g_mx
 void      **g_vt = nullptr;                 // its vtable (patched)
 std::atomic<present_fn>  g_o_present{nullptr};
 std::atomic<present1_fn> g_o_present1{nullptr};
@@ -475,7 +476,7 @@ void pv_restore_locked()
 }
 
 // Under g_mx. True when the object now wears one of our tables.
-bool pv_attach_locked(void *obj, const DXGI_SWAP_CHAIN_DESC1 &d)
+bool pv_attach_locked(void *obj, const DXGI_SWAP_CHAIN_DESC1 &d, bool guard_only = false)
 {
     char l[1000];
     void **const cur = vptr_of(obj);
@@ -498,10 +499,10 @@ bool pv_attach_locked(void *obj, const DXGI_SWAP_CHAIN_DESC1 &d)
         void *p = nullptr;
         if (!rd_ptr(cur + n, &p) || !exec_ptr(p)) break;
     }
-    if (n < 41 || n >= PV_MAX)   // IDXGISwapChain4 has 41 methods; no end found within PV_MAX is not a table we trust
+    if (n < (guard_only ? 29u : 41u) || n >= PV_MAX)   // PG5: IDXGISwapChain1 (29) is all the guard uses. IDXGISwapChain4 has 41 methods; no end found within PV_MAX is not a table we trust
     {
-        snprintf(l, sizeof l, "[MGPU][GP5] the game's swap chain method table does not look as expected (%zu entries) - "
-                 "GamePresentSkip=2 does nothing here.", n);
+        snprintf(l, sizeof l, "[MGPU][%s] the game's swap chain method table does not look as expected (%zu entries) - "
+                 "%s does nothing here.", guard_only ? "PG5" : "GP5", n, guard_only ? "the DirectX 11 Present guard" : "GamePresentSkip=2");
         mgpu::diag::warn(l);
         return false;
     }
@@ -559,6 +560,16 @@ bool pv_attach_locked(void *obj, const DXGI_SWAP_CHAIN_DESC1 &d)
     name_of(cur[SLOT_PRESENT1], b, sizeof b);
     name_of((void *)cur, cn, sizeof cn);
     const bool f = mgpu::hookprobe::foreign(cur[SLOT_PRESENT], who, sizeof who);
+    if (guard_only)   // PG5 (LR272)
+    {
+        snprintf(l, sizeof l, "[MGPU][PG5] the DirectX 11 game's own Present is guarded: when a tool such as RivaTuner rewrites Windows' "
+                 "Present while the game is in it, that one frame is not shown and the game goes on. Every frame is passed on, none is "
+                 "skipped on purpose. Only this swap chain object wears the hook (%zu entries, context %d%s), 0x%p | Present %s%s%s%s. "
+                 "PresentGuardDX11=0 turns it off.", n, k, pk.fill ? "" : ", reused unchanged", obj, a,
+                 f ? " | another program hooks Present (" : "", f ? who : "", f ? ")" : "");
+        mgpu::diag::info(l);
+        return true;
+    }
     snprintf(l, sizeof l, "[MGPU][GP5] ON (GamePresentSkip=2, the default since LR157; the game's swap chain only): after the picture has "
              "run 10 s, the game's own Present is skipped while the picture is on screen, with GP2's brake (the render "
              "card's frame from %u frame(s) ago, GamePresentLatency). Only this object wears the hook - a private copy of "
@@ -714,6 +725,38 @@ void detach(IUnknown *game_swapchain)
     }
     unpatch_locked();
     mgpu::diag::info("[MGPU][GP2] the game's swap chain went away - hooks removed.");
+}
+
+// PG5 (LR272): AtomicPatternLab, 2026-12-31 15:51 and 15:53, D3D11: dxgi's Present +9, RivaTuner rewriting it - the fault PG1 and
+// PG4 step over - but the call came from ReShade's dxgi.dll, so there was no snapshot, and PG2 only takes a return into the same
+// dxgi.dll. With our hook in the game's own chain the add-on is the caller here too, and PG4's snapshot covers it.
+void attach_guard(IUnknown *game_swapchain)
+{
+    if (game_swapchain == nullptr || !mgpu::crashlog::game_present_guard_on()) return;
+    static const bool want = mgpu::gpu1::ui_ini_read("PresentGuardDX11", 1) != 0;
+    if (!want) return;
+    std::lock_guard<std::mutex> lk(g_mx);
+    if (g_game.load() != nullptr) return;   // a D3D12 game's chain wears it: leave that alone
+    IDXGISwapChain1 *sc1 = nullptr;
+    const HRESULT hr = game_swapchain->QueryInterface(__uuidof(IDXGISwapChain1), (void **)&sc1);
+    const bool same = SUCCEEDED(hr) && (void *)sc1 == (void *)game_swapchain;
+    DXGI_SWAP_CHAIN_DESC1 d{};
+    if (sc1 != nullptr) sc1->Release();
+    if (!same)
+    {
+        mgpu::diag::info("[MGPU][PG5] this game's swap chain cannot wear the guard (no IDXGISwapChain1, or a wrapper in the way) - only PG2 watches its Present.");
+        return;
+    }
+    if (pv_attach_locked((void *)game_swapchain, d, true)) g_guarded = (void *)game_swapchain;
+}
+
+void detach_guard(IUnknown *game_swapchain)
+{
+    if (game_swapchain == nullptr) return;
+    std::lock_guard<std::mutex> lk(g_mx);
+    if (g_guarded != (void *)game_swapchain) return;
+    g_guarded = nullptr;
+    pv_restore_locked();
 }
 
 } // namespace gamepresent

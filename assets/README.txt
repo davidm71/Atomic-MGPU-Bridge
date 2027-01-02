@@ -200,11 +200,23 @@ It crashes with RivaTuner (MSI Afterburner's overlay) running: set RivaTuner's
 "Application detection level" to None for that game, or close RivaTuner. If it
 still crashes, turn off the Steam overlay for the game.
 
+Edges or moving things look worse than with an older version: in the panel,
+Latency And Display > Copy, Queue And Late-Latch > Depth Map > Taken from,
+choose ReShade (DepthGrabFromDLSS=0 in mgpu.ini), and please report the game.
+
+The neural picture is too strong or looks painted: lower the intensity, or
+tick "Blend with the game's picture" under it in the panel and use its sliders.
+
 You see a trace of the old scene after loading or a cut: set HistoryGate=1 in
 mgpu.ini (experimental).
 
-The game itself uses CTRL+ALT and loses the mouse for a moment: add
-HotkeyHoldMs=0 to mgpu.ini, under [MGPU].
+The game does something when you press CTRL or ALT for a hotkey: choose another
+combination for that game in the panel, or press Home first - while the panel is
+open the game gets no keys, and the hotkeys still work.
+
+The game itself uses CTRL+ALT together and loses the mouse while both are held:
+add HotkeyHold=2 (only 0.7 seconds) or HotkeyHoldMs=0 (only from the hotkey's
+own key on) to mgpu.ini, under [MGPU].
 
 The game's anti-cheat blocks ReShade: the bridge cannot run there. Halo:
 Campaign Evolved is one such game as of December 2026.

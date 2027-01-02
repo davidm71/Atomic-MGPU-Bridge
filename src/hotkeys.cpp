@@ -840,10 +840,12 @@ void commit_capture(int cap, unsigned char mods, int vk, const char *src)
 // back for this frame. Three key reads a frame; never waits (the list of combinations is only tried for).
 bool hold_game_input()
 {
-    static const bool on = mgpu::gpu1::ui_ini_read("HotkeyHold", 1) != 0;
+    static const int mode = mgpu::gpu1::ui_ini_read("HotkeyHold", 1);   // LR270 (HK18): 1 until let go, 2 as before, 0 off
+    static const bool on = mode != 0;
     static mgpu::hotkey_hold::state st = [] {   // LR264
         mgpu::hotkey_hold::state x; const int v = mgpu::gpu1::ui_ini_read("HotkeyHoldMs", (int)mgpu::hotkey_hold::hold_ms);
         x.limit = v < 0 ? 0ull : (unsigned long long)v > mgpu::hotkey_hold::hold_ms_max ? mgpu::hotkey_hold::hold_ms_max : (unsigned long long)v;
+        x.until_up = mode != 2;
         return x;
     }();
     static mgpu::hotkey_hold::combo cs[A_COUNT];
@@ -869,16 +871,37 @@ bool hold_game_input()
     if (m != 0 || st.mods != 0 || st.vk != 0 || esc)   // no key of ours: nothing to look at
         r = st.step(now, m, lc != 0 ? (now >= lc ? now - lc : 0ull) : ~0ull, own_foreground(), esc, cs, n,
                     [](int vk) { return (raw_async(vk) & 0x8000) != 0; });
-    if (r && st.vk != 0 && st.vk != VK_ESCAPE)
+    if (r && st.fresh)
     {
         static std::atomic<bool> said{false};
         if (!said.exchange(true, std::memory_order_relaxed))
             mgpu::diag::info("[MGPU][HK17] this game reads the keyboard as raw input, so Windows does not call the add-on's keyboard "
-                             "hook. ReShade keeps the hotkeys from the game instead (keyboard and mouse, while they are held). "
-                             "HotkeyHoldMs (700): how long in advance, with only CTRL+ALT held; 0 = from the key itself on. HotkeyHold=0 turns this off.");
+                             "hook. ReShade keeps the hotkeys from the game instead: keyboard and mouse, while CTRL+ALT are held. "
+                             "HotkeyHold=2: only for a moment, as before LR270; HotkeyHoldMs=0: from the key itself on; HotkeyHold=0 turns this off.");
+        // HK18: per press (the first 24), so a key that still gets through can be explained.
+        static std::atomic<unsigned> lines{0};
+        if (lines.load(std::memory_order_relaxed) < 24u && lines.fetch_add(1, std::memory_order_relaxed) < 24u)
+        {
+            char nm[48], l[260];
+            bind_name(binding{ m, st.vk }, nm, sizeof nm);
+            if (st.before)
+                snprintf(l, sizeof l, "[MGPU][HK17] %s: kept from the game (its input was held back %llu ms before the key was seen; modifiers %llu ms apart).",
+                         nm, st.lead, st.apart);
+            else
+                snprintf(l, sizeof l, "[MGPU][HK17] %s: the game MAY HAVE GOT THE KEY - it was already down when its input was held back (modifiers %llu ms apart).",
+                         nm, st.apart);
+            mgpu::diag::info(l);
+        }
     }
     busy.store(false, std::memory_order_release);
     return r;
+}
+// HK18: the input should be held back but the game's ReShade runtime could not be asked (said once).
+void hold_not_possible()
+{
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true, std::memory_order_relaxed))
+        mgpu::diag::warn("[MGPU][HK17] a hotkey is held, but the game's ReShade runtime could not be asked to keep the input back: the game sees the key.");
 }
 
 // ---- HK14: IS THE KEYBOARD HOOK GETTING THE KEYS? ----

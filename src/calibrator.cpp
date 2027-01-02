@@ -42,7 +42,11 @@
 #include "ngx_targets.hpp"   // NT1 (LR230)
 #include <utility>
 #include "calibrator.hpp"
+#include "close11.hpp"   // LR274
+#include "depth_dir.hpp"   // LR268 (DD1)
 #include "sl_tags.hpp"   // SLD2
+#include "vector_hold.hpp"   // LR275 (VH1)
+#include "depth_grab.hpp"    // LR277 (GD1)
 #include "diag.hpp"
 
 #include <tlhelp32.h>
@@ -194,6 +198,7 @@ std::atomic<unsigned long long> g_captures{0};     // evaluates we read
 std::atomic<unsigned long> g_eval_tid_first{0}, g_eval_tid_last{0};
 std::atomic<unsigned>      g_eval_tid_changes{0};
 std::atomic<unsigned long long> g_creates{0};      // CreateFeature seen
+std::atomic<bool> g_created11{false};               // NX1 (LR272): a scene feature on D3D11, and it worked
 std::atomic<unsigned long long> g_releases{0};     // R183: ReleaseFeature seen
 std::atomic<unsigned long long> g_unlatches{0};    // R180: latched handles freed
 std::atomic<unsigned long long> g_relatches{0};    // R180: freed slots reused
@@ -223,6 +228,8 @@ pf_mvec_hook g_mvec_hook_fn = nullptr;
 pf_mvec_hook g_mvec_hook11_fn = nullptr;   // R232: (ID3D11DeviceContext*, ID3D11Resource*)
 std::atomic<int> g_eval_copy_mode{0};
 std::atomic<unsigned long long> g_eval_copies{0};
+std::atomic<bool> g_vh_watch{false};                        // VH1 (LR275)
+std::atomic<unsigned long long> g_vh_word{0}, g_vh_handle{0};
 std::atomic<unsigned long long> g_eval_skips{0};
 unsigned long long g_eval_last_frame = 0xFFFFFFFFFFFFFFFFull;
 
@@ -447,6 +454,7 @@ void unlatch_scene_handle(unsigned long long hv)
 // too, because Streamline builds its own block and may keep them in it.
 std::atomic<unsigned int> g_flags{0};
 std::atomic<bool> g_flags_known{false};
+mgpu::depthdir::announcement g_said;   // LR268 (DD1): the same word, but only for the feature that is alive
 
 // Bit positions from NVSDK_NGX_DLSS_Feature_Flags in the pinned header:
 // IsHDR 0, MVLowRes 1, MVJittered 2, DepthInverted 3, DoSharpening 5,
@@ -545,7 +553,7 @@ bool get_f(const NVSDK_NGX_Parameter *p, const char *k, float &out)
     return true;
 }
 
-void capture(const NVSDK_NGX_Parameter *p)
+void capture(const NVSDK_NGX_Parameter *p, unsigned long long handle)
 {
     if (p == nullptr) return;
 
@@ -577,6 +585,7 @@ void capture(const NVSDK_NGX_Parameter *p)
         t.have |= KEY_FLAGS;
         g_flags.store(fl, std::memory_order_relaxed);
         g_flags_known.store(true, std::memory_order_relaxed);
+        g_said.evaluated(handle, fl);   // LR271: only the feature that is alive
     }
     else if (g_flags_known.load(std::memory_order_relaxed))
     {
@@ -647,6 +656,10 @@ HMODULE ngx_module();
 
 static void xt2_from_cmdlist(ID3D12GraphicsCommandList *cl);   // XT2 (IN87), defined below
 
+// GD1 (LR279): the game's Ray Reconstruction (0: none) and what it was told its depth is: 1 depth buffer, 0 distances, -1 nothing.
+static std::atomic<unsigned long long> g_rr_handle{0};
+static std::atomic<int> g_rr_depth_said{-1};
+
 static NVSDK_NGX_Result evaluate12(pf_evaluate real, ID3D12GraphicsCommandList *cl,
                                    const NVSDK_NGX_Handle *h,
                                    const NVSDK_NGX_Parameter *p,
@@ -695,7 +708,52 @@ static NVSDK_NGX_Result evaluate12(pf_evaluate real, ID3D12GraphicsCommandList *
 
         if (take)
         {
-            capture(p);
+            capture(p, (unsigned long long)(uintptr_t)h);
+
+            // VH1 (LR275): only the scene's own feature, as the copy below. The texture is alive here; later it may not be.
+            if (g_vh_watch.load(std::memory_order_relaxed) && g_handle_known.load(std::memory_order_relaxed) &&
+                is_latched_scene_handle((unsigned long long)(uintptr_t)h))
+            {
+                table vt;
+                if (read(vt) && (vt.have & KEY_MVEC) != 0u && vt.mvec != 0ull)
+                {
+                    static std::atomic<unsigned> seq{0};
+                    const D3D12_RESOURCE_DESC vd = ((ID3D12Resource *)(uintptr_t)vt.mvec)->GetDesc();
+                    g_vh_handle.store(vt.mvec, std::memory_order_relaxed);
+                    g_vh_word.store(mgpu::vector_hold::pack((unsigned)vd.Width, (unsigned)vd.Height, (unsigned)vd.Format,
+                                                            seq.fetch_add(1u, std::memory_order_relaxed) + 1u), std::memory_order_release);
+                }
+            }
+
+            // GD1 (LR277): the depth map, at the same place. Same feature, once per frame, as the vectors below.
+            if (mgpu::depth_grab::mode() != 0 && cl != nullptr && g_handle_known.load(std::memory_order_relaxed) &&
+                is_latched_scene_handle((unsigned long long)(uintptr_t)h))
+            {
+                static std::atomic<unsigned long long> last{~0ull};
+                const unsigned long long fr = g_frames.load(std::memory_order_relaxed);
+                table dt;
+                if (last.load(std::memory_order_relaxed) != fr && read(dt) && (dt.have & KEY_DEPTH) != 0u && dt.depth != 0ull)
+                {
+                    last.store(fr, std::memory_order_relaxed);
+                    mgpu::depth_grab::about what;
+                    what.rr = (unsigned long long)(uintptr_t)h == g_rr_handle.load(std::memory_order_relaxed);
+                    what.inverted = (dt.have & KEY_FLAGS) == 0u || dt.depth_inverted != 0u;
+                    float mx[16];
+                    if (what.rr)
+                    {
+                        unsigned int v = 0;
+                        what.said = get_u(p, "DLSS.Use.HW.Depth", v) ? (v == 1u ? 1 : 0) : g_rr_depth_said.load(std::memory_order_relaxed);
+                        void *src = nullptr; SIZE_T got = 0;
+                        // The game's own memory: read through Windows, so a stale pointer is a refusal and not a fault.
+                        if (what.said != 1 && ok(p->Get("ViewToClipMatrix", &src)) && src != nullptr &&
+                            ReadProcessMemory(GetCurrentProcess(), src, mx, sizeof mx, &got) && got == sizeof mx)
+                            what.matrix = mx;
+                    }
+                    mgpu::depth_grab::on_evaluate(cl, (ID3D12Resource *)(uintptr_t)dt.depth, (dt.have & KEY_SUBRECTS) != 0u,
+                                                  dt.depth_x, dt.depth_y, dt.sub_w, dt.sub_h,
+                                                  what);
+                }
+            }
 
             // ---- R106: THE COPY, TAKEN HERE INSTEAD OF AT A BARRIER ----
             // Before the real evaluate runs, because the game has finished
@@ -801,6 +859,7 @@ static NVSDK_NGX_Result release12(pf_release real, NVSDK_NGX_Handle *h)
         // the evaluate filter is comparing against. Afterwards the pointer may be
         // reused by the next create and unlatching it would free the wrong slot.
         unlatch_scene_handle((unsigned long long)(uintptr_t)h);
+        g_said.released((unsigned long long)(uintptr_t)h);   // LR268 (DD1)
     }
     return real(h);
 }
@@ -878,16 +937,26 @@ static void after_create(NVSDK_NGX_Feature id, NVSDK_NGX_Parameter *p,
         g_sr_handle.store((unsigned long long)(uintptr_t)(*out),
                           std::memory_order_relaxed);
         latch_scene_handle((unsigned long long)(uintptr_t)(*out));
+        if ((unsigned int)id == FEATURE_ID_RAY_RECONSTRUCTION)   // GD1
+        {
+            unsigned int hw = 0;
+            g_rr_depth_said.store(p != nullptr && ok(p->Get("DLSS.Use.HW.Depth", &hw)) ? (hw == 1u ? 1 : 0) : -1, std::memory_order_relaxed);
+            g_rr_handle.store((unsigned long long)(uintptr_t)(*out), std::memory_order_relaxed);
+        }
+        else if (g_rr_handle.load(std::memory_order_relaxed) == (unsigned long long)(uintptr_t)(*out))
+            g_rr_handle.store(0ull, std::memory_order_relaxed);   // the same address, another feature
         g_handle_known.store(true, std::memory_order_relaxed);
 
         // THE ONE PLACE THE CREATE FLAGS ARE GUARANTEED TO EXIST. Read here,
         // from the block the game just used, before anything else touches it.
         unsigned int fl = 0;
-        if (p != nullptr && ok(p->Get(K_FLAGS, &fl)))
+        const bool readable = p != nullptr && ok(p->Get(K_FLAGS, &fl));
+        if (readable)
         {
             g_flags.store(fl, std::memory_order_relaxed);
             g_flags_known.store(true, std::memory_order_relaxed);
         }
+        g_said.created((unsigned long long)(uintptr_t)(*out), readable, fl);   // LR268 (DD1)
     }
 }
 
@@ -940,7 +1009,7 @@ static NVSDK_NGX_Result evaluate11(pf_evaluate11 real, ID3D11DeviceContext *ctx,
             take = false;
         if (take)
         {
-            capture(p);
+            capture(p, (unsigned long long)(uintptr_t)h);
             const int ec = g_eval_copy_mode.load(std::memory_order_relaxed);
             if (ec != 0 && ctx != nullptr && g_mvec_hook11_fn != nullptr)
             {
@@ -980,6 +1049,7 @@ static NVSDK_NGX_Result release11(pf_release real, NVSDK_NGX_Handle *h)
     {
         g_releases.fetch_add(1, std::memory_order_relaxed);
         unlatch_scene_handle((unsigned long long)(uintptr_t)h);
+        g_said.released((unsigned long long)(uintptr_t)h);   // LR268 (DD1)
     }
     return real(h);
 }
@@ -998,6 +1068,9 @@ static NVSDK_NGX_Result create11(pf_create11 real, ID3D11DeviceContext *ctx, NVS
             mgpu::diag::info("[MGPU][R232] the game creates its DLSS feature on D3D11 "
                              "(NVSDK_NGX_D3D11_CreateFeature seen): the D3D11 evaluate tap is live.");
     }
+    // NX1 (LR272; LR274: the scene's own DLSS or Ray Reconstruction with a handle, as after_create latches it)
+    if (mgpu::close11::counts(NVSDK_NGX_SUCCEED(r), out != nullptr && *out != nullptr, is_scene_feature((unsigned int)id)))
+        g_created11.store(true, std::memory_order_relaxed);
     after_create(id, p, out, r);
     return r;
 }
@@ -3105,6 +3178,11 @@ bool game_ngx_init_in_flight()
     return g_game_init_entered.load(std::memory_order_acquire) >
            g_game_init_returned.load(std::memory_order_acquire);
 }
+bool game_dlss_d3d11() { return g_created11.load(std::memory_order_relaxed); }   // NX1 (LR272)
+bool game_create_flags(unsigned int &flags)
+{
+    return g_said.get(flags);
+}
 bool game_ngx_init_seen()
 {
     return g_game_init_entered.load(std::memory_order_acquire) != 0ull;
@@ -3118,6 +3196,18 @@ int eval_copy_mode()
 unsigned long long eval_copies()   // R280o
 {
     return g_eval_copies.load(std::memory_order_relaxed);
+}
+
+void vector_watch(bool on)   // VH1 (LR275)
+{
+    g_vh_watch.store(on, std::memory_order_relaxed);
+}
+
+unsigned long long vector_note(unsigned long long &handle)
+{
+    const unsigned long long w = g_vh_word.load(std::memory_order_acquire);
+    handle = g_vh_handle.load(std::memory_order_relaxed);
+    return w;
 }
 
 unsigned long long scene_captures()   // R281

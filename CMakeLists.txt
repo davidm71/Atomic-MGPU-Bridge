@@ -79,9 +79,12 @@ add_library(mgpu_bridge SHARED
     # 0.3.1 backport (R208). Optional FP16 input to DLSS-NR, OFF unless
     # NRInput16=4. Holds no gpu1_context type.
     src/nr16.cpp
+    src/nr_blend.cpp
     # TC1: temporal stabilisation of the NR output, OFF unless TemporalStab=1/2.
     # Holds no gpu1_context type.
     src/tstab.cpp
+    # GD1 (LR277): the depth map from the game's own DLSS call, DepthGrabFromDLSS: 2 = automatic (default), 1, 0 = off.
+    src/depth_grab.cpp
     # LR138 (VF1): NVIDIA Video Frame Generation (Maxine VFX SDK, loaded at run time;
     # nothing of NVIDIA's is linked or shipped). FrameGen=5 / VFGFallback=1, OFF by default.
     src/vfg.cpp
@@ -323,6 +326,37 @@ if(MGPU_BUILD_TESTS)
     add_executable(mgpu_history_gate_test tests/history_gate_test.cpp)
     target_include_directories(mgpu_history_gate_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     add_test(NAME mgpu_history_gate_test COMMAND mgpu_history_gate_test)
+
+    # BL1 (LR273): which part of DLSS 5's change is added to the game's picture.
+    add_executable(mgpu_nr_blend_test tests/nr_blend_test.cpp)
+    target_include_directories(mgpu_nr_blend_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_nr_blend_test COMMAND mgpu_nr_blend_test)
+    # NX1/NX2 (LR274): what is kept when a D3D11 game with its own DLSS closes.
+    add_executable(mgpu_close11_test tests/close11_test.cpp)
+    target_include_directories(mgpu_close11_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_close11_test COMMAND mgpu_close11_test)
+    add_executable(mgpu_menu_rest_test tests/menu_rest_test.cpp)
+    target_include_directories(mgpu_menu_rest_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_menu_rest_test COMMAND mgpu_menu_rest_test)
+
+    add_executable(mgpu_queue_trim_test tests/queue_trim_test.cpp)
+    target_include_directories(mgpu_queue_trim_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_queue_trim_test COMMAND mgpu_queue_trim_test)
+    # LR267 (DD1): the depth direction the game announces.
+    add_executable(mgpu_depth_dir_test tests/depth_dir_test.cpp)
+    target_include_directories(mgpu_depth_dir_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_depth_dir_test COMMAND mgpu_depth_dir_test)
+    # LR271: one key set in mgpu.ini, and never a file over the limit.
+    add_executable(mgpu_ini_edit_test tests/ini_edit_test.cpp)
+    target_include_directories(mgpu_ini_edit_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_ini_edit_test COMMAND mgpu_ini_edit_test)
+    # LR271: the pattern lab's reading of the frame pacing lines (the lab is not in every tree).
+    if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tools/AtomicPatternLab/lab_pacing.hpp" AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/lab_pacing_test.cpp")
+        add_executable(mgpu_lab_pacing_test tests/lab_pacing_test.cpp)
+        target_compile_definitions(mgpu_lab_pacing_test PRIVATE _CRT_SECURE_NO_WARNINGS)
+        target_include_directories(mgpu_lab_pacing_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tools/AtomicPatternLab")
+        add_test(NAME mgpu_lab_pacing_test COMMAND mgpu_lab_pacing_test)
+    endif()
     # LR258 (SA7): SendSooner in D3D11 games, measured and chosen.
     add_executable(mgpu_sooner_governor_test tests/sooner_governor_test.cpp)
     target_include_directories(mgpu_sooner_governor_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
@@ -340,6 +374,9 @@ if(MGPU_BUILD_TESTS)
     target_include_directories(mgpu_seal_check_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     add_test(NAME mgpu_seal_check_test COMMAND mgpu_seal_check_test)
     # LR1 (LR97): following a vector / depth size or format change in play.
+    add_executable(mgpu_vector_hold_test tests/vector_hold_test.cpp)
+    target_include_directories(mgpu_vector_hold_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_vector_hold_test COMMAND mgpu_vector_hold_test)
     add_executable(mgpu_live_resize_test tests/live_resize_test.cpp)
     target_include_directories(mgpu_live_resize_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     add_test(NAME mgpu_live_resize_test COMMAND mgpu_live_resize_test)
@@ -495,6 +532,11 @@ if(MGPU_BUILD_TESTS)
     add_executable(mgpu_ring_lab_layout_test tests/ring_lab_layout_test.cpp)
     target_include_directories(mgpu_ring_lab_layout_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     add_test(NAME mgpu_ring_lab_layout_test COMMAND mgpu_ring_lab_layout_test)
+    add_executable(mgpu_ini_duplicate_test tests/ini_duplicate_test.cpp)   # LR278: every key once in the shipped files
+    add_test(NAME mgpu_ini_duplicate_test COMMAND mgpu_ini_duplicate_test "${CMAKE_CURRENT_SOURCE_DIR}")
+    add_executable(mgpu_depth_source_test tests/depth_source_test.cpp)   # LR277: DepthGrabFromDLSS rules
+    target_include_directories(mgpu_depth_source_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_depth_source_test COMMAND mgpu_depth_source_test)
     add_executable(mgpu_depth_small_test tests/depth_small_test.cpp)   # LR239: SmallDepth rules
     target_include_directories(mgpu_depth_small_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     add_test(NAME mgpu_depth_small_test COMMAND mgpu_depth_small_test)

@@ -137,6 +137,19 @@ The shown frames were as even as before in both. In some games they were less ev
 default. It does nothing in Cyberpunk 2077, whose way of showing frames does not allow it. In
 DirectX 11 games it measures first and switches itself on only when it helps.
 
+**The depth map from the game's own DLSS (`DepthGrabFromDLSS=2`, automatic, the default).** In DirectX 12
+games with DLSS on, the depth map is taken at the moment the game hands it to its DLSS. ReShade's, from the
+end of the frame, can be empty or wrong by then. How often Temporal Stabilization had to start over in one
+session, the same two cards:
+
+| Game | ReShade's map | The game's own |
+|---|---|---|
+| 007 First Light | 2,296 | 2 |
+| Black Myth: Wukong Benchmark Tool | 134 | 5 |
+
+It takes about 0.05 ms per frame on the game's card. The bridge keeps checking the map and goes back to
+ReShade's if the game's is not usable. `0` always uses ReShade's.
+
 ## Hotkeys
 
 All of them can be changed in the panel's hotkey section: Ctrl and/or Alt with A-Z or F1-F12, each combination used once.
@@ -163,10 +176,14 @@ All of them can be changed in the panel's hotkey section: Ctrl and/or Alt with A
 **A trace of the old scene after loading or a cut.** Set `HistoryGate=1`: neural rendering then forgets
 the old picture there. Experimental, off by default.
 
+**The game does something when you press CTRL or ALT for a hotkey.** The bridge cannot take the first key away
+without taking it from the game for good. Choose another combination for that game in the panel (each game has
+its own `mgpu.ini`), or press Home first: while the panel is open the game gets no keys, and the hotkeys work.
+
 **CTRL+ALT is used by the game itself.** In games that read the keyboard directly, the bridge holds the
-game's keyboard and mouse back for up to 0.7 seconds when CTRL and ALT go down together, so that a hotkey
-like CTRL+ALT+H does not also press H. Add `HotkeyHoldMs=0` to `mgpu.ini` to hold back only from the
-hotkey itself, or `HotkeyHold=0` to switch this off.
+game's keyboard and mouse back while CTRL and ALT are both held, so that a hotkey like CTRL+ALT+H does
+not also press H. Add `HotkeyHold=2` to `mgpu.ini` to do so only for 0.7 seconds when they go down
+together, `HotkeyHoldMs=0` to hold back only from the hotkey itself, or `HotkeyHold=0` to switch this off.
 
 **Rougher than usual in one session.** Frames are copied between the cards through system
 memory, and some launches get slower memory than others. Restart Windows and try again; large
@@ -206,7 +223,8 @@ The ReShade and NGX headers are fetched at the commits pinned in `VENDOR_LOCK.md
 ## License and credit
 
 MIT, as upstream. The idea of letting the game's own DLSS say when to start afresh (`HistoryGate`) is
-upstream 0.4.0's; the code is new. The add-on, its design and its 0.2.5 code are Marcelo Guibout's
+upstream 0.4.0's; the code is new. Blending (`NrBlend`), changing what DLSS 5 adds instead of the finished
+picture, is the idea of GITC Uplift by Hussain Abdullah (MIT); none of its code is used. The add-on, its design and its 0.2.5 code are Marcelo Guibout's
 ([maohgad-web](https://github.com/maohgad-web)). The panel over the picture
 (`src/live_panel.cpp`) comes from upstream 0.4.0, where it was contributed by
 [NO1950](https://github.com/NO1950). This fork's changes are by davidm71.
